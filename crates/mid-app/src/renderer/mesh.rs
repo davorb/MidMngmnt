@@ -853,19 +853,23 @@ pub fn build_dynamic_mesh(
 /// Build all translucent floor decals (rendered AFTER opaque meshes with depth writes disabled):
 /// host pod floor accent borders, contact shadow discs, A* path breadcrumbs, walk target reticle,
 /// and non-overlapping selected-cubicle floor ring.
+#[allow(clippy::too_many_arguments)]
 pub fn build_decal_mesh(
     mb: &mut MeshBuilder,
     layout: &OfficeLayout,
     sessions: &[AgentSession],
     player: &PlayerState,
     selected_agent_id: Option<&str>,
+    selected_host: Option<&str>,
+    selected_cubicle_slot: Option<usize>,
     time: f32,
 ) {
     mb.clear();
 
     // 1. Subtle tinted floor zone border strips around each Host Pod (y = 0.003).
     for pod in &layout.host_pods {
-        build_host_pod_floor_border(mb, pod);
+        let is_selected_host = selected_host == Some(pod.host_name.as_str());
+        build_host_pod_floor_border(mb, pod, is_selected_host, time);
     }
 
     // 2. Soft contact shadow discs under seated agents & middle manager (y = 0.004).
@@ -932,27 +936,52 @@ pub fn build_decal_mesh(
         );
     }
 
-    // 5. Non-overlapping glowing selection perimeter ring around the selected agent's cubicle (y = 0.010).
+    // 5. Non-overlapping glowing selection perimeter ring around the selected cubicle (y = 0.010).
     if let Some(sel_id) = selected_agent_id
         && let Some(agent) = sessions.iter().find(|s| s.id == sel_id)
     {
         let slot = layout.cubicle_for_slot(agent.cubicle_slot);
         build_selection_ring(mb, slot.center, agent.state, time);
+    } else if let Some(slot_idx) = selected_cubicle_slot
+        && let Some(slot) = layout.cubicles.get(slot_idx)
+    {
+        let accent = layout
+            .host_pods
+            .get(slot.pod_index)
+            .map(|pod| {
+                if mid_core::is_swarm_host_name(&pod.host_name) {
+                    [0.72, 0.54, 1.0, 1.0]
+                } else if !pod.connected {
+                    [0.88, 0.36, 0.34, 1.0]
+                } else {
+                    pod.accent_color
+                }
+            })
+            .unwrap_or([0.49, 0.96, 0.66, 1.0]);
+        build_vacant_selection_ring(mb, slot.center, accent, time);
     }
 }
 
-fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod) {
+fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod, is_selected: bool, time: f32) {
     let b = pod.bounds;
-    let t = 0.085;
+    let t = if is_selected { 0.115 } else { 0.085 };
     let y = 0.003;
+    let pulse = if is_selected {
+        0.78 + 0.22 * (time * 4.5).sin()
+    } else {
+        1.0
+    };
+    let emissive = if is_selected { 0.65 } else { 0.0 };
     let col = if mid_core::is_swarm_host_name(&pod.host_name) {
         if pod.connected {
-            [0.64, 0.44, 0.96, 0.92]
+            [0.64 * pulse, 0.44 * pulse, 0.96, if is_selected { 0.98 } else { 0.92 }]
         } else {
-            [0.64, 0.44, 0.96, 0.35]
+            [0.64, 0.44, 0.96, if is_selected { 0.65 } else { 0.35 }]
         }
     } else {
-        let alpha = if !pod.connected {
+        let alpha = if is_selected {
+            0.88
+        } else if !pod.connected {
             0.22
         } else if pod.is_local {
             0.52
@@ -960,15 +989,33 @@ fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod) {
             0.42
         };
         [
-            pod.accent_color[0],
-            pod.accent_color[1],
-            pod.accent_color[2],
+            (pod.accent_color[0] * pulse).min(1.0),
+            (pod.accent_color[1] * pulse).min(1.0),
+            (pod.accent_color[2] * pulse).min(1.0),
             alpha,
         ]
     };
     // Four strictly non-overlapping perimeter strips around the pod footprint.
-    mb.push_floor_quad(b.min_x, b.max_x, b.min_z, b.min_z + t, y, tiles::SOLID_WHITE, col, 0.0);
-    mb.push_floor_quad(b.min_x, b.max_x, b.max_z - t, b.max_z, y, tiles::SOLID_WHITE, col, 0.0);
+    mb.push_floor_quad(
+        b.min_x,
+        b.max_x,
+        b.min_z,
+        b.min_z + t,
+        y,
+        tiles::SOLID_WHITE,
+        col,
+        emissive,
+    );
+    mb.push_floor_quad(
+        b.min_x,
+        b.max_x,
+        b.max_z - t,
+        b.max_z,
+        y,
+        tiles::SOLID_WHITE,
+        col,
+        emissive,
+    );
     mb.push_floor_quad(
         b.min_x,
         b.min_x + t,
@@ -977,7 +1024,7 @@ fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod) {
         y,
         tiles::SOLID_WHITE,
         col,
-        0.0,
+        emissive,
     );
     mb.push_floor_quad(
         b.max_x - t,
@@ -987,7 +1034,7 @@ fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod) {
         y,
         tiles::SOLID_WHITE,
         col,
-        0.0,
+        emissive,
     );
 }
 
@@ -1090,6 +1137,28 @@ fn build_selection_ring(mb: &mut MeshBuilder, center: Vec3, state: AgentState, t
     let t = 0.06;
 
     // Four strictly non-overlapping perimeter quads around the selected open cubicle.
+    mb.push_floor_quad(x0, x1, z1 - t, z1, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x0, x1, z0, z0 + t, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x0, x0 + t, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x1 - t, x1, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);
+}
+
+fn build_vacant_selection_ring(mb: &mut MeshBuilder, center: Vec3, accent: [f32; 4], time: f32) {
+    let pulse = 0.72 + 0.28 * (time * 4.5).sin();
+    let col = [
+        (accent[0] * 0.75 + 0.25) * pulse,
+        (accent[1] * 0.75 + 0.25) * pulse,
+        (accent[2] * 0.75 + 0.25) * pulse,
+        0.90,
+    ];
+    let y = 0.010;
+    let x0 = center.x - 1.24;
+    let x1 = center.x + 1.24;
+    let z0 = center.z - 1.15;
+    let z1 = center.z + 0.78;
+    let t = 0.065;
+
+    // Four strictly non-overlapping perimeter quads around the selected vacant cubicle.
     mb.push_floor_quad(x0, x1, z1 - t, z1, y, tiles::SOLID_WHITE, col, 1.0);
     mb.push_floor_quad(x0, x1, z0, z0 + t, y, tiles::SOLID_WHITE, col, 1.0);
     mb.push_floor_quad(x0, x0 + t, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);

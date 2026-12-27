@@ -597,24 +597,61 @@ impl HerdrAdapter for MockHerdrAdapter {
         command: &str,
         cwd: Option<&str>,
     ) -> Result<AgentSession> {
+        self.spawn_terminal_on(name, command, cwd, None)
+    }
+
+    fn spawn_terminal_on(
+        &self,
+        name: &str,
+        command: &str,
+        cwd: Option<&str>,
+        host: Option<&str>,
+    ) -> Result<AgentSession> {
         let mut guard = self.inner.lock().unwrap();
         let num = guard.next_id;
         guard.next_id += 1;
-        let codename = name.trim().to_ascii_uppercase().replace(' ', "_");
-        let id = format!("mock-t{num}");
+
+        let target_host = host
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or(MOCK_LOCAL_HOST);
+        let is_local_host = target_host == MOCK_LOCAL_HOST;
+        let id = if is_local_host {
+            format!("mock-t{num}")
+        } else {
+            format!("{target_host}/mock-t{num}")
+        };
+
+        let trimmed_name = name.trim();
+        let effective_name = if trimmed_name.is_empty() {
+            format!("agent-{num:02}")
+        } else {
+            trimmed_name.to_string()
+        };
+        let codename = effective_name.to_ascii_uppercase().replace([' ', '-'], "_");
+
+        let effective_cmd = {
+            let trimmed = command.trim();
+            if trimmed.is_empty() { "sh" } else { trimmed }
+        };
+        let effective_cwd = cwd
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or("/home/davor/Work/MidMngmnt");
+
         let agent = Self::make_agent(
             &id,
-            MOCK_LOCAL_HOST,
-            true,
+            target_host,
+            is_local_host,
             num,
             &codename,
             AgentState::Working,
             Some("working"),
-            &format!("Booted `{command}`"),
+            &format!("Booted `{effective_cmd}`"),
             None,
             Some(5),
-            cwd.unwrap_or("/home/davor/Work/MidMngmnt"),
-            command.split_whitespace().next().unwrap_or("sh"),
+            effective_cwd,
+            effective_cmd.split_whitespace().next().unwrap_or("sh"),
             usize::MAX,
             (num as u32) * 97 + 13,
             vec!["[system] Desk assigned by Middle Management."],
@@ -725,5 +762,56 @@ mod tests {
                 .expect("valid pod for mock + swarm agent");
             assert_eq!(pod.host_name, s.host);
         }
+    }
+
+    #[test]
+    fn mock_adapter_spawn_terminal_on_targets_local_remote_and_zero_agent_hosts() {
+        let mock = MockHerdrAdapter::new("test-spawn-on");
+
+        // Local spawn with explicit local host and empty name -> auto default name.
+        let local_spawned = mock
+            .spawn_terminal_on("  ", "sh", None, Some("alkonost"))
+            .expect("spawn on local host");
+        assert_eq!(local_spawned.host, "alkonost");
+        assert!(local_spawned.is_local_host);
+        assert!(local_spawned.id.starts_with("mock-t"));
+        assert!(local_spawned.codename.starts_with("AGENT_"));
+
+        // Remote spawn on existing remote host (`macbookpro`).
+        let remote_spawned = mock
+            .spawn_terminal_on("codex-2", "codex", Some("/Users/davor/app"), Some("macbookpro"))
+            .expect("spawn on macbookpro");
+        assert_eq!(remote_spawned.host, "macbookpro");
+        assert!(!remote_spawned.is_local_host);
+        assert!(remote_spawned.id.starts_with("macbookpro/mock-t"));
+        assert_eq!(remote_spawned.codename, "CODEX_2");
+        assert_eq!(remote_spawned.cwd, "/Users/davor/app");
+
+        // Remove all agents from `macbookpro` to simulate a 0-agent host, then spawn onto it.
+        {
+            let mut guard = mock.inner.lock().unwrap();
+            guard.agents.retain(|a| a.session.host != "macbookpro");
+            guard.sync_cubicle_slots();
+        }
+        let hosts_before = mock.hosts();
+        let mbp_before = hosts_before
+            .iter()
+            .find(|h| h.name == "macbookpro")
+            .expect("macbookpro host must still exist with 0 agents");
+        assert_eq!(mbp_before.agent_count, 0);
+
+        let zero_host_spawned = mock
+            .spawn_terminal_on("fresh-worker", "", None, Some("macbookpro"))
+            .expect("spawn on 0-agent macbookpro");
+        assert_eq!(zero_host_spawned.host, "macbookpro");
+        assert!(!zero_host_spawned.is_local_host);
+        assert_eq!(zero_host_spawned.codename, "FRESH_WORKER");
+
+        let hosts_after = mock.hosts();
+        let layout_after = OfficeLayout::build_for_host_infos(&hosts_after);
+        let pod = layout_after
+            .pod_for_cubicle(zero_host_spawned.cubicle_slot)
+            .expect("spawned agent cubicle must belong to a pod");
+        assert_eq!(pod.host_name, "macbookpro");
     }
 }

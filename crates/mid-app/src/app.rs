@@ -200,6 +200,8 @@ pub struct MidMngmntCore {
     pub voice: VoiceEngine,
     pub sessions: Vec<AgentSession>,
     pub selected_agent_id: Option<String>,
+    pub selected_host: Option<String>,
+    pub selected_cubicle_slot: Option<usize>,
     pub inspect_open: bool,
     pub terminal_view: Option<ActiveTerminalView>,
     pub executive_summary: String,
@@ -207,6 +209,7 @@ pub struct MidMngmntCore {
     pub spawn_open: bool,
     pub spawn_name: String,
     pub spawn_cmd: String,
+    pub spawn_host: String,
     pub ps1_mode: bool,
     pub time_secs: f32,
     pub memo_toast: Option<(String, f32)>,
@@ -244,6 +247,8 @@ impl MidMngmntCore {
             sessions.first().map(|s| s.id.clone())
         };
 
+        let default_spawn_name = Self::next_available_agent_name(&sessions);
+        let default_spawn_host = Self::default_spawn_host(&hosts);
         let voice = VoiceEngine::start(cfg.enable_audio);
         let egui_ctx = egui::Context::default();
         configure_retro_style(&egui_ctx);
@@ -260,14 +265,17 @@ impl MidMngmntCore {
             voice,
             sessions,
             selected_agent_id,
+            selected_host: None,
+            selected_cubicle_slot: None,
             inspect_open: false,
             terminal_view: None,
             executive_summary: "Select an agent and press [E] to review personnel terminal output."
                 .to_string(),
             task_input: String::new(),
             spawn_open: false,
-            spawn_name: "helper-02".to_string(),
+            spawn_name: default_spawn_name,
             spawn_cmd: "sh".to_string(),
+            spawn_host: default_spawn_host,
             time_secs: 0.0,
             memo_toast: Some((
                 "WELCOME TO MIDMNGMNT // THE WORK IS IMPORTANT.".to_string(),
@@ -309,6 +317,129 @@ impl MidMngmntCore {
             || self.sessions.iter().any(|s| s.id == id && s.is_swarm())
     }
 
+    /// Generate a clean, unused default agent name (`agent-01`, `agent-02`, ...) that does not
+    /// collide with any active session codename or terminal id.
+    pub fn next_available_agent_name(sessions: &[AgentSession]) -> String {
+        let normalize = |s: &str| s.trim().to_ascii_lowercase().replace('_', "-");
+        let existing: HashSet<String> = sessions
+            .iter()
+            .flat_map(|s| {
+                let tail = s.id.rsplit('/').next().unwrap_or(&s.id);
+                [normalize(&s.codename), normalize(&s.id), normalize(tail)]
+            })
+            .collect();
+
+        for n in 1..1000 {
+            let cand = format!("agent-{n:02}");
+            if !existing.contains(&cand) {
+                return cand;
+            }
+        }
+        "agent-new".to_string()
+    }
+
+    fn default_spawn_host(hosts: &[HostInfo]) -> String {
+        hosts
+            .iter()
+            .find(|h| !mid_core::is_swarm_host_name(&h.name) && h.is_local && h.connected)
+            .or_else(|| {
+                hosts
+                    .iter()
+                    .find(|h| !mid_core::is_swarm_host_name(&h.name) && h.connected)
+            })
+            .or_else(|| {
+                hosts
+                    .iter()
+                    .find(|h| !mid_core::is_swarm_host_name(&h.name))
+            })
+            .map(|h| h.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn is_spawnable_host(&self, host_name: &str) -> bool {
+        !mid_core::is_swarm_host_name(host_name)
+            && self
+                .hosts
+                .iter()
+                .any(|h| h.name == host_name && h.connected)
+    }
+
+    /// Clear all agent and host/cubicle selections and close any open inspect overlay.
+    pub fn clear_selection(&mut self) {
+        self.selected_agent_id = None;
+        self.selected_host = None;
+        self.selected_cubicle_slot = None;
+        if self.inspect_open {
+            self.close_inspect();
+        }
+    }
+
+    /// Select a host pod (and optional specific vacant cubicle slot) and walk the manager there.
+    pub fn select_host_and_walk(&mut self, host_name: &str, cubicle_slot: Option<usize>) {
+        self.selected_agent_id = None;
+        if self.inspect_open {
+            self.close_inspect();
+        }
+
+        let target_slot = cubicle_slot
+            .filter(|&idx| {
+                self.layout
+                    .cubicles
+                    .get(idx)
+                    .and_then(|s| self.layout.host_pods.get(s.pod_index))
+                    .is_some_and(|p| p.host_name == host_name)
+            })
+            .or_else(|| {
+                self.layout
+                    .first_free_cubicle_for_host(host_name, &self.sessions)
+                    .map(|s| s.slot_index)
+            })
+            .or_else(|| {
+                self.layout
+                    .pod_for_host(host_name)
+                    .and_then(|p| p.cubicle_indices.first().copied())
+            });
+
+        self.selected_host = Some(host_name.to_string());
+        self.selected_cubicle_slot = target_slot;
+        self.voice.play_chime(ChimeKind::Select);
+
+        if let Some(slot_idx) = target_slot {
+            let slot = self.layout.cubicle_for_slot(slot_idx);
+            self.player.set_walk_destination(
+                Vec2::new(slot.inspect_stand_pos.x, slot.inspect_stand_pos.z),
+                &self.layout,
+            );
+        }
+    }
+
+    /// Open the spawn agent modal pre-targeted to an explicit host, selected host, selected agent's
+    /// host, or the local host.
+    pub fn open_spawn_modal(&mut self, explicit_host: Option<&str>) {
+        let preferred = explicit_host
+            .filter(|h| self.is_spawnable_host(h))
+            .map(str::to_string)
+            .or_else(|| {
+                self.selected_host
+                    .as_deref()
+                    .filter(|h| self.is_spawnable_host(h))
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                self.selected_agent_id
+                    .as_deref()
+                    .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+                    .map(|s| s.host.as_str())
+                    .filter(|h| self.is_spawnable_host(h))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| Self::default_spawn_host(&self.hosts));
+
+        self.spawn_host = preferred;
+        self.spawn_name = Self::next_available_agent_name(&self.sessions);
+        self.spawn_open = true;
+    }
+
     /// Synchronize host list, rebuild dynamic `OfficeLayout` if host pods changed,
     /// and map every active agent into its own host's cubicle pod.
     fn sync_hosts_and_sessions(&mut self) {
@@ -332,20 +463,49 @@ impl MidMngmntCore {
         self.layout.assign_cubicle_slots(&mut sessions);
         self.sessions = sessions;
 
-        // Keep selection valid.
-        if let Some(sel) = &self.selected_agent_id {
-            if !self.sessions.iter().any(|s| &s.id == sel) {
-                self.selected_agent_id = self.sessions.first().map(|s| s.id.clone());
-                if self.inspect_open {
-                    if let Some(new_id) = self.selected_agent_id.clone() {
-                        self.open_inspect(&new_id);
-                    } else {
-                        self.close_inspect();
-                    }
+        // Keep agent selection valid without forcing re-selection when unselected.
+        if let Some(sel) = &self.selected_agent_id
+            && !self.sessions.iter().any(|s| &s.id == sel)
+        {
+            self.selected_agent_id = None;
+            if self.inspect_open {
+                self.close_inspect();
+            }
+        }
+
+        // Keep host/cubicle selection valid without overriding an unselected state.
+        if let Some(host) = self.selected_host.clone() {
+            if !self.hosts.iter().any(|h| h.name == host) {
+                self.selected_host = None;
+                self.selected_cubicle_slot = None;
+            } else if let Some(slot_idx) = self.selected_cubicle_slot {
+                let slot_belongs = self
+                    .layout
+                    .cubicles
+                    .get(slot_idx)
+                    .and_then(|s| self.layout.host_pods.get(s.pod_index))
+                    .is_some_and(|p| p.host_name == host);
+                if !slot_belongs {
+                    self.selected_cubicle_slot = self
+                        .layout
+                        .first_free_cubicle_for_host(&host, &self.sessions)
+                        .map(|s| s.slot_index)
+                        .or_else(|| {
+                            self.layout
+                                .pod_for_host(&host)
+                                .and_then(|p| p.cubicle_indices.first().copied())
+                        });
                 }
             }
-        } else if !self.sessions.is_empty() {
-            self.selected_agent_id = Some(self.sessions[0].id.clone());
+        }
+
+        if self.spawn_host.is_empty()
+            || !self
+                .hosts
+                .iter()
+                .any(|h| !mid_core::is_swarm_host_name(&h.name) && h.name == self.spawn_host)
+        {
+            self.spawn_host = Self::default_spawn_host(&self.hosts);
         }
     }
 
@@ -391,15 +551,6 @@ impl MidMngmntCore {
         self.player.update(dt, move_dir, &self.layout);
         self.camera
             .update_with_layout(dt, self.player.pos, self.player.yaw, &self.layout);
-
-        // When walking close to a cubicle without inspect open, auto-focus that nearest agent.
-        if self.player.is_moving
-            && !self.inspect_open
-            && let Some(nearest) = self.nearest_agent(2.55)
-            && self.selected_agent_id.as_deref() != Some(nearest.as_str())
-        {
-            self.selected_agent_id = Some(nearest);
-        }
 
         // Poll async local voice & local text helper events.
         for ev in self.voice.poll_events() {
@@ -526,25 +677,20 @@ impl MidMngmntCore {
         }
     }
 
-    pub fn nearest_agent(&self, max_dist: f32) -> Option<String> {
-        let p = Vec2::new(self.player.pos.x, self.player.pos.z);
-        let mut best: Option<(String, f32)> = None;
-        for s in &self.sessions {
-            let slot = self.layout.cubicle_for_slot(s.cubicle_slot);
-            let c = Vec2::new(slot.center.x, slot.center.z);
-            let d = p.distance(c);
-            if d <= max_dist && best.as_ref().map(|(_, bd)| d < *bd).unwrap_or(true) {
-                best = Some((s.id.clone(), d));
-            }
-        }
-        best.map(|(id, _)| id)
-    }
-
     pub fn handle_hud_actions(&mut self, actions: Vec<HudAction>) {
         for act in actions {
             match act {
                 HudAction::SelectAgent(id) => {
                     self.select_agent_and_walk(&id);
+                }
+                HudAction::SelectHost {
+                    host_name,
+                    cubicle_slot,
+                } => {
+                    self.select_host_and_walk(&host_name, cubicle_slot);
+                }
+                HudAction::ClearSelection => {
+                    self.clear_selection();
                 }
                 HudAction::InspectAgent(id) => {
                     self.open_inspect(&id);
@@ -639,20 +785,45 @@ impl MidMngmntCore {
                 HudAction::ToggleAdapterMode => {
                     self.toggle_adapter_mode();
                 }
-                HudAction::SpawnNewAgent { name, command } => {
-                    match self.adapter.spawn_terminal(&name, &command, None) {
+                HudAction::OpenSpawnModal { host } => {
+                    self.open_spawn_modal(host.as_deref());
+                }
+                HudAction::SpawnNewAgent {
+                    name,
+                    command,
+                    host,
+                } => {
+                    match self
+                        .adapter
+                        .spawn_terminal_on(&name, &command, None, host.as_deref())
+                    {
                         Ok(sess) => {
                             self.sync_hosts_and_sessions();
-                            self.voice.play_chime(ChimeKind::Select);
+                            let spawned_id = sess.id.clone();
+                            let spawned_host = self
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == spawned_id)
+                                .map(|s| s.host.clone())
+                                .unwrap_or_else(|| sess.host.clone());
+                            let slot_num = self
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == spawned_id)
+                                .map(|s| s.cubicle_slot + 1)
+                                .unwrap_or(sess.cubicle_slot + 1);
+                            self.selected_host = None;
+                            self.selected_cubicle_slot = None;
+                            self.select_agent_and_walk(&spawned_id);
                             self.set_toast(
                                 format!(
-                                    "ONBOARDED {} TO DESK #{}",
+                                    "ONBOARDED {} ON {} (DESK #{})",
                                     sess.display_name,
-                                    sess.cubicle_slot + 1
+                                    spawned_host.to_ascii_uppercase(),
+                                    slot_num
                                 ),
                                 5.0,
                             );
-                            self.selected_agent_id = Some(sess.id);
                         }
                         Err(e) => self.set_toast(format!("Failed spawning terminal: {e}"), 5.0),
                     }
@@ -665,6 +836,8 @@ impl MidMngmntCore {
     }
 
     pub fn select_agent_and_walk(&mut self, id: &str) {
+        self.selected_host = None;
+        self.selected_cubicle_slot = None;
         self.selected_agent_id = Some(id.to_string());
         self.voice.play_chime(ChimeKind::Select);
         if let Some(agent) = self.sessions.iter().find(|s| s.id == id) {
@@ -688,6 +861,8 @@ impl MidMngmntCore {
     pub fn open_inspect(&mut self, id: &str) {
         // Drop any previous attach pipe cleanly before switching agents.
         self.terminal_view = None;
+        self.selected_host = None;
+        self.selected_cubicle_slot = None;
         self.selected_agent_id = Some(id.to_string());
         self.inspect_open = true;
         self.terminal_refresh_timer = 0.0;
@@ -1100,6 +1275,8 @@ impl MidMngmntCore {
             }
         }
         self.sync_hosts_and_sessions();
+        self.selected_host = None;
+        self.selected_cubicle_slot = None;
         self.selected_agent_id = self.sessions.first().map(|s| s.id.clone());
     }
 
@@ -1125,7 +1302,7 @@ impl MidMngmntCore {
             return;
         };
 
-        // Check if user clicked on an agent's cubicle first.
+        // 1. Check if user clicked on an occupied agent's cubicle first.
         for agent in &self.sessions {
             let slot = self.layout.cubicle_for_slot(agent.cubicle_slot);
             let d = Vec2::new(slot.center.x, slot.center.z).distance(floor_xz);
@@ -1136,7 +1313,24 @@ impl MidMngmntCore {
             }
         }
 
-        // Otherwise smart A* click-to-walk around cubicles and through doorways!
+        // 2. Next check if user clicked on an unoccupied cubicle desk (select its host + slot).
+        for slot in &self.layout.cubicles {
+            if self.layout.is_cubicle_occupied(slot.slot_index, &self.sessions) {
+                continue;
+            }
+            let d = Vec2::new(slot.center.x, slot.center.z).distance(floor_xz);
+            if d < 1.35
+                && let Some(pod) = self.layout.host_pods.get(slot.pod_index)
+            {
+                let host_name = pod.host_name.clone();
+                let slot_idx = slot.slot_index;
+                self.select_host_and_walk(&host_name, Some(slot_idx));
+                return;
+            }
+        }
+
+        // 3. Empty floor outside cubicles: clear all selection AND A* walk to clicked floor point!
+        self.clear_selection();
         self.player.set_walk_destination(floor_xz, &self.layout);
     }
 
@@ -1187,6 +1381,8 @@ impl MidMngmntCore {
                 player: &self.player,
                 camera: &self.camera,
                 selected_agent_id: self.selected_agent_id.as_deref(),
+                selected_host: self.selected_host.as_deref(),
+                selected_cubicle_slot: self.selected_cubicle_slot,
                 inspect_open: self.inspect_open,
                 terminal_snapshot: terminal_snapshot.as_ref(),
                 terminal_focused,
@@ -1195,6 +1391,7 @@ impl MidMngmntCore {
                 spawn_open: &mut self.spawn_open,
                 spawn_name: &mut self.spawn_name,
                 spawn_cmd: &mut self.spawn_cmd,
+                spawn_host: &mut self.spawn_host,
                 voice_state,
                 waveform_bars: &waveform,
                 stt_backend: &stt_backend,
@@ -1229,8 +1426,13 @@ impl MidMngmntCore {
         }
         if self.egui_ctx.egui_wants_keyboard_input() {
             if code == KeyCode::Escape {
-                self.close_inspect();
-                self.spawn_open = false;
+                if self.spawn_open {
+                    self.spawn_open = false;
+                } else if self.inspect_open {
+                    self.close_inspect();
+                } else {
+                    self.clear_selection();
+                }
             }
             return;
         }
@@ -1309,14 +1511,23 @@ impl MidMngmntCore {
                 self.toggle_adapter_mode();
             }
             KeyCode::KeyN => {
-                self.spawn_open = !self.spawn_open;
+                if self.spawn_open {
+                    self.spawn_open = false;
+                } else {
+                    self.open_spawn_modal(None);
+                }
             }
             KeyCode::Tab => {
                 self.cycle_selected_agent();
             }
             KeyCode::Escape => {
-                self.close_inspect();
-                self.spawn_open = false;
+                if self.spawn_open {
+                    self.spawn_open = false;
+                } else if self.inspect_open {
+                    self.close_inspect();
+                } else if self.selected_agent_id.is_some() || self.selected_host.is_some() {
+                    self.clear_selection();
+                }
             }
             _ => {}
         }
@@ -1569,6 +1780,8 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
         &core.sessions,
         &core.player,
         core.selected_agent_id.as_deref(),
+        core.selected_host.as_deref(),
+        core.selected_cubicle_slot,
         &core.camera,
         &params,
         1.0,
@@ -1847,6 +2060,8 @@ impl ApplicationHandler for WindowedApp {
                                 &self.core.sessions,
                                 &self.core.player,
                                 self.core.selected_agent_id.as_deref(),
+                                self.core.selected_host.as_deref(),
+                                self.core.selected_cubicle_slot,
                                 &self.core.camera,
                                 &params,
                                 scale,
@@ -1982,5 +2197,176 @@ mod tests {
                 .iter()
                 .all(|h| !mid_core::is_swarm_host_name(&h.name))
         );
+    }
+
+    #[test]
+    fn layered_escape_and_empty_floor_click_unselect_without_reselecting_on_update() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, true));
+        assert!(core.selected_agent_id.is_some());
+        assert!(core.inspect_open);
+
+        // Open spawn modal on top of inspect.
+        core.open_spawn_modal(None);
+        assert!(core.spawn_open);
+
+        // Esc 1: closes spawn modal, keeps inspect & agent selected.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.spawn_open);
+        assert!(core.inspect_open);
+        assert!(core.selected_agent_id.is_some());
+
+        // Esc 2: closes inspect, keeps agent selected.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.inspect_open);
+        assert!(core.selected_agent_id.is_some());
+
+        // Esc 3: clears selection completely.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(core.selected_agent_id.is_none());
+        assert!(core.selected_host.is_none());
+        assert!(core.selected_cubicle_slot.is_none());
+
+        // Running update/sync (even while walking near a cubicle) must NOT force re-selection.
+        if let Some(first) = core.sessions.first() {
+            let slot = core.layout.cubicle_for_slot(first.cubicle_slot);
+            core.player.pos = slot.inspect_stand_pos;
+            core.player.is_moving = true;
+        }
+        for _ in 0..5 {
+            core.update(0.05);
+        }
+        assert!(
+            core.selected_agent_id.is_none(),
+            "update/sync must not override an unselected state"
+        );
+
+        // Shortcuts with nothing selected must remain safe no-ops.
+        for key in [
+            KeyCode::KeyE,
+            KeyCode::KeyT,
+            KeyCode::KeyH,
+            KeyCode::KeyF,
+            KeyCode::KeyK,
+        ] {
+            core.handle_shortcut_key(key);
+        }
+        assert!(!core.inspect_open);
+        assert!(core.selected_agent_id.is_none());
+
+        // Select an agent, then click empty open floor -> unselects AND walks.
+        let first_id = core.sessions[0].id.clone();
+        core.select_agent_and_walk(&first_id);
+        assert_eq!(core.selected_agent_id.as_deref(), Some(first_id.as_str()));
+
+        let open_floor = core.layout.spawn_pos;
+        let sp = core
+            .camera
+            .world_to_screen(open_floor, 1280.0, 720.0)
+            .expect("spawn_pos visible on screen");
+        core.handle_world_click(sp.x, sp.y, 1280.0, 720.0);
+        assert!(core.selected_agent_id.is_none());
+        assert!(core.selected_host.is_none());
+        assert!(core.player.walk_target.is_some());
+    }
+
+    #[test]
+    fn host_and_vacant_cubicle_selection_and_targeted_spawn_work() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+
+        // Default spawn name must never be the confusing hardcoded "helper-02".
+        assert_ne!(core.spawn_name, "helper-02");
+        assert!(core.spawn_name.starts_with("agent-"));
+
+        // Find a remote host (e.g. macbookpro) and verify selecting an unoccupied cubicle selects that host.
+        let remote_host = core
+            .hosts
+            .iter()
+            .find(|h| !h.is_local && h.connected && !mid_core::is_swarm_host_name(&h.name))
+            .expect("mock mode includes a connected remote host")
+            .name
+            .clone();
+
+        // Click via HudAction::SelectHost -> mutually exclusive with agent selection.
+        core.handle_hud_actions(vec![HudAction::SelectHost {
+            host_name: remote_host.clone(),
+            cubicle_slot: None,
+        }]);
+        assert!(core.selected_agent_id.is_none());
+        assert_eq!(core.selected_host.as_deref(), Some(remote_host.as_str()));
+        assert!(core.selected_cubicle_slot.is_some());
+
+        // Pressing [N] with a host selected pre-fills spawn_host to that host.
+        core.handle_shortcut_key(KeyCode::KeyN);
+        assert!(core.spawn_open);
+        assert_eq!(core.spawn_host, remote_host);
+
+        // Spawn a new agent onto that remote host.
+        let before_count = core
+            .sessions
+            .iter()
+            .filter(|s| s.host == remote_host)
+            .count();
+        core.handle_hud_actions(vec![HudAction::SpawnNewAgent {
+            name: "agent-01".to_string(),
+            command: "sh".to_string(),
+            host: Some(remote_host.clone()),
+        }]);
+
+        let after_count = core
+            .sessions
+            .iter()
+            .filter(|s| s.host == remote_host)
+            .count();
+        assert_eq!(after_count, before_count + 1);
+        assert!(core.selected_host.is_none());
+        assert!(core.selected_cubicle_slot.is_none());
+        let sel_id = core
+            .selected_agent_id
+            .as_deref()
+            .expect("newly spawned agent should be selected");
+        let spawned = core
+            .sessions
+            .iter()
+            .find(|s| s.id == sel_id)
+            .expect("spawned session present");
+        assert_eq!(spawned.host, remote_host);
+
+        // Next generated default name must skip "agent-01" and return "agent-02".
+        assert_eq!(
+            MidMngmntCore::next_available_agent_name(&core.sessions),
+            "agent-02"
+        );
+
+        // Clicking an unoccupied cubicle directly in the 3D world selects its host + cubicle slot.
+        if let Some(vacant) = core
+            .layout
+            .cubicles
+            .iter()
+            .find(|slot| !core.layout.is_cubicle_occupied(slot.slot_index, &core.sessions))
+            .copied()
+        {
+            let expected_host = core.layout.host_pods[vacant.pod_index].host_name.clone();
+            if let Some(sp) = core
+                .camera
+                .world_to_screen(vacant.center, 1280.0, 720.0)
+            {
+                core.handle_world_click(sp.x, sp.y, 1280.0, 720.0);
+                assert!(core.selected_agent_id.is_none());
+                assert_eq!(core.selected_host.as_deref(), Some(expected_host.as_str()));
+                assert_eq!(core.selected_cubicle_slot, Some(vacant.slot_index));
+            }
+        }
+
+        // Exercise HUD frame rendering across all selection/menu states without panicking.
+        let (mut d1, _) = core.run_egui_frame(1280, 720, 1.0); // host selected
+        d1.clear();
+        core.handle_hud_actions(vec![HudAction::ClearSelection]);
+        assert!(core.selected_agent_id.is_none());
+        assert!(core.selected_host.is_none());
+        let (mut d2, _) = core.run_egui_frame(1280, 720, 1.0); // nothing selected
+        d2.clear();
+        core.open_spawn_modal(Some(&remote_host));
+        let (mut d3, _) = core.run_egui_frame(1280, 720, 1.0); // spawn modal open
+        d3.clear();
     }
 }

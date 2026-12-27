@@ -959,6 +959,25 @@ impl OfficeLayout {
         self.host_pods.iter().find(|p| p.host_name == host_name)
     }
 
+    /// Return `true` if any active `AgentSession` currently occupies `slot_index`.
+    pub fn is_cubicle_occupied(&self, slot_index: usize, sessions: &[AgentSession]) -> bool {
+        sessions.iter().any(|s| s.cubicle_slot == slot_index)
+    }
+
+    /// Return the first unoccupied `CubicleSlot` inside `host_name`'s pod, if any.
+    pub fn first_free_cubicle_for_host(
+        &self,
+        host_name: &str,
+        sessions: &[AgentSession],
+    ) -> Option<&CubicleSlot> {
+        let pod = self.pod_for_host(host_name)?;
+        pod.cubicle_indices
+            .iter()
+            .copied()
+            .find(|&slot_idx| !self.is_cubicle_occupied(slot_idx, sessions))
+            .and_then(|slot_idx| self.cubicles.get(slot_idx))
+    }
+
     /// Assign each `AgentSession`'s `cubicle_slot` so every agent sits inside its own host's pod.
     ///
     /// Preserves existing valid in-pod slot assignments when possible so workers don't jump desks
@@ -1944,5 +1963,64 @@ mod tests {
         player.update(1.0 / 60.0, Vec2::new(1.0, 0.0), &layout);
         assert!(player.walk_path.is_empty());
         assert!(player.walk_target.is_none());
+    }
+
+    #[test]
+    fn occupancy_and_first_free_cubicle_helpers_work_for_empty_partial_and_full_pods() {
+        let specs = [
+            HostPodSpec {
+                host_name: "alkonost".into(),
+                is_local: true,
+                connected: true,
+                agent_count: 1,
+            },
+            HostPodSpec {
+                host_name: "macbookpro".into(),
+                is_local: false,
+                connected: true,
+                agent_count: 0,
+            },
+            HostPodSpec {
+                host_name: "matrix".into(),
+                is_local: false,
+                connected: true,
+                agent_count: 2,
+            },
+        ];
+        let layout = OfficeLayout::build_for_hosts(&specs);
+
+        let mock = MockHerdrAdapter::new("occupancy-test");
+        let mut sessions: Vec<AgentSession> = mock
+            .poll_sessions()
+            .into_iter()
+            .filter(|s| s.host == "matrix" || s.id == "mock-t1")
+            .collect();
+        layout.assign_cubicle_slots(&mut sessions);
+
+        // alkonost: 1 occupied, 1 free (pod has 2 cubicles).
+        let alk_pod = layout.pod_for_host("alkonost").unwrap();
+        assert!(layout.is_cubicle_occupied(alk_pod.cubicle_indices[0], &sessions));
+        assert!(!layout.is_cubicle_occupied(alk_pod.cubicle_indices[1], &sessions));
+        let alk_free = layout
+            .first_free_cubicle_for_host("alkonost", &sessions)
+            .expect("alkonost should have 1 free cubicle");
+        assert_eq!(alk_free.slot_index, alk_pod.cubicle_indices[1]);
+
+        // macbookpro: 0 agents -> first cubicle is free.
+        let mbp_pod = layout.pod_for_host("macbookpro").unwrap();
+        assert!(!layout.is_cubicle_occupied(mbp_pod.cubicle_indices[0], &sessions));
+        let mbp_free = layout
+            .first_free_cubicle_for_host("macbookpro", &sessions)
+            .expect("macbookpro should have a free cubicle");
+        assert_eq!(mbp_free.slot_index, mbp_pod.cubicle_indices[0]);
+
+        // matrix: 2/2 occupied -> None free.
+        let mtx_pod = layout.pod_for_host("matrix").unwrap();
+        assert!(layout.is_cubicle_occupied(mtx_pod.cubicle_indices[0], &sessions));
+        assert!(layout.is_cubicle_occupied(mtx_pod.cubicle_indices[1], &sessions));
+        assert!(layout.first_free_cubicle_for_host("matrix", &sessions).is_none());
+
+        // Unknown host -> None.
+        assert!(layout.first_free_cubicle_for_host("nonexistent", &sessions).is_none());
     }
 }

@@ -31,6 +31,11 @@ pub struct TerminalRenderSnapshot {
 #[derive(Debug, Clone)]
 pub enum HudAction {
     SelectAgent(String),
+    SelectHost {
+        host_name: String,
+        cubicle_slot: Option<usize>,
+    },
+    ClearSelection,
     InspectAgent(String),
     CloseInspect,
     HurryUp(String),
@@ -47,7 +52,12 @@ pub enum HudAction {
     ToggleHum,
     ToggleSwarm,
     ToggleAdapterMode,
-    SpawnNewAgent { name: String, command: String },
+    OpenSpawnModal { host: Option<String> },
+    SpawnNewAgent {
+        name: String,
+        command: String,
+        host: Option<String>,
+    },
     SpeakSummary(String),
 }
 
@@ -69,6 +79,8 @@ pub struct HudState<'a> {
     pub player: &'a PlayerState,
     pub camera: &'a OfficeCamera,
     pub selected_agent_id: Option<&'a str>,
+    pub selected_host: Option<&'a str>,
+    pub selected_cubicle_slot: Option<usize>,
     pub inspect_open: bool,
     pub terminal_snapshot: Option<&'a TerminalRenderSnapshot>,
     pub terminal_focused: bool,
@@ -77,6 +89,7 @@ pub struct HudState<'a> {
     pub spawn_open: &'a mut bool,
     pub spawn_name: &'a mut String,
     pub spawn_cmd: &'a mut String,
+    pub spawn_host: &'a mut String,
     pub voice_state: VoiceState,
     pub waveform_bars: &'a [f32; 32],
     pub stt_backend: &'a str,
@@ -148,14 +161,19 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
     let mut actions = Vec::new();
     let counts = AgentCounts::from_sessions(state.sessions);
 
-    // 1. Floating World-Space Host Pod Banners.
-    draw_host_pod_banners(ctx, state);
+    // 1. Floating World-Space Host Pod Banners (clickable to select a host/machine).
+    draw_host_pod_banners(ctx, state, &mut actions);
 
-    // 2. Diegetic World-Space Cubicle Agent Labels + Speech Bubbles + Context Action Menu.
+    // 2. Diegetic World-Space Cubicle Agent Labels + Speech Bubbles.
     draw_world_labels(ctx, state, &mut actions);
 
     // 3. Top-Left Main Status Header (`MidMngmnt v1.0.0`, `herdr-core // ...`, hosts, live counts).
     draw_top_left_header(ctx, state, counts, &mut actions);
+
+    // 4. Top-Right Manager Context Action Menu (when inspect panel is closed and an agent or host is selected).
+    if !state.inspect_open {
+        draw_top_right_action_menu(ctx, state, &mut actions);
+    }
 
     // 4. Top-Center Deadpan Memo Toast.
     if let Some(memo) = state.memo_toast {
@@ -197,7 +215,7 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
     actions
 }
 
-fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>) {
+fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudAction>) {
     // Collect projected agent nameplate positions so pod banners never collide with them.
     let agent_anchors: Vec<Pos2> = state
         .sessions
@@ -275,6 +293,14 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>) {
             }
         }
 
+        let is_selected_host = state.selected_host == Some(pod.host_name.as_str());
+        let border_w = if is_selected_host { 2.2 } else { 1.4 };
+        let fill_col = if is_selected_host {
+            from_rgba_unmultiplied_const(22, 34, 42, 246)
+        } else {
+            from_rgba_unmultiplied_const(11, 17, 22, 236)
+        };
+
         egui::Area::new(egui::Id::unique(("host_pod_banner", idx, &pod.host_name)))
             .fade_in(false)
             .fixed_pos(Pos2::new(
@@ -282,11 +308,10 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>) {
                 y.clamp(16.0, state.viewport_h - 64.0),
             ))
             .order(egui::Order::Background)
-            .interactable(false)
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(from_rgba_unmultiplied_const(11, 17, 22, 236))
-                    .stroke(Stroke::new(1.4, accent))
+                let resp = Frame::new()
+                    .fill(fill_col)
+                    .stroke(Stroke::new(border_w, accent))
                     .corner_radius(CornerRadius::same(2))
                     .inner_margin(Margin::symmetric(8, 3))
                     .show(ui, |ui| {
@@ -306,14 +331,26 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>) {
                                 RichText::new(&label)
                                     .font(FontId::monospace(10.5))
                                     .strong()
-                                    .color(if pod.connected {
+                                    .color(if is_selected_host {
+                                        TEXT_PRIMARY
+                                    } else if pod.connected {
                                         accent
                                     } else {
                                         TEXT_MUTED
                                     }),
                             );
                         });
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                if resp.clicked() {
+                    actions.push(HudAction::SelectHost {
+                        host_name: pod.host_name.clone(),
+                        cubicle_slot: None,
                     });
+                }
             });
     }
 }
@@ -583,64 +620,98 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
                 });
         }
     }
+}
 
-    // Floating Context Action Menu anchored cleanly beside the middle-manager player avatar.
-    if !state.inspect_open
-        && let Some(sel_id) = state.selected_agent_id
+/// Top-Right Manager Context Action Menu anchored cleanly in the non-overlapping top-right corner
+/// (the same corner expanded by `inspect_overlay` when `[E] INSPECT` is opened).
+fn draw_top_right_action_menu(
+    ctx: &Context,
+    state: &HudState<'_>,
+    actions: &mut Vec<HudAction>,
+) {
+    if let Some(sel_id) = state.selected_agent_id
         && let Some(agent) = state.sessions.iter().find(|a| a.id == sel_id)
     {
-        let player_anchor = state.player.pos + Vec3::new(-0.3, 1.55, 0.0);
-        let (menu_x, menu_y) = if let Some(sp) =
-            state
-                .camera
-                .world_to_screen(player_anchor, state.viewport_w, state.viewport_h)
-        {
-            (
-                (sp.x - 172.0).clamp(18.0, state.viewport_w - 202.0),
-                (sp.y - 68.0).clamp(136.0, state.viewport_h - 196.0),
-            )
+        let border_col = if agent.is_swarm() {
+            COL_SWARM
         } else {
-            (18.0, 152.0)
+            BORDER_SLATE
         };
 
         egui::Area::new(egui::Id::unique("context_action_menu"))
             .fade_in(false)
-            .fixed_pos(Pos2::new(menu_x, menu_y))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(BG_PANEL_DEEP)
-                    .stroke(Stroke::new(1.4, BORDER_SLATE))
+                    .stroke(Stroke::new(1.5, border_col))
                     .corner_radius(CornerRadius::same(2))
-                    .inner_margin(Margin::symmetric(10, 7))
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.set_min_width(158.0);
-                        if agent.is_swarm() {
-                            ui.label(
-                                RichText::new(format!("> {} [AG-SWARM]", agent.codename))
-                                    .font(FontId::monospace(10.5))
-                                    .strong()
-                                    .color(COL_SWARM),
+                        ui.set_width(252.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("[×]")
+                                                    .font(FontId::monospace(10.5))
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .on_hover_text("Unselect [ESC]")
+                                        .clicked()
+                                    {
+                                        actions.push(HudAction::ClearSelection);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let header = if agent.is_swarm() {
+                                                RichText::new(format!(
+                                                    "> {} [AG-SWARM]",
+                                                    agent.codename
+                                                ))
+                                                .font(FontId::monospace(11.0))
+                                                .strong()
+                                                .color(COL_SWARM)
+                                            } else {
+                                                RichText::new(format!(
+                                                    "> {} [{}]",
+                                                    agent.codename, agent.host
+                                                ))
+                                                .font(FontId::monospace(11.0))
+                                                .strong()
+                                                .color(TEXT_PRIMARY)
+                                            };
+                                            ui.add(egui::Label::new(header).truncate());
+                                        },
+                                    );
+                                },
                             );
-                            ui.add_space(2.0);
+                        });
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        if agent.is_swarm() {
                             if menu_row(ui, "[E] INSPECT FEED", TEXT_PRIMARY) {
                                 actions.push(HudAction::InspectAgent(agent.id.clone()));
                             }
                             if menu_row(ui, "[G] TOGGLE SWARM", COL_SWARM_SOFT) {
                                 actions.push(HudAction::ToggleSwarm);
                             }
+                            ui.add_space(2.0);
                             ui.label(
                                 RichText::new("OBSERVE-ONLY WORKER")
                                     .font(FontId::monospace(9.5))
                                     .color(TEXT_MUTED),
                             );
                         } else {
-                            ui.label(
-                                RichText::new(format!("> {} [{}]", agent.codename, agent.host))
-                                    .font(FontId::monospace(10.5))
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.add_space(2.0);
                             if menu_row(ui, "[E] INSPECT", TEXT_PRIMARY) {
                                 actions.push(HudAction::InspectAgent(agent.id.clone()));
                             }
@@ -653,6 +724,199 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
                             if menu_row(ui, "[T] ASSIGN TASK", Color32::from_rgb(164, 210, 232)) {
                                 actions.push(HudAction::InspectAgent(agent.id.clone()));
                             }
+                        }
+
+                        ui.add_space(4.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("[ESC] UNSELECT")
+                                        .font(FontId::monospace(9.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            actions.push(HudAction::ClearSelection);
+                        }
+                    });
+            });
+        return;
+    }
+
+    if let Some(host_name) = state.selected_host {
+        let host_info = state.hosts.iter().find(|h| h.name == host_name);
+        let pod = state.layout.pod_for_host(host_name);
+        let is_swarm = mid_core::is_swarm_host_name(host_name);
+        let is_local = host_info
+            .map(|h| h.is_local)
+            .or_else(|| pod.map(|p| p.is_local))
+            .unwrap_or(false);
+        let connected = host_info
+            .map(|h| h.connected)
+            .or_else(|| pod.map(|p| p.connected))
+            .unwrap_or(false);
+        let active_count = state
+            .sessions
+            .iter()
+            .filter(|s| s.host == host_name)
+            .count();
+        let total_desks = pod.map(|p| p.cubicle_indices.len()).unwrap_or(0);
+        let vacant_desks = total_desks.saturating_sub(active_count);
+
+        let accent = if is_swarm {
+            COL_SWARM
+        } else if !connected {
+            COL_BLOCKED
+        } else if let Some(p) = pod {
+            accent_to_color32(p.accent_color)
+        } else {
+            COL_PHOSPHOR
+        };
+
+        let (badge_txt, badge_col) = if is_swarm {
+            ("SWARM", COL_SWARM)
+        } else if !connected {
+            ("OFFLINE", COL_BLOCKED)
+        } else if is_local {
+            ("LOCAL", COL_IDLE)
+        } else {
+            ("REMOTE", accent)
+        };
+
+        let host_display = if is_swarm {
+            host_name
+                .strip_prefix("swarm:")
+                .unwrap_or(host_name)
+                .to_ascii_uppercase()
+        } else {
+            host_name.to_ascii_uppercase()
+        };
+
+        let subtitle = if let Some(slot_idx) = state.selected_cubicle_slot
+            && !state.layout.is_cubicle_occupied(slot_idx, state.sessions)
+        {
+            format!(
+                "DESK #{:02} VACANT // {} ACTIVE",
+                slot_idx + 1,
+                active_count
+            )
+        } else {
+            format!(
+                "{} ACTIVE // {} VACANT DESK{}",
+                active_count,
+                vacant_desks,
+                if vacant_desks == 1 { "" } else { "S" }
+            )
+        };
+
+        egui::Area::new(egui::Id::unique("context_action_menu"))
+            .fade_in(false)
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(BG_PANEL_DEEP)
+                    .stroke(Stroke::new(1.5, accent))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(252.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("[×]")
+                                                    .font(FontId::monospace(10.5))
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .on_hover_text("Unselect [ESC]")
+                                        .clicked()
+                                    {
+                                        actions.push(HudAction::ClearSelection);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "> HOST: {host_display}"
+                                                    ))
+                                                    .font(FontId::monospace(11.0))
+                                                    .strong()
+                                                    .color(accent),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("[{badge_txt}]"))
+                                                    .font(FontId::monospace(9.5))
+                                                    .strong()
+                                                    .color(badge_col),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                        ui.label(
+                            RichText::new(subtitle)
+                                .font(FontId::monospace(9.5))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        if is_swarm {
+                            if menu_row(ui, "[G] TOGGLE SWARM", COL_SWARM_SOFT) {
+                                actions.push(HudAction::ToggleSwarm);
+                            }
+                            ui.label(
+                                RichText::new("OBSERVE-ONLY SWARM")
+                                    .font(FontId::monospace(9.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        } else if !connected {
+                            ui.label(
+                                RichText::new("HOST OFFLINE")
+                                    .font(FontId::monospace(11.0))
+                                    .strong()
+                                    .color(COL_BLOCKED),
+                            );
+                            ui.label(
+                                RichText::new("CONNECT IN HERDR-CORE TO SPAWN")
+                                    .font(FontId::monospace(9.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        } else if menu_row(ui, "[N] NEW AGENT", COL_PHOSPHOR) {
+                            actions.push(HudAction::OpenSpawnModal {
+                                host: Some(host_name.to_string()),
+                            });
+                        }
+
+                        ui.add_space(4.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("[ESC] UNSELECT")
+                                        .font(FontId::monospace(9.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            actions.push(HudAction::ClearSelection);
                         }
                     });
             });
@@ -792,7 +1056,11 @@ fn draw_bottom_right_minimap(
                             actions.push(HudAction::ToggleSwarm);
                         }
                         if small_btn(ui, "[N] +AGENT", *state.spawn_open) {
-                            *state.spawn_open = !*state.spawn_open;
+                            if *state.spawn_open {
+                                *state.spawn_open = false;
+                            } else {
+                                actions.push(HudAction::OpenSpawnModal { host: None });
+                            }
                         }
                     });
                 });
@@ -885,6 +1153,8 @@ fn draw_bottom_right_minimap(
                                 project_iso(b.min_x, b.max_z),
                             ];
                             let is_swarm_pod = mid_core::is_swarm_host_name(&pod.host_name);
+                            let is_selected_pod =
+                                state.selected_host == Some(pod.host_name.as_str());
                             let accent = if is_swarm_pod {
                                 COL_SWARM
                             } else {
@@ -894,12 +1164,27 @@ fn draw_bottom_right_minimap(
                                 accent.r(),
                                 accent.g(),
                                 accent.b(),
-                                if is_swarm_pod { 44 } else { 28 },
+                                if is_selected_pod {
+                                    78
+                                } else if is_swarm_pod {
+                                    44
+                                } else {
+                                    28
+                                },
                             );
                             painter.add(egui::Shape::convex_polygon(
                                 pod_pts.to_vec(),
                                 fill,
-                                Stroke::new(if is_swarm_pod { 1.6 } else { 1.3 }, accent),
+                                Stroke::new(
+                                    if is_selected_pod {
+                                        2.1
+                                    } else if is_swarm_pod {
+                                        1.6
+                                    } else {
+                                        1.3
+                                    },
+                                    accent,
+                                ),
                             ));
                         }
 
@@ -912,10 +1197,23 @@ fn draw_bottom_right_minimap(
                                 project_iso(c.x + 1.1, c.z + 0.75),
                                 project_iso(c.x - 1.1, c.z + 0.75),
                             ];
+                            let is_sel_vacant = state.selected_agent_id.is_none()
+                                && state.selected_cubicle_slot == Some(slot.slot_index);
                             painter.add(egui::Shape::convex_polygon(
                                 pts.to_vec(),
-                                Color32::from_rgb(76, 86, 84),
-                                Stroke::new(0.7, Color32::from_rgb(132, 140, 132)),
+                                if is_sel_vacant {
+                                    Color32::from_rgb(60, 96, 86)
+                                } else {
+                                    Color32::from_rgb(76, 86, 84)
+                                },
+                                Stroke::new(
+                                    if is_sel_vacant { 1.4 } else { 0.7 },
+                                    if is_sel_vacant {
+                                        COL_PHOSPHOR
+                                    } else {
+                                        Color32::from_rgb(132, 140, 132)
+                                    },
+                                ),
                             ));
                         }
 
@@ -980,7 +1278,7 @@ fn draw_bottom_right_minimap(
                             TEXT_MUTED,
                         );
 
-                        // Clicking near an agent dot on the minimap selects them!
+                        // Clicking near an agent dot selects them; otherwise clicking inside a HostPod selects that host!
                         if resp.clicked()
                             && let Some(pos) = resp.interact_pointer_pos()
                         {
@@ -995,6 +1293,23 @@ fn draw_bottom_right_minimap(
                             }
                             if let Some((id, _)) = best {
                                 actions.push(HudAction::SelectAgent(id.to_string()));
+                            } else {
+                                // Invert isometric minimap projection back to world `(wx, wz)`.
+                                let u_raw = (pos.x - map_center.x) / scale + mid_u;
+                                let v_raw = ((pos.y - map_center.y) / scale + mid_v) / 0.55;
+                                let wx = 0.5 * (u_raw + v_raw);
+                                let wz = 0.5 * (v_raw - u_raw);
+                                if let Some(pod) = state.layout.host_pods.iter().find(|p| {
+                                    wx >= p.bounds.min_x
+                                        && wx <= p.bounds.max_x
+                                        && wz >= p.bounds.min_z
+                                        && wz <= p.bounds.max_z
+                                }) {
+                                    actions.push(HudAction::SelectHost {
+                                        host_name: pod.host_name.clone(),
+                                        cubicle_slot: None,
+                                    });
+                                }
                             }
                         }
                     });
@@ -1744,6 +2059,17 @@ fn brighten_color(c: Color32) -> Color32 {
 }
 
 fn draw_spawn_modal(ctx: &Context, state: &mut HudState<'_>, actions: &mut Vec<HudAction>) {
+    let physical_hosts: Vec<&HostInfo> = state
+        .hosts
+        .iter()
+        .filter(|h| !mid_core::is_swarm_host_name(&h.name))
+        .collect();
+    let selected_host_info = physical_hosts
+        .iter()
+        .copied()
+        .find(|h| h.name == *state.spawn_host);
+    let selected_host_online = selected_host_info.map(|h| h.connected).unwrap_or(true);
+
     egui::Area::new(egui::Id::unique("spawn_agent_modal"))
         .fade_in(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1755,7 +2081,7 @@ fn draw_spawn_modal(ctx: &Context, state: &mut HudState<'_>, actions: &mut Vec<H
                 .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_width(360.0);
+                    ui.set_width(390.0);
                     ui.label(
                         RichText::new("ONBOARD NEW PERSISTENT WORKER")
                             .font(FontId::monospace(13.0))
@@ -1763,42 +2089,118 @@ fn draw_spawn_modal(ctx: &Context, state: &mut HudState<'_>, actions: &mut Vec<H
                             .color(COL_PHOSPHOR),
                     );
                     ui.separator();
+
+                    ui.label(
+                        RichText::new("TARGET MACHINE / HOST:")
+                            .font(FontId::monospace(10.5))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(2.0);
+                    if physical_hosts.is_empty() {
+                        ui.label(
+                            RichText::new("LOCAL HOST (DEFAULT)")
+                                .font(FontId::monospace(11.0))
+                                .color(COL_IDLE),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for host in &physical_hosts {
+                                let is_sel = *state.spawn_host == host.name;
+                                let tag = if !host.connected {
+                                    "OFFLINE"
+                                } else if host.is_local {
+                                    "LOCAL"
+                                } else {
+                                    "REMOTE"
+                                };
+                                let label = format!("{} [{}]", host.name, tag);
+                                let accent = if !host.connected {
+                                    COL_BLOCKED
+                                } else if host.is_local {
+                                    COL_IDLE
+                                } else {
+                                    state
+                                        .layout
+                                        .pod_for_host(&host.name)
+                                        .map(|p| accent_to_color32(p.accent_color))
+                                        .unwrap_or(COL_PHOSPHOR)
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .font(FontId::monospace(10.5))
+                                        .strong()
+                                        .color(if !host.connected {
+                                            TEXT_MUTED
+                                        } else if is_sel {
+                                            accent
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                )
+                                .fill(if is_sel {
+                                    Color32::from_rgb(24, 42, 46)
+                                } else {
+                                    Color32::from_rgb(16, 23, 28)
+                                })
+                                .stroke(Stroke::new(
+                                    if is_sel { 1.6 } else { 1.0 },
+                                    if is_sel { accent } else { BORDER_SLATE },
+                                ));
+                                if ui.add_enabled(host.connected, btn).clicked() {
+                                    *state.spawn_host = host.name.clone();
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(6.0);
                     ui.label(RichText::new("AGENT CODENAME:").font(FontId::monospace(10.5)));
                     ui.add(
                         egui::TextEdit::singleline(state.spawn_name)
-                            .desired_width(330.0)
-                            .font(FontId::monospace(12.0)),
+                            .desired_width(360.0)
+                            .font(FontId::monospace(12.0))
+                            .hint_text("e.g. agent-01 (blank for auto)"),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("COMMAND (herdr-core terminal.run):")
+                        RichText::new("COMMAND (herdr-core terminal.run; blank = default shell):")
                             .font(FontId::monospace(10.5)),
                     );
                     ui.add(
                         egui::TextEdit::singleline(state.spawn_cmd)
-                            .desired_width(330.0)
-                            .font(FontId::monospace(12.0)),
+                            .desired_width(360.0)
+                            .font(FontId::monospace(12.0))
+                            .hint_text("sh"),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .button(
-                                RichText::new("ASSIGN DESK")
-                                    .font(FontId::monospace(12.0))
-                                    .color(COL_IDLE),
-                            )
-                            .clicked()
-                            && !state.spawn_name.trim().is_empty()
-                            && !state.spawn_cmd.trim().is_empty()
-                        {
+                        let assign_label = if state.spawn_host.trim().is_empty() {
+                            "ASSIGN DESK".to_string()
+                        } else {
+                            format!("ASSIGN DESK ON {}", state.spawn_host.to_ascii_uppercase())
+                        };
+                        let assign_btn = egui::Button::new(
+                            RichText::new(assign_label)
+                                .font(FontId::monospace(11.5))
+                                .strong()
+                                .color(if selected_host_online {
+                                    COL_IDLE
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                        );
+                        if ui.add_enabled(selected_host_online, assign_btn).clicked() {
+                            let host = (!state.spawn_host.trim().is_empty())
+                                .then(|| state.spawn_host.trim().to_string());
                             actions.push(HudAction::SpawnNewAgent {
                                 name: state.spawn_name.trim().to_string(),
                                 command: state.spawn_cmd.trim().to_string(),
+                                host,
                             });
                             *state.spawn_open = false;
                         }
                         if ui
-                            .button(RichText::new("CANCEL").font(FontId::monospace(12.0)))
+                            .button(RichText::new("CANCEL").font(FontId::monospace(11.5)))
                             .clicked()
                         {
                             *state.spawn_open = false;

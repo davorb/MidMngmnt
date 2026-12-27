@@ -285,9 +285,73 @@ fn extract_list_payload(val: &Value) -> (Vec<RawTerminal>, Vec<RawMachine>) {
     (terminals, machines)
 }
 
+fn resolve_self_terminal_id(cfg: &LiveHerdrConfig) -> Option<String> {
+    let env_session = std::env::var("HC_SESSION").ok();
+    let env_terminal_id = std::env::var("HC_TERMINAL_ID").ok();
+    resolve_self_terminal_id_with(
+        cfg.session.as_deref(),
+        cfg.env_overrides.is_empty(),
+        env_session.as_deref(),
+        env_terminal_id.as_deref(),
+    )
+}
+
+fn resolve_self_terminal_id_with(
+    cfg_session: Option<&str>,
+    env_overrides_empty: bool,
+    env_session: Option<&str>,
+    env_terminal_id: Option<&str>,
+) -> Option<String> {
+    // Only exclude our own HC_TERMINAL_ID when connecting to the same herdr-core session
+    // (avoid filtering unrelated terminals in isolated sessions with custom env overrides
+    // or an explicitly different `--session`).
+    if !env_overrides_empty {
+        return None;
+    }
+    let requested_session = cfg_session.map(str::trim).filter(|s| !s.is_empty());
+    let inherited_session = env_session.map(str::trim).filter(|s| !s.is_empty());
+    if requested_session.is_some() && requested_session != inherited_session {
+        return None;
+    }
+    env_terminal_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn build_terminal_run_params(
+    name: &str,
+    command: &str,
+    cwd: Option<&str>,
+    host: Option<&str>,
+    local_host: &str,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    let trimmed_name = name.trim();
+    if !trimmed_name.is_empty() {
+        map.insert("name".to_string(), Value::String(trimmed_name.to_string()));
+    }
+    let trimmed_cmd = command.trim();
+    if !trimmed_cmd.is_empty() {
+        map.insert("line".to_string(), Value::String(trimmed_cmd.to_string()));
+    }
+    if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        map.insert("cwd".to_string(), Value::String(dir.to_string()));
+    }
+    if let Some(target) = host
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && *h != local_host)
+    {
+        map.insert("on".to_string(), Value::String(target.to_string()));
+    }
+    Value::Object(map)
+}
+
 struct SharedLiveState {
     status: AdapterStatus,
     local_host: String,
+    /// Optional `HC_TERMINAL_ID` of MidMngmnt's own hosting terminal, excluded from cubicles.
+    self_terminal_id: Option<String>,
     /// Connected / configured remote machines reported by `terminal.list`.
     machines: BTreeMap<String, RawMachine>,
     /// Raw live terminals indexed by `address`.
@@ -304,12 +368,23 @@ impl SharedLiveState {
         Self {
             status,
             local_host,
+            self_terminal_id: None,
             machines: BTreeMap::new(),
             terminals: BTreeMap::new(),
             host_slot_map: HashMap::new(),
             agent_numbers: HashMap::new(),
             agent_counter: 0,
         }
+    }
+
+    fn set_self_terminal_id(&mut self, id: Option<String>) {
+        self.self_terminal_id = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+
+    fn is_self_terminal(&self, address: &str) -> bool {
+        self.self_terminal_id
+            .as_deref()
+            .is_some_and(|self_id| self_id == address)
     }
 
     fn set_machines(&mut self, list: Vec<RawMachine>) {
@@ -328,7 +403,7 @@ impl SharedLiveState {
         }
         self.terminals.clear();
         for t in list {
-            if t.state == "live" {
+            if t.state == "live" && !self.is_self_terminal(&t.address) {
                 self.ensure_slot(&t.address);
                 self.terminals.insert(t.address.clone(), t);
             }
@@ -338,7 +413,7 @@ impl SharedLiveState {
     }
 
     fn upsert_terminal(&mut self, t: RawTerminal) {
-        if t.state == "live" {
+        if t.state == "live" && !self.is_self_terminal(&t.address) {
             self.ensure_slot(&t.address);
             self.terminals.insert(t.address.clone(), t);
         } else {
@@ -645,6 +720,7 @@ impl LiveHerdrAdapter {
             live_count: initial_terminals.len(),
         };
         let mut state = SharedLiveState::new(status, local_host.clone());
+        state.set_self_terminal_id(resolve_self_terminal_id(&cfg));
         state.replace_snapshot(initial_terminals, Some(initial_machines));
 
         info!(
@@ -825,13 +901,22 @@ impl HerdrAdapter for LiveHerdrAdapter {
         command: &str,
         cwd: Option<&str>,
     ) -> Result<AgentSession> {
-        let mut params = json!({
-            "name": name,
-            "line": command,
-        });
-        if let Some(dir) = cwd {
-            params["cwd"] = Value::String(dir.to_string());
-        }
+        self.spawn_terminal_on(name, command, cwd, None)
+    }
+
+    fn spawn_terminal_on(
+        &self,
+        name: &str,
+        command: &str,
+        cwd: Option<&str>,
+        host: Option<&str>,
+    ) -> Result<AgentSession> {
+        let local_host = self
+            .shared
+            .read()
+            .map(|s| s.local_host.clone())
+            .unwrap_or_default();
+        let params = build_terminal_run_params(name, command, cwd, host, &local_host);
         let res = self.call_rpc("terminal.run", params)?;
         let raw: RawTerminal =
             serde_json::from_value(res).context("Failed to decode terminal.run result")?;
@@ -1147,5 +1232,141 @@ mod tests {
         }
         let _ = stop_cmd.output();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_terminal_run_params_handles_local_remote_and_optional_fields() {
+        // Local host omits `on`.
+        let local_none = build_terminal_run_params("worker-01", "claude", None, None, "alkonost");
+        assert_eq!(
+            local_none,
+            json!({ "name": "worker-01", "line": "claude" })
+        );
+        let local_explicit = build_terminal_run_params(
+            "worker-01",
+            "claude",
+            Some("/tmp/proj"),
+            Some("alkonost"),
+            "alkonost",
+        );
+        assert_eq!(
+            local_explicit,
+            json!({ "name": "worker-01", "line": "claude", "cwd": "/tmp/proj" })
+        );
+        assert!(local_explicit.get("on").is_none());
+
+        // Remote host includes `on`.
+        let remote = build_terminal_run_params(
+            "codex-mbp",
+            "codex",
+            Some(" /Users/davor/app "),
+            Some(" macbookpro "),
+            "alkonost",
+        );
+        assert_eq!(
+            remote,
+            json!({
+                "name": "codex-mbp",
+                "line": "codex",
+                "cwd": "/Users/davor/app",
+                "on": "macbookpro",
+            })
+        );
+
+        // Blank name, command, and cwd are omitted cleanly.
+        let minimal = build_terminal_run_params("   ", "  ", Some("  "), Some("matrix"), "alkonost");
+        assert_eq!(minimal, json!({ "on": "matrix" }));
+        assert!(minimal.get("name").is_none());
+        assert!(minimal.get("line").is_none());
+        assert!(minimal.get("cwd").is_none());
+    }
+
+    #[test]
+    fn shared_live_state_excludes_self_terminal_id_only() {
+        let status = AdapterStatus::ConnectedLive {
+            core_name: "alkonost".into(),
+            core_version: "0.1.23".into(),
+            live_count: 0,
+        };
+        let mut st = SharedLiveState::new(status, "alkonost".into());
+        st.set_self_terminal_id(Some("t1".into()));
+
+        let payload = json!({
+            "terminals": [
+                { "address": "t1", "name": "midmngmnt-host", "argv": ["bash"], "cwd": "/work", "state": "live" },
+                { "address": "t2", "name": "helper-02", "argv": ["sh"], "cwd": "/work", "state": "live" },
+                { "address": "matrix/t3", "name": "bash", "argv": ["bash"], "cwd": "/srv", "state": "live" }
+            ],
+            "machines": [
+                { "name": "matrix", "host": "matrix", "state": "connected" }
+            ]
+        });
+        let (terminals, machines) = extract_list_payload(&payload);
+        st.replace_snapshot(terminals, Some(machines));
+
+        let ids: Vec<String> = st.to_sessions().into_iter().map(|s| s.id).collect();
+        assert!(!ids.contains(&"t1".to_string()), "self terminal t1 must be excluded");
+        assert!(ids.contains(&"t2".to_string()), "helper-02 terminal must NOT be filtered");
+        assert!(ids.contains(&"matrix/t3".to_string()));
+
+        // Re-upserting self terminal via events must still be ignored.
+        let self_raw: RawTerminal = serde_json::from_value(json!({
+            "address": "t1",
+            "name": "midmngmnt-host",
+            "argv": ["bash"],
+            "cwd": "/work",
+            "state": "live"
+        }))
+        .unwrap();
+        st.upsert_terminal(self_raw);
+        let ids_after: Vec<String> = st.to_sessions().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids_after.len(), 2);
+        assert!(!ids_after.contains(&"t1".to_string()));
+    }
+
+    #[test]
+    fn resolve_self_terminal_id_handles_inherited_and_explicit_sessions() {
+        // Default session with no --session override.
+        assert_eq!(
+            resolve_self_terminal_id_with(None, true, None, Some("t4")),
+            Some("t4".to_string())
+        );
+        // Inherited named HC_SESSION when --session is omitted (None or blank).
+        assert_eq!(
+            resolve_self_terminal_id_with(None, true, Some("work"), Some("t4")),
+            Some("t4".to_string())
+        );
+        assert_eq!(
+            resolve_self_terminal_id_with(Some("  "), true, Some("work"), Some(" t4 ")),
+            Some("t4".to_string())
+        );
+        // Explicitly matching --session.
+        assert_eq!(
+            resolve_self_terminal_id_with(Some("work"), true, Some("work"), Some("t4")),
+            Some("t4".to_string())
+        );
+        // Explicitly different --session must NOT exclude HC_TERMINAL_ID.
+        assert_eq!(
+            resolve_self_terminal_id_with(Some("other"), true, Some("work"), Some("t4")),
+            None
+        );
+        assert_eq!(
+            resolve_self_terminal_id_with(Some("other"), true, None, Some("t4")),
+            None
+        );
+        // Isolated env_overrides must NOT exclude HC_TERMINAL_ID.
+        assert_eq!(
+            resolve_self_terminal_id_with(None, false, Some("work"), Some("t4")),
+            None
+        );
+        // Missing or blank HC_TERMINAL_ID returns None.
+        assert_eq!(
+            resolve_self_terminal_id_with(None, true, Some("work"), Some("   ")),
+            None
+        );
+        assert_eq!(
+            resolve_self_terminal_id_with(None, true, Some("work"), None),
+            None
+        );
     }
 }

@@ -42,6 +42,18 @@ pub trait HerdrAdapter: Send + Sync {
         cwd: Option<&str>,
     ) -> Result<AgentSession>;
 
+    /// Spawn a new persistent terminal on a specific host/machine (`None` = local host).
+    fn spawn_terminal_on(
+        &self,
+        name: &str,
+        command: &str,
+        cwd: Option<&str>,
+        host: Option<&str>,
+    ) -> Result<AgentSession> {
+        let _ = host;
+        self.spawn_terminal(name, command, cwd)
+    }
+
     /// Whether Antigravity swarm discovery is currently enabled on this adapter.
     fn swarm_enabled(&self) -> bool {
         false

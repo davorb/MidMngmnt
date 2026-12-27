@@ -1,6 +1,6 @@
 use crate::adapter::HerdrAdapter;
 use crate::ag_swarm::{
-    AntigravitySwarmMonitor, is_swarm_agent_id, mock_swarm_read_only_interrupt,
+    AntigravitySwarmMonitor, is_swarm_agent_id, is_swarm_host_name, mock_swarm_read_only_interrupt,
     mock_swarm_read_only_send, read_mock_swarm_feed, sample_mock_swarm_pod,
 };
 use crate::model::{AdapterStatus, AgentSession, HostInfo, SendOutcome, TerminalSnapshot};
@@ -207,7 +207,24 @@ impl HerdrAdapter for CompositeAdapter {
         command: &str,
         cwd: Option<&str>,
     ) -> Result<AgentSession> {
-        self.primary.spawn_terminal(name, command, cwd)
+        self.spawn_terminal_on(name, command, cwd, None)
+    }
+
+    fn spawn_terminal_on(
+        &self,
+        name: &str,
+        command: &str,
+        cwd: Option<&str>,
+        host: Option<&str>,
+    ) -> Result<AgentSession> {
+        if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty())
+            && is_swarm_host_name(h)
+        {
+            return Err(anyhow!(
+                "Antigravity swarm pod '{h}' is observe-only; spawn new agents on a herdr-core host instead."
+            ));
+        }
+        self.primary.spawn_terminal_on(name, command, cwd, host)
     }
 
     fn swarm_enabled(&self) -> bool {
@@ -411,5 +428,36 @@ mod tests {
             .expect("fallback mock swarm feed");
         assert_eq!(feed.how, "ag-swarm-mock-feed");
         assert!(feed.text.contains("RESEARCHER"));
+    }
+
+    #[test]
+    fn composite_spawn_terminal_on_rejects_swarm_host_and_forwards_non_swarm() {
+        let empty = TempDir::new("spawn-on");
+        let monitor = AntigravitySwarmMonitor::new(AntigravitySwarmConfig::for_brain_dirs(vec![
+            empty.path.clone(),
+        ]));
+        let composite = CompositeAdapter::new(Box::new(MockHerdrAdapter::new("demo")), Some(monitor))
+            .with_mock_swarm_fallback(true);
+
+        // Swarm hosts are observe-only and must be rejected.
+        let swarm_err = composite
+            .spawn_terminal_on("worker-1", "sh", None, Some("swarm:antigravity-demo"))
+            .expect_err("spawning onto swarm pod should fail");
+        assert!(
+            swarm_err.to_string().contains("observe-only"),
+            "unexpected error: {swarm_err}"
+        );
+        let ag_err = composite
+            .spawn_terminal_on("worker-1", "sh", None, Some("ag-swarm"))
+            .expect_err("spawning onto ag-swarm should fail");
+        assert!(ag_err.to_string().contains("observe-only"));
+
+        // Non-swarm remote host forwards cleanly to primary adapter.
+        let spawned = composite
+            .spawn_terminal_on("remote-agent", "bash", None, Some("matrix"))
+            .expect("spawn on matrix host");
+        assert_eq!(spawned.host, "matrix");
+        assert!(!spawned.is_local_host);
+        assert_eq!(spawned.codename, "REMOTE_AGENT");
     }
 }
