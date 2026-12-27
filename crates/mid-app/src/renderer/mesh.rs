@@ -1,0 +1,1409 @@
+use crate::renderer::textures::{AtlasUv, tiles};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec2, Vec3};
+use mid_core::office::WallKind;
+use mid_core::{AgentSession, AgentState, CubicleSlot, HostPod, OfficeLayout, PlayerState};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct Vertex3D {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub emissive: f32,
+    pub _pad: [f32; 3],
+}
+
+impl Vertex3D {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex3D>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32,
+            },
+        ],
+    };
+}
+
+#[derive(Default)]
+pub struct MeshBuilder {
+    pub vertices: Vec<Vertex3D>,
+    pub indices: Vec<u32>,
+}
+
+impl MeshBuilder {
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+    }
+
+    /// Push a single quad (counter-clockwise winding for front face).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_quad(
+        &mut self,
+        p0: Vec3,
+        p1: Vec3,
+        p2: Vec3,
+        p3: Vec3,
+        normal: Vec3,
+        uv: AtlasUv,
+        color: [f32; 4],
+        emissive: f32,
+    ) {
+        let base = self.vertices.len() as u32;
+        let n = normal.normalize_or_zero().to_array();
+        self.vertices.push(Vertex3D {
+            pos: p0.to_array(),
+            normal: n,
+            uv: [uv.u0, uv.v1],
+            color,
+            emissive,
+            _pad: [0.0; 3],
+        });
+        self.vertices.push(Vertex3D {
+            pos: p1.to_array(),
+            normal: n,
+            uv: [uv.u1, uv.v1],
+            color,
+            emissive,
+            _pad: [0.0; 3],
+        });
+        self.vertices.push(Vertex3D {
+            pos: p2.to_array(),
+            normal: n,
+            uv: [uv.u1, uv.v0],
+            color,
+            emissive,
+            _pad: [0.0; 3],
+        });
+        self.vertices.push(Vertex3D {
+            pos: p3.to_array(),
+            normal: n,
+            uv: [uv.u0, uv.v0],
+            color,
+            emissive,
+            _pad: [0.0; 3],
+        });
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    /// Push a horizontal upward-facing floor quad at height `y` on `[x0, x1] x [z0, z1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_floor_quad(
+        &mut self,
+        x0: f32,
+        x1: f32,
+        z0: f32,
+        z1: f32,
+        y: f32,
+        uv: AtlasUv,
+        color: [f32; 4],
+        emissive: f32,
+    ) {
+        self.push_quad(
+            Vec3::new(x0, y, z1),
+            Vec3::new(x1, y, z1),
+            Vec3::new(x1, y, z0),
+            Vec3::new(x0, y, z0),
+            Vec3::Y,
+            uv,
+            color,
+            emissive,
+        );
+    }
+
+    /// Push an axis-aligned box with uniform UV tile on all faces.
+    pub fn push_box(
+        &mut self,
+        min: Vec3,
+        max: Vec3,
+        uv: AtlasUv,
+        color: [f32; 4],
+        emissive: f32,
+    ) {
+        let x0 = min.x;
+        let y0 = min.y;
+        let z0 = min.z;
+        let x1 = max.x;
+        let y1 = max.y;
+        let z1 = max.z;
+
+        // +Z front
+        self.push_quad(
+            Vec3::new(x0, y0, z1),
+            Vec3::new(x1, y0, z1),
+            Vec3::new(x1, y1, z1),
+            Vec3::new(x0, y1, z1),
+            Vec3::Z,
+            uv,
+            color,
+            emissive,
+        );
+        // -Z back
+        self.push_quad(
+            Vec3::new(x1, y0, z0),
+            Vec3::new(x0, y0, z0),
+            Vec3::new(x0, y1, z0),
+            Vec3::new(x1, y1, z0),
+            Vec3::NEG_Z,
+            uv,
+            color,
+            emissive,
+        );
+        // +X right
+        self.push_quad(
+            Vec3::new(x1, y0, z1),
+            Vec3::new(x1, y0, z0),
+            Vec3::new(x1, y1, z0),
+            Vec3::new(x1, y1, z1),
+            Vec3::X,
+            uv,
+            color,
+            emissive,
+        );
+        // -X left
+        self.push_quad(
+            Vec3::new(x0, y0, z0),
+            Vec3::new(x0, y0, z1),
+            Vec3::new(x0, y1, z1),
+            Vec3::new(x0, y1, z0),
+            Vec3::NEG_X,
+            uv,
+            color,
+            emissive,
+        );
+        // +Y top
+        self.push_quad(
+            Vec3::new(x0, y1, z1),
+            Vec3::new(x1, y1, z1),
+            Vec3::new(x1, y1, z0),
+            Vec3::new(x0, y1, z0),
+            Vec3::Y,
+            uv,
+            color,
+            emissive,
+        );
+        // -Y bottom
+        self.push_quad(
+            Vec3::new(x0, y0, z0),
+            Vec3::new(x1, y0, z0),
+            Vec3::new(x1, y0, z1),
+            Vec3::new(x0, y0, z1),
+            Vec3::NEG_Y,
+            uv,
+            color,
+            emissive,
+        );
+    }
+
+    /// Push a box transformed by an arbitrary matrix (for rotated CRTs, chairs, articulated limbs).
+    pub fn push_box_xform(
+        &mut self,
+        xform: Mat4,
+        half_extents: Vec3,
+        uv: AtlasUv,
+        color: [f32; 4],
+        emissive: f32,
+    ) {
+        let hx = half_extents.x;
+        let hy = half_extents.y;
+        let hz = half_extents.z;
+
+        let faces: [([Vec3; 4], Vec3); 6] = [
+            (
+                [
+                    Vec3::new(-hx, -hy, hz),
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(hx, hy, hz),
+                    Vec3::new(-hx, hy, hz),
+                ],
+                Vec3::Z,
+            ),
+            (
+                [
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(-hx, hy, -hz),
+                    Vec3::new(hx, hy, -hz),
+                ],
+                Vec3::NEG_Z,
+            ),
+            (
+                [
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(hx, hy, -hz),
+                    Vec3::new(hx, hy, hz),
+                ],
+                Vec3::X,
+            ),
+            (
+                [
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(-hx, -hy, hz),
+                    Vec3::new(-hx, hy, hz),
+                    Vec3::new(-hx, hy, -hz),
+                ],
+                Vec3::NEG_X,
+            ),
+            (
+                [
+                    Vec3::new(-hx, hy, hz),
+                    Vec3::new(hx, hy, hz),
+                    Vec3::new(hx, hy, -hz),
+                    Vec3::new(-hx, hy, -hz),
+                ],
+                Vec3::Y,
+            ),
+            (
+                [
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(-hx, -hy, hz),
+                ],
+                Vec3::NEG_Y,
+            ),
+        ];
+
+        for (pts, n) in faces {
+            let p0 = xform.transform_point3(pts[0]);
+            let p1 = xform.transform_point3(pts[1]);
+            let p2 = xform.transform_point3(pts[2]);
+            let p3 = xform.transform_point3(pts[3]);
+            let wn = xform.transform_vector3(n).normalize_or_zero();
+            self.push_quad(p0, p1, p2, p3, wn, uv, color, emissive);
+        }
+    }
+}
+
+const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// Build the complete static procedural 3D office shell, break room, desks, chairs,
+/// filing cabinets, overhead fluorescent fixtures, and `"THE WORK IS IMPORTANT"` banner.
+pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
+    let mut mb = MeshBuilder::default();
+
+    // 1. Tiled Floor (2m x 2m quads so the carpet & break-room linoleum textures repeat cleanly).
+    let step = 2.0f32;
+    let mut x = layout.min_x;
+    while x < layout.max_x - 0.01 {
+        let nx = (x + step).min(layout.max_x);
+        let mut z = layout.min_z;
+        while z < layout.max_z - 0.01 {
+            let nz = (z + step).min(layout.max_z);
+            let cx = (x + nx) * 0.5;
+            let cz = (z + nz) * 0.5;
+            let in_break = cx >= layout.break_room_bounds.min_x
+                && cx <= layout.break_room_bounds.max_x
+                && cz >= layout.break_room_bounds.min_z
+                && cz <= layout.break_room_bounds.max_z;
+            let uv = if in_break {
+                tiles::BREAK_FLOOR
+            } else {
+                tiles::CARPET
+            };
+            mb.push_floor_quad(x, nx, z, nz, 0.0, uv, WHITE, 0.0);
+            z = nz;
+        }
+        x = nx;
+    }
+
+    // Thick dark diorama slab base underneath the floor (top at y=-0.02 to avoid z-fighting).
+    mb.push_box(
+        Vec3::new(layout.min_x - 0.2, -0.35, layout.min_z - 0.2),
+        Vec3::new(layout.max_x + 0.18, -0.02, layout.max_z + 0.18),
+        tiles::SOLID_WHITE,
+        [0.14, 0.16, 0.16, 1.0],
+        0.0,
+    );
+
+    // 2. Structural walls & open-entrance cubicle partitions (with non-overlapping corners & caps).
+    for w in &layout.walls {
+        let (uv, tint, cap_tint) = match w.kind {
+            WallKind::OuterBack => (
+                tiles::WALL_PLASTER,
+                WHITE,
+                [0.24, 0.26, 0.25, 1.0],
+            ),
+            WallKind::OuterCutawayTrim => (
+                tiles::SOLID_WHITE,
+                [0.28, 0.30, 0.29, 1.0],
+                [0.22, 0.24, 0.23, 1.0],
+            ),
+            WallKind::BreakRoomPartition => (
+                tiles::WALL_PLASTER,
+                [0.96, 0.96, 0.93, 1.0],
+                [0.28, 0.30, 0.29, 1.0],
+            ),
+            WallKind::CubicleDivider => (
+                tiles::CUBICLE_FABRIC,
+                WHITE,
+                [0.42, 0.44, 0.42, 1.0],
+            ),
+        };
+
+        // Trim corner intersections cleanly so perpendicular walls butt without coplanar overlap.
+        let x0 = w.min_x;
+        let mut x1 = w.max_x;
+        let mut z0 = w.min_z;
+        let mut z1 = w.max_z;
+        let dx = x1 - x0;
+        let dz = z1 - z0;
+
+        match w.kind {
+            WallKind::OuterBack if dz > dx && z0 < layout.min_z => {
+                // West back wall butts cleanly against North back wall at `min_z`.
+                z0 = layout.min_z;
+            }
+            WallKind::OuterCutawayTrim if dz > dx && z1 > layout.max_z => {
+                // East cutaway trim butts cleanly against South cutaway trim at `max_z`.
+                z1 = layout.max_z;
+            }
+            WallKind::BreakRoomPartition if dx > dz && z0 > 7.0 && x1 > -5.96 => {
+                // Optional south closure wall when office expands past z=7.55 butts cleanly against br_right_bot.
+                x1 = -5.96;
+            }
+            _ => {}
+        }
+
+        if x1 <= x0 + 1e-4 || z1 <= z0 + 1e-4 {
+            continue;
+        }
+
+        mb.push_box(
+            Vec3::new(x0, 0.0, z0),
+            Vec3::new(x1, w.height, z1),
+            uv,
+            tint,
+            0.0,
+        );
+        // Clean dark cutaway trim cap flush with the wall's exact footprint so T/L corners never overlap.
+        mb.push_box(
+            Vec3::new(x0, w.height, z0),
+            Vec3::new(x1, w.height + 0.045, z1),
+            tiles::SOLID_WHITE,
+            cap_tint,
+            0.0,
+        );
+    }
+
+    // 3. Prominent Wall Banner: "THE WORK IS IMPORTANT" (3cm proud of the north wall at min_z).
+    let bc = layout.banner_center;
+    let bw = 2.65;
+    let bh = 0.56;
+    let banner_z = layout.min_z + 0.03;
+    mb.push_quad(
+        Vec3::new(bc.x - bw, bc.y - bh, banner_z),
+        Vec3::new(bc.x + bw, bc.y - bh, banner_z),
+        Vec3::new(bc.x + bw, bc.y + bh, banner_z),
+        Vec3::new(bc.x - bw, bc.y + bh, banner_z),
+        Vec3::Z,
+        tiles::WALL_BANNER,
+        WHITE,
+        0.0,
+    );
+
+    // 4. Break Room details (Doorway lintel + door + sign + kitchenette + fridge + coffee + table + chairs + clock).
+    build_break_room(&mut mb);
+
+    // 5. All dynamic open-entrance Cubicle Desks, Keyboards, Chairs, Corkboards, and Desk Clutter.
+    for slot in &layout.cubicles {
+        build_cubicle_furniture(&mut mb, slot);
+    }
+
+    // 6. Filing Cabinets.
+    for cab in &layout.filing_cabinets {
+        build_filing_cabinet(&mut mb, cab.pos, cab.yaw);
+    }
+
+    // 7. Suspended Overhead Fluorescent Fixtures.
+    for light in &layout.lights {
+        build_fluorescent_fixture(&mut mb, light.pos, light.length, light.along_z);
+    }
+
+    mb
+}
+
+fn build_break_room(mb: &mut MeshBuilder) {
+    // Doorway header above break room doorway (X = -5.96..-5.80, Z = 2.30..3.90, Y = 2.08..2.35).
+    // Butts cleanly against br_right_top (max_z=2.30) and br_right_bot (min_z=3.90) with zero overlap.
+    mb.push_box(
+        Vec3::new(-5.96, 2.08, 2.30),
+        Vec3::new(-5.80, 2.35, 3.90),
+        tiles::WALL_PLASTER,
+        [0.95, 0.95, 0.92, 1.0],
+        0.0,
+    );
+    // Matching top cap over doorway lintel
+    mb.push_box(
+        Vec3::new(-5.96, 2.35, 2.30),
+        Vec3::new(-5.80, 2.395, 3.90),
+        tiles::SOLID_WHITE,
+        [0.28, 0.30, 0.29, 1.0],
+        0.0,
+    );
+    // Wooden door frame jamb posts strictly inside doorway opening (y=0..2.08, z=2.30..2.38 and 3.82..3.90).
+    mb.push_box(
+        Vec3::new(-5.97, 0.0, 2.30),
+        Vec3::new(-5.79, 2.08, 2.38),
+        tiles::WOOD_DOOR,
+        [0.85, 0.80, 0.72, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-5.97, 0.0, 3.82),
+        Vec3::new(-5.79, 2.08, 3.90),
+        tiles::WOOD_DOOR,
+        [0.85, 0.80, 0.72, 1.0],
+        0.0,
+    );
+    // Slightly ajar wooden door swung inward into break room so player can walk right through!
+    let door_xform =
+        Mat4::from_translation(Vec3::new(-6.26, 1.02, 2.66)) * Mat4::from_rotation_y(0.75);
+    mb.push_box_xform(
+        door_xform,
+        Vec3::new(0.04, 1.02, 0.44),
+        tiles::WOOD_DOOR,
+        WHITE,
+        0.0,
+    );
+
+    // "BREAK ROOM" wall plaque on exterior partition wall facing +X toward the main bullpen.
+    mb.push_quad(
+        Vec3::new(-5.78, 1.56, 2.02),
+        Vec3::new(-5.78, 1.56, 0.56),
+        Vec3::new(-5.78, 2.06, 0.56),
+        Vec3::new(-5.78, 2.06, 2.02),
+        Vec3::X,
+        tiles::BREAK_SIGN,
+        WHITE,
+        0.0,
+    );
+
+    // L-shaped wooden kitchenette counter along X = -9.94..-9.12 and Z = 0.30..1.08 (non-overlapping).
+    mb.push_box(
+        Vec3::new(-9.94, 0.0, 0.30),
+        Vec3::new(-9.12, 0.88, 4.25),
+        tiles::KITCHEN_CABINET,
+        WHITE,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-9.12, 0.0, 0.30),
+        Vec3::new(-7.22, 0.88, 1.08),
+        tiles::KITCHEN_CABINET,
+        WHITE,
+        0.0,
+    );
+    // Dark slate counter tops (non-overlapping: back counter starts at x = -9.08).
+    mb.push_box(
+        Vec3::new(-9.96, 0.88, 0.28),
+        Vec3::new(-9.08, 0.94, 4.30),
+        tiles::SOLID_WHITE,
+        [0.34, 0.36, 0.35, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-9.08, 0.88, 0.28),
+        Vec3::new(-7.18, 0.94, 1.12),
+        tiles::SOLID_WHITE,
+        [0.34, 0.36, 0.35, 1.0],
+        0.0,
+    );
+    // Stainless sink basin on left counter
+    mb.push_box(
+        Vec3::new(-9.76, 0.94, 2.25),
+        Vec3::new(-9.24, 0.97, 2.95),
+        tiles::SOLID_WHITE,
+        [0.64, 0.68, 0.68, 1.0],
+        0.0,
+    );
+    // Coffee maker on counter
+    mb.push_box(
+        Vec3::new(-9.75, 0.94, 3.40),
+        Vec3::new(-9.35, 1.34, 3.76),
+        tiles::COFFEE_MAKER,
+        WHITE,
+        0.0,
+    );
+    // Microwave on back counter
+    mb.push_box(
+        Vec3::new(-8.60, 0.94, 0.42),
+        Vec3::new(-7.85, 1.32, 0.92),
+        tiles::MICROWAVE,
+        WHITE,
+        0.0,
+    );
+    // Retro Silver Refrigerator positioned cleanly at x = -6.95..-6.05 matching its office.rs collider!
+    mb.push_box(
+        Vec3::new(-6.95, 0.0, 0.35),
+        Vec3::new(-6.05, 1.92, 1.18),
+        tiles::SOLID_WHITE,
+        [0.74, 0.76, 0.75, 1.0],
+        0.0,
+    );
+    // Fridge detailed front panel facing +Z (1.5cm proud at z = 1.195 to prevent z-fighting).
+    mb.push_quad(
+        Vec3::new(-6.95, 0.02, 1.195),
+        Vec3::new(-6.05, 0.02, 1.195),
+        Vec3::new(-6.05, 1.90, 1.195),
+        Vec3::new(-6.95, 1.90, 1.195),
+        Vec3::Z,
+        tiles::FRIDGE_FRONT,
+        WHITE,
+        0.0,
+    );
+
+    // Wall Clock on X = -9.98 wall facing +X
+    mb.push_quad(
+        Vec3::new(-9.97, 1.92, 3.25),
+        Vec3::new(-9.97, 1.92, 2.65),
+        Vec3::new(-9.97, 2.52, 2.65),
+        Vec3::new(-9.97, 2.52, 3.25),
+        Vec3::X,
+        tiles::CLOCK_FACE,
+        WHITE,
+        0.0,
+    );
+
+    // Square Break Table + Two Muted-Teal Chairs
+    let tx = -7.8;
+    let tz = 5.35;
+    mb.push_box(
+        Vec3::new(tx - 0.55, 0.72, tz - 0.55),
+        Vec3::new(tx + 0.55, 0.78, tz + 0.55),
+        tiles::DESK_LAMINATE,
+        [0.92, 0.92, 0.88, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(tx - 0.08, 0.0, tz - 0.08),
+        Vec3::new(tx + 0.08, 0.72, tz + 0.08),
+        tiles::SOLID_WHITE,
+        [0.32, 0.34, 0.34, 1.0],
+        0.0,
+    );
+    for &(cx, cz, back_dx) in &[(tx - 0.72, tz, -0.18), (tx + 0.72, tz, 0.18)] {
+        let teal = [0.34, 0.48, 0.46, 1.0];
+        mb.push_box(
+            Vec3::new(cx - 0.22, 0.42, cz - 0.22),
+            Vec3::new(cx + 0.22, 0.48, cz + 0.22),
+            tiles::SOLID_WHITE,
+            teal,
+            0.0,
+        );
+        mb.push_box(
+            Vec3::new(cx + back_dx - 0.04, 0.48, cz - 0.22),
+            Vec3::new(cx + back_dx + 0.04, 0.90, cz + 0.22),
+            tiles::SOLID_WHITE,
+            teal,
+            0.0,
+        );
+        for &(lx, lz) in &[(-0.17, -0.17), (0.17, -0.17), (-0.17, 0.17), (0.17, 0.17)] {
+            mb.push_box(
+                Vec3::new(cx + lx - 0.025, 0.0, cz + lz - 0.025),
+                Vec3::new(cx + lx + 0.025, 0.42, cz + lz + 0.025),
+                tiles::SOLID_WHITE,
+                [0.24, 0.26, 0.26, 1.0],
+                0.0,
+            );
+        }
+    }
+}
+
+fn build_cubicle_furniture(mb: &mut MeshBuilder, slot: &CubicleSlot) {
+    let d = slot.desk_pos;
+    // Main laminate desktop
+    mb.push_box(
+        Vec3::new(d.x - 1.15, 0.71, d.z - 0.42),
+        Vec3::new(d.x + 1.15, 0.76, d.z + 0.42),
+        tiles::DESK_LAMINATE,
+        WHITE,
+        0.0,
+    );
+    // Left drawer pedestal + right side leg panel
+    mb.push_box(
+        Vec3::new(d.x - 1.10, 0.0, d.z - 0.38),
+        Vec3::new(d.x - 0.62, 0.71, d.z + 0.36),
+        tiles::FILING_CABINET,
+        [0.92, 0.92, 0.89, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(d.x + 1.02, 0.0, d.z - 0.38),
+        Vec3::new(d.x + 1.10, 0.71, d.z + 0.36),
+        tiles::DESK_LAMINATE,
+        [0.78, 0.78, 0.75, 1.0],
+        0.0,
+    );
+    // Back modesty panel
+    mb.push_box(
+        Vec3::new(d.x - 0.62, 0.18, d.z - 0.36),
+        Vec3::new(d.x + 1.02, 0.71, d.z - 0.31),
+        tiles::DESK_LAMINATE,
+        [0.80, 0.80, 0.77, 1.0],
+        0.0,
+    );
+
+    // Chunky beige 90s keyboard & mouse on desk
+    mb.push_box(
+        Vec3::new(d.x - 0.42, 0.76, d.z + 0.04),
+        Vec3::new(d.x + 0.08, 0.80, d.z + 0.25),
+        tiles::KEYBOARD,
+        WHITE,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(d.x + 0.16, 0.76, d.z + 0.09),
+        Vec3::new(d.x + 0.25, 0.79, d.z + 0.21),
+        tiles::CRT_BEIGE,
+        WHITE,
+        0.0,
+    );
+
+    // Small stack of corporate binders / mug on left corner of desk
+    mb.push_box(
+        Vec3::new(d.x - 1.02, 0.76, d.z - 0.25),
+        Vec3::new(d.x - 0.70, 0.96, d.z - 0.02),
+        tiles::SOLID_WHITE,
+        [0.34, 0.42, 0.46, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(d.x - 0.92, 0.76, d.z + 0.12),
+        Vec3::new(d.x - 0.80, 0.87, d.z + 0.24),
+        tiles::SOLID_WHITE,
+        [0.78, 0.76, 0.70, 1.0],
+        0.0,
+    );
+
+    // Pinned memo corkboard on the cubicle's back divider wall (3cm proud of inner -Z divider).
+    let wall_z = slot.center.z - 1.17;
+    mb.push_quad(
+        Vec3::new(d.x - 0.95, 0.84, wall_z),
+        Vec3::new(d.x - 0.25, 0.84, wall_z),
+        Vec3::new(d.x - 0.25, 1.28, wall_z),
+        Vec3::new(d.x - 0.95, 1.28, wall_z),
+        Vec3::Z,
+        tiles::CORK_MEMO,
+        WHITE,
+        0.0,
+    );
+
+    // Swivel Office Chair
+    let c = slot.chair_pos;
+    let dark_chair = [0.27, 0.30, 0.33, 1.0];
+    let metal = [0.20, 0.22, 0.23, 1.0];
+    // Caster base cross (offset Z-bar height by 0.002 to eliminate coplanar z-fighting).
+    mb.push_box(
+        Vec3::new(c.x - 0.26, 0.030, c.z - 0.04),
+        Vec3::new(c.x + 0.26, 0.078, c.z + 0.04),
+        tiles::SOLID_WHITE,
+        metal,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(c.x - 0.04, 0.032, c.z - 0.26),
+        Vec3::new(c.x + 0.04, 0.080, c.z + 0.26),
+        tiles::SOLID_WHITE,
+        metal,
+        0.0,
+    );
+    // Pneumatic stem
+    mb.push_box(
+        Vec3::new(c.x - 0.04, 0.08, c.z - 0.04),
+        Vec3::new(c.x + 0.04, 0.44, c.z + 0.04),
+        tiles::SOLID_WHITE,
+        metal,
+        0.0,
+    );
+    // Seat cushion
+    mb.push_box(
+        Vec3::new(c.x - 0.25, 0.44, c.z - 0.24),
+        Vec3::new(c.x + 0.25, 0.52, c.z + 0.24),
+        tiles::SOLID_WHITE,
+        dark_chair,
+        0.0,
+    );
+    // Backrest (on +Z side since seated worker faces -Z)
+    mb.push_box(
+        Vec3::new(c.x - 0.23, 0.52, c.z + 0.19),
+        Vec3::new(c.x + 0.23, 0.98, c.z + 0.27),
+        tiles::SOLID_WHITE,
+        dark_chair,
+        0.0,
+    );
+}
+
+fn build_filing_cabinet(mb: &mut MeshBuilder, pos: Vec3, yaw: f32) {
+    let xform = Mat4::from_translation(pos + Vec3::new(0.0, 0.68, 0.0)) * Mat4::from_rotation_y(yaw);
+    mb.push_box_xform(
+        xform,
+        Vec3::new(0.27, 0.68, 0.30),
+        tiles::CRT_BEIGE,
+        [0.92, 0.90, 0.84, 1.0],
+        0.0,
+    );
+    // Detailed 4-drawer face on local +Z (1.2cm proud at z = 0.312 to stop z-fighting).
+    let p0 = xform.transform_point3(Vec3::new(-0.26, -0.66, 0.312));
+    let p1 = xform.transform_point3(Vec3::new(0.26, -0.66, 0.312));
+    let p2 = xform.transform_point3(Vec3::new(0.26, 0.66, 0.312));
+    let p3 = xform.transform_point3(Vec3::new(-0.26, 0.66, 0.312));
+    let n = xform.transform_vector3(Vec3::Z);
+    mb.push_quad(p0, p1, p2, p3, n, tiles::FILING_CABINET, WHITE, 0.0);
+}
+
+fn build_fluorescent_fixture(mb: &mut MeshBuilder, pos: Vec3, length: f32, along_z: bool) {
+    let (hx, hz) = if along_z {
+        (0.14, length * 0.5)
+    } else {
+        (length * 0.5, 0.14)
+    };
+    // Metallic upper housing
+    mb.push_box(
+        Vec3::new(pos.x - hx, pos.y + 0.03, pos.z - hz),
+        Vec3::new(pos.x + hx, pos.y + 0.11, pos.z + hz),
+        tiles::SOLID_WHITE,
+        [0.64, 0.67, 0.66, 1.0],
+        0.0,
+    );
+    // Glowing fluorescent underside diffuser
+    mb.push_box(
+        Vec3::new(pos.x - hx * 0.92, pos.y - 0.02, pos.z - hz * 0.92),
+        Vec3::new(pos.x + hx * 0.92, pos.y + 0.03, pos.z + hz * 0.92),
+        tiles::FLUORESCENT,
+        [0.96, 1.0, 0.97, 1.0],
+        1.0,
+    );
+    // Two thin vertical suspension rods rising up
+    for s in [-0.72f32, 0.72] {
+        let rx = if along_z { pos.x } else { pos.x + s * hx };
+        let rz = if along_z { pos.z + s * hz } else { pos.z };
+        mb.push_box(
+            Vec3::new(rx - 0.014, pos.y + 0.11, rz - 0.014),
+            Vec3::new(rx + 0.014, pos.y + 0.78, rz + 0.014),
+            tiles::SOLID_WHITE,
+            [0.36, 0.38, 0.38, 1.0],
+            0.0,
+        );
+    }
+}
+
+/// Build all dynamic OPAQUE per-frame geometry: state-driven glowing CRT monitors,
+/// seated animated low-poly agents, and the walkable middle-manager player avatar.
+pub fn build_dynamic_mesh(
+    mb: &mut MeshBuilder,
+    layout: &OfficeLayout,
+    sessions: &[AgentSession],
+    player: &PlayerState,
+    time: f32,
+) {
+    mb.clear();
+
+    // 1. CRT monitors at all dynamic cubicles (glowing based on live agent state, or powered off if vacant).
+    for slot in &layout.cubicles {
+        let occupant = sessions.iter().find(|s| s.cubicle_slot == slot.slot_index);
+        let crt_state = occupant.map(|s| s.state);
+        build_crt_monitor(mb, slot.crt_pos, crt_state, time);
+
+        if let Some(agent) = occupant {
+            build_seated_agent(mb, slot, agent, time);
+        }
+    }
+
+    // Overflow agents beyond cubicle capacity still get rendered cleanly!
+    for agent in sessions {
+        if agent.cubicle_slot >= layout.cubicles.len() {
+            let slot = layout.cubicle_for_slot(agent.cubicle_slot);
+            build_crt_monitor(mb, slot.crt_pos, Some(agent.state), time);
+            build_seated_agent(mb, &slot, agent, time);
+        }
+    }
+
+    // 2. Walkable Middle-Manager Player Avatar!
+    build_player_manager(mb, player);
+}
+
+/// Build all translucent floor decals (rendered AFTER opaque meshes with depth writes disabled):
+/// host pod floor accent borders, contact shadow discs, A* path breadcrumbs, walk target reticle,
+/// and non-overlapping selected-cubicle floor ring.
+pub fn build_decal_mesh(
+    mb: &mut MeshBuilder,
+    layout: &OfficeLayout,
+    sessions: &[AgentSession],
+    player: &PlayerState,
+    selected_agent_id: Option<&str>,
+    time: f32,
+) {
+    mb.clear();
+
+    // 1. Subtle tinted floor zone border strips around each Host Pod (y = 0.003).
+    for pod in &layout.host_pods {
+        build_host_pod_floor_border(mb, pod);
+    }
+
+    // 2. Soft contact shadow discs under seated agents & middle manager (y = 0.004).
+    for slot in &layout.cubicles {
+        if sessions.iter().any(|s| s.cubicle_slot == slot.slot_index) {
+            let c = slot.chair_pos;
+            mb.push_floor_quad(
+                c.x - 0.52,
+                c.x + 0.52,
+                c.z - 0.52,
+                c.z + 0.52,
+                0.004,
+                tiles::SHADOW_DISC,
+                WHITE,
+                0.0,
+            );
+        }
+    }
+    for agent in sessions {
+        if agent.cubicle_slot >= layout.cubicles.len() {
+            let c = layout.cubicle_for_slot(agent.cubicle_slot).chair_pos;
+            mb.push_floor_quad(
+                c.x - 0.52,
+                c.x + 0.52,
+                c.z - 0.52,
+                c.z + 0.52,
+                0.004,
+                tiles::SHADOW_DISC,
+                WHITE,
+                0.0,
+            );
+        }
+    }
+    let p = player.pos;
+    let sr = 0.42;
+    mb.push_floor_quad(
+        p.x - sr,
+        p.x + sr,
+        p.z - sr,
+        p.z + sr,
+        0.004,
+        tiles::SHADOW_DISC,
+        WHITE,
+        0.0,
+    );
+
+    // 3. Smart A* click-to-walk breadcrumb dots along `player.walk_path` (y = 0.006).
+    if !player.walk_path.is_empty() {
+        build_walk_path_breadcrumbs(mb, player, time);
+    }
+
+    // 4. Click-to-walk glowing target reticle on the floor (y = 0.007).
+    if let Some(target) = player.walk_target {
+        let r = 0.34 + 0.04 * (time * 6.0).sin();
+        mb.push_floor_quad(
+            target.x - r,
+            target.x + r,
+            target.y - r,
+            target.y + r,
+            0.007,
+            tiles::WALK_RETICLE,
+            [0.55, 1.0, 0.72, 0.90],
+            1.0,
+        );
+    }
+
+    // 5. Non-overlapping glowing selection perimeter ring around the selected agent's cubicle (y = 0.010).
+    if let Some(sel_id) = selected_agent_id
+        && let Some(agent) = sessions.iter().find(|s| s.id == sel_id)
+    {
+        let slot = layout.cubicle_for_slot(agent.cubicle_slot);
+        build_selection_ring(mb, slot.center, agent.state, time);
+    }
+}
+
+fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod) {
+    let b = pod.bounds;
+    let t = 0.085;
+    let y = 0.003;
+    let col = if mid_core::is_swarm_host_name(&pod.host_name) {
+        if pod.connected {
+            [0.64, 0.44, 0.96, 0.92]
+        } else {
+            [0.64, 0.44, 0.96, 0.35]
+        }
+    } else {
+        let alpha = if !pod.connected {
+            0.22
+        } else if pod.is_local {
+            0.52
+        } else {
+            0.42
+        };
+        [
+            pod.accent_color[0],
+            pod.accent_color[1],
+            pod.accent_color[2],
+            alpha,
+        ]
+    };
+    // Four strictly non-overlapping perimeter strips around the pod footprint.
+    mb.push_floor_quad(b.min_x, b.max_x, b.min_z, b.min_z + t, y, tiles::SOLID_WHITE, col, 0.0);
+    mb.push_floor_quad(b.min_x, b.max_x, b.max_z - t, b.max_z, y, tiles::SOLID_WHITE, col, 0.0);
+    mb.push_floor_quad(
+        b.min_x,
+        b.min_x + t,
+        b.min_z + t,
+        b.max_z - t,
+        y,
+        tiles::SOLID_WHITE,
+        col,
+        0.0,
+    );
+    mb.push_floor_quad(
+        b.max_x - t,
+        b.max_x,
+        b.min_z + t,
+        b.max_z - t,
+        y,
+        tiles::SOLID_WHITE,
+        col,
+        0.0,
+    );
+}
+
+fn build_walk_path_breadcrumbs(mb: &mut MeshBuilder, player: &PlayerState, time: f32) {
+    let mut prev = Vec2::new(player.pos.x, player.pos.z);
+    let spacing = 0.55f32;
+    let mut carry = 0.35f32;
+    let mut dot_idx = 0usize;
+
+    for &wp in &player.walk_path {
+        let delta = wp - prev;
+        let seg_len = delta.length();
+        if seg_len < 1e-4 {
+            continue;
+        }
+        let dir = delta / seg_len;
+        let mut d = carry;
+        while d < seg_len - 0.18 {
+            let pt = prev + dir * d;
+            let wave = 0.65 + 0.35 * (time * 6.0 - dot_idx as f32 * 0.7).sin();
+            let r = 0.085 * (0.85 + 0.15 * wave);
+            mb.push_floor_quad(
+                pt.x - r,
+                pt.x + r,
+                pt.y - r,
+                pt.y + r,
+                0.006,
+                tiles::WALK_RETICLE,
+                [0.48, 0.96, 0.76, 0.78 * wave],
+                1.0,
+            );
+            d += spacing;
+            dot_idx += 1;
+        }
+        carry = (d - seg_len).max(0.0);
+        prev = wp;
+    }
+}
+
+fn build_crt_monitor(mb: &mut MeshBuilder, crt_base: Vec3, state: Option<AgentState>, time: f32) {
+    // Angle CRT ~22 degrees toward the isometric camera (+X, +Z) so glowing phosphor screens pop!
+    let xform = Mat4::from_translation(crt_base) * Mat4::from_rotation_y(0.36);
+
+    // Swivel stand pedestal
+    mb.push_box_xform(
+        xform * Mat4::from_translation(Vec3::new(0.0, 0.04, 0.0)),
+        Vec3::new(0.17, 0.04, 0.15),
+        tiles::CRT_BEIGE,
+        [0.86, 0.84, 0.78, 1.0],
+        0.0,
+    );
+    // Main front chunky CRT bezel box (front face at local z = 0.03 + 0.16 = 0.19)
+    mb.push_box_xform(
+        xform * Mat4::from_translation(Vec3::new(0.0, 0.28, 0.03)),
+        Vec3::new(0.27, 0.23, 0.16),
+        tiles::CRT_BEIGE,
+        WHITE,
+        0.0,
+    );
+    // Tapered rear cathode-tube bulge
+    mb.push_box_xform(
+        xform * Mat4::from_translation(Vec3::new(0.0, 0.28, -0.18)),
+        Vec3::new(0.19, 0.16, 0.12),
+        tiles::CRT_BEIGE,
+        [0.88, 0.86, 0.80, 1.0],
+        0.0,
+    );
+
+    // Glowing phosphor screen face on local +Z (1.2cm proud at z = 0.202 to prevent z-fighting).
+    let (uv, emissive, tint) = match state {
+        Some(AgentState::Working) => (tiles::CRT_WORKING, 1.0, [1.0, 0.98, 0.90, 1.0]),
+        Some(AgentState::Blocked) => {
+            let pulse = 0.78 + 0.22 * (time * 6.5).sin().abs();
+            (tiles::CRT_BLOCKED, 1.0, [1.0, pulse, pulse, 1.0])
+        }
+        Some(AgentState::Idle) => (tiles::CRT_IDLE, 1.0, [0.92, 1.0, 0.94, 1.0]),
+        None => (tiles::CRT_OFF, 0.0, WHITE),
+    };
+
+    let p0 = xform.transform_point3(Vec3::new(-0.22, 0.10, 0.202));
+    let p1 = xform.transform_point3(Vec3::new(0.22, 0.10, 0.202));
+    let p2 = xform.transform_point3(Vec3::new(0.22, 0.45, 0.202));
+    let p3 = xform.transform_point3(Vec3::new(-0.22, 0.45, 0.202));
+    let n = xform.transform_vector3(Vec3::Z);
+    mb.push_quad(p0, p1, p2, p3, n, uv, tint, emissive);
+}
+
+fn build_selection_ring(mb: &mut MeshBuilder, center: Vec3, state: AgentState, time: f32) {
+    let pulse = 0.75 + 0.25 * (time * 5.0).sin();
+    let col = match state {
+        AgentState::Working => [0.95 * pulse, 0.78 * pulse, 0.30, 0.90],
+        AgentState::Blocked => [0.96 * pulse, 0.30, 0.28, 0.92],
+        AgentState::Idle => [0.32, 0.88 * pulse, 0.54 * pulse, 0.88],
+    };
+    let y = 0.010;
+    let x0 = center.x - 1.24;
+    let x1 = center.x + 1.24;
+    let z0 = center.z - 1.15;
+    let z1 = center.z + 0.78;
+    let t = 0.06;
+
+    // Four strictly non-overlapping perimeter quads around the selected open cubicle.
+    mb.push_floor_quad(x0, x1, z1 - t, z1, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x0, x1, z0, z0 + t, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x0, x0 + t, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x1 - t, x1, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);
+}
+
+fn suit_palette(seed: u32) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+    let suits = [
+        [0.26, 0.28, 0.32, 1.0], // Charcoal
+        [0.44, 0.39, 0.32, 1.0], // Corporate Taupe
+        [0.24, 0.30, 0.36, 1.0], // Navy Slate
+        [0.36, 0.37, 0.33, 1.0], // Muted Olive Grey
+        [0.34, 0.29, 0.27, 1.0], // Espresso Brown
+    ];
+    let ties = [
+        [0.52, 0.18, 0.18, 1.0],
+        [0.18, 0.32, 0.42, 1.0],
+        [0.22, 0.36, 0.28, 1.0],
+        [0.48, 0.38, 0.18, 1.0],
+    ];
+    let skins = [
+        [0.86, 0.72, 0.60, 1.0],
+        [0.78, 0.62, 0.48, 1.0],
+        [0.56, 0.41, 0.31, 1.0],
+        [0.88, 0.76, 0.65, 1.0],
+    ];
+    let hairs = [
+        [0.24, 0.17, 0.12, 1.0],
+        [0.14, 0.13, 0.14, 1.0],
+        [0.42, 0.30, 0.18, 1.0],
+        [0.48, 0.48, 0.46, 1.0],
+    ];
+    (
+        suits[(seed as usize) % suits.len()],
+        ties[((seed / 3) as usize) % ties.len()],
+        skins[((seed / 5) as usize) % skins.len()],
+        hairs[((seed / 7) as usize) % hairs.len()],
+    )
+}
+
+fn build_seated_agent(mb: &mut MeshBuilder, slot: &CubicleSlot, agent: &AgentSession, time: f32) {
+    let (suit, base_tie, skin, hair) = suit_palette(agent.appearance_seed);
+    let is_swarm = agent.is_swarm();
+    let tie = if is_swarm {
+        [0.64, 0.44, 0.96, 1.0]
+    } else {
+        base_tie
+    };
+    let phase = time + (agent.appearance_seed as f32) * 0.37;
+
+    let base = Mat4::from_translation(slot.chair_pos) * Mat4::from_rotation_y(slot.facing_yaw);
+
+    // Seated animation pose parameters by state.
+    let (torso_lean, head_yaw, head_pitch, l_arm_pitch, r_arm_pitch, arm_out) = match agent.state {
+        AgentState::Working => {
+            let type_l = (phase * 14.0).sin() * 0.14;
+            let type_r = (phase * 14.0 + 1.8).sin() * 0.14;
+            let nod = (phase * 2.2).sin() * 0.06;
+            (0.14, -0.18, 0.12 + nod, -0.95 + type_l, -0.95 + type_r, 0.0)
+        }
+        AgentState::Blocked => {
+            let shake = (phase * 3.8).sin() * 0.28;
+            // Hands raised near temples in deadpan bureaucratic distress!
+            (-0.08, shake, -0.06, -2.15, -2.15, 0.24)
+        }
+        AgentState::Idle => {
+            let look = (phase * 0.9).sin() * 0.32;
+            (0.02, look, 0.02, -0.45, -0.45, 0.0)
+        }
+    };
+
+    // Seated thighs + lower legs + shoes (shoe bottom y = 0.065 - 0.055 = 0.010 >= 0.008).
+    let pants = [suit[0] * 0.85, suit[1] * 0.85, suit[2] * 0.85, 1.0];
+    for side in [-0.11f32, 0.11] {
+        mb.push_box_xform(
+            base * Mat4::from_translation(Vec3::new(side, 0.56, 0.16)),
+            Vec3::new(0.08, 0.075, 0.20),
+            tiles::SUIT_FABRIC,
+            pants,
+            0.0,
+        );
+        mb.push_box_xform(
+            base * Mat4::from_translation(Vec3::new(side, 0.30, 0.32)),
+            Vec3::new(0.07, 0.22, 0.075),
+            tiles::SUIT_FABRIC,
+            pants,
+            0.0,
+        );
+        mb.push_box_xform(
+            base * Mat4::from_translation(Vec3::new(side, 0.065, 0.36)),
+            Vec3::new(0.075, 0.055, 0.12),
+            tiles::SOLID_WHITE,
+            [0.14, 0.13, 0.13, 1.0],
+            0.0,
+        );
+    }
+
+    // Torso (with breathing & lean)
+    let breathe = (phase * 2.1).sin() * 0.008;
+    let torso_xform = base
+        * Mat4::from_translation(Vec3::new(0.0, 0.84 + breathe, -0.02))
+        * Mat4::from_rotation_x(torso_lean);
+    mb.push_box_xform(
+        torso_xform,
+        Vec3::new(0.21, 0.26, 0.12),
+        tiles::SUIT_FABRIC,
+        suit,
+        0.0,
+    );
+    // White shirt V + tie on front (+Z in local facing space)
+    mb.push_box_xform(
+        torso_xform * Mat4::from_translation(Vec3::new(0.0, 0.06, 0.122)),
+        Vec3::new(0.065, 0.14, 0.012),
+        tiles::SOLID_WHITE,
+        [0.94, 0.95, 0.93, 1.0],
+        0.0,
+    );
+    mb.push_box_xform(
+        torso_xform * Mat4::from_translation(Vec3::new(0.0, 0.02, 0.13)),
+        Vec3::new(0.024, 0.16, 0.01),
+        tiles::SOLID_WHITE,
+        tie,
+        0.0,
+    );
+    // Corporate ID lanyard badge (crisp violet/lavender accent for Antigravity swarm subagents)
+    let (badge_col, badge_emissive) = if is_swarm {
+        ([0.78, 0.64, 1.0, 1.0], 0.35)
+    } else {
+        ([0.92, 0.94, 0.90, 1.0], 0.0)
+    };
+    mb.push_box_xform(
+        torso_xform * Mat4::from_translation(Vec3::new(0.09, 0.04, 0.13)),
+        Vec3::new(0.032, 0.045, 0.008),
+        tiles::SOLID_WHITE,
+        badge_col,
+        badge_emissive,
+    );
+    if is_swarm {
+        // Violet lanyard neck-strap wrapping collar & shoulders so swarm workers read clearly from both iso and chase views.
+        let lanyard_col = [0.64, 0.44, 0.96, 1.0];
+        mb.push_box_xform(
+            torso_xform * Mat4::from_translation(Vec3::new(0.0, 0.262, -0.055)),
+            Vec3::new(0.115, 0.014, 0.068),
+            tiles::SOLID_WHITE,
+            lanyard_col,
+            0.25,
+        );
+        mb.push_box_xform(
+            torso_xform * Mat4::from_translation(Vec3::new(0.09, 0.145, 0.128)),
+            Vec3::new(0.012, 0.115, 0.007),
+            tiles::SOLID_WHITE,
+            lanyard_col,
+            0.25,
+        );
+    }
+
+    // Head + Hair cap
+    let head_xform = torso_xform
+        * Mat4::from_translation(Vec3::new(0.0, 0.39, 0.0))
+        * Mat4::from_rotation_y(head_yaw)
+        * Mat4::from_rotation_x(head_pitch);
+    mb.push_box_xform(
+        head_xform,
+        Vec3::new(0.125, 0.135, 0.125),
+        tiles::SOLID_WHITE,
+        skin,
+        0.0,
+    );
+    mb.push_box_xform(
+        head_xform * Mat4::from_translation(Vec3::new(0.0, 0.09, -0.015)),
+        Vec3::new(0.132, 0.065, 0.135),
+        tiles::SOLID_WHITE,
+        hair,
+        0.0,
+    );
+
+    // Left & Right Articulated Arms
+    for (side, pitch, roll) in [
+        (-1.0f32, l_arm_pitch, arm_out),
+        (1.0f32, r_arm_pitch, -arm_out),
+    ] {
+        let shoulder = torso_xform
+            * Mat4::from_translation(Vec3::new(side * 0.25, 0.16, 0.0))
+            * Mat4::from_rotation_z(roll)
+            * Mat4::from_rotation_x(pitch);
+        mb.push_box_xform(
+            shoulder * Mat4::from_translation(Vec3::new(0.0, -0.17, 0.0)),
+            Vec3::new(0.065, 0.19, 0.068),
+            tiles::SUIT_FABRIC,
+            suit,
+            0.0,
+        );
+        // Hand
+        mb.push_box_xform(
+            shoulder * Mat4::from_translation(Vec3::new(0.0, -0.37, 0.0)),
+            Vec3::new(0.052, 0.052, 0.055),
+            tiles::SOLID_WHITE,
+            skin,
+            0.0,
+        );
+    }
+}
+
+fn build_player_manager(mb: &mut MeshBuilder, player: &PlayerState) {
+    let p = player.pos;
+    let swing = if player.is_moving {
+        player.walk_cycle.sin() * 0.55
+    } else {
+        0.0
+    };
+    let bob = if player.is_moving {
+        (player.walk_cycle * 2.0).sin().abs() * 0.045
+    } else {
+        0.0
+    };
+
+    let base =
+        Mat4::from_translation(Vec3::new(p.x, bob, p.z)) * Mat4::from_rotation_y(player.yaw);
+
+    // Classic middle-manager taupe-brown suit matching the reference image!
+    let suit = [0.49, 0.43, 0.34, 1.0];
+    let pants = [0.42, 0.37, 0.29, 1.0];
+    let skin = [0.87, 0.72, 0.58, 1.0];
+    let hair = [0.26, 0.19, 0.13, 1.0];
+    let tie = [0.46, 0.16, 0.16, 1.0];
+
+    // Walking legs (shoe bottom at rest: 0.74 - 0.675 - 0.055 = 0.010 >= 0.008).
+    for (side, leg_ang) in [(-0.105f32, swing), (0.105f32, -swing)] {
+        let hip = base
+            * Mat4::from_translation(Vec3::new(side, 0.74, 0.0))
+            * Mat4::from_rotation_x(leg_ang);
+        mb.push_box_xform(
+            hip * Mat4::from_translation(Vec3::new(0.0, -0.34, 0.0)),
+            Vec3::new(0.075, 0.34, 0.085),
+            tiles::SUIT_FABRIC,
+            pants,
+            0.0,
+        );
+        mb.push_box_xform(
+            hip * Mat4::from_translation(Vec3::new(0.0, -0.675, 0.04)),
+            Vec3::new(0.078, 0.055, 0.13),
+            tiles::SOLID_WHITE,
+            [0.14, 0.13, 0.12, 1.0],
+            0.0,
+        );
+    }
+
+    // Suit jacket torso
+    let torso = base * Mat4::from_translation(Vec3::new(0.0, 1.06, 0.0));
+    mb.push_box_xform(
+        torso,
+        Vec3::new(0.22, 0.30, 0.13),
+        tiles::SUIT_FABRIC,
+        suit,
+        0.0,
+    );
+    // White shirt + tie + corporate badge
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.0, 0.07, 0.132)),
+        Vec3::new(0.068, 0.16, 0.012),
+        tiles::SOLID_WHITE,
+        [0.95, 0.96, 0.94, 1.0],
+        0.0,
+    );
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.0, 0.02, 0.140)),
+        Vec3::new(0.026, 0.18, 0.01),
+        tiles::SOLID_WHITE,
+        tie,
+        0.0,
+    );
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.10, 0.05, 0.140)),
+        Vec3::new(0.036, 0.048, 0.008),
+        tiles::SOLID_WHITE,
+        [0.95, 0.96, 0.92, 1.0],
+        0.0,
+    );
+
+    // Head + neat corporate hair
+    let head = torso * Mat4::from_translation(Vec3::new(0.0, 0.44, 0.0));
+    mb.push_box_xform(
+        head,
+        Vec3::new(0.13, 0.145, 0.13),
+        tiles::SOLID_WHITE,
+        skin,
+        0.0,
+    );
+    mb.push_box_xform(
+        head * Mat4::from_translation(Vec3::new(0.0, 0.095, -0.015)),
+        Vec3::new(0.138, 0.068, 0.14),
+        tiles::SOLID_WHITE,
+        hair,
+        0.0,
+    );
+
+    // Swinging arms (opposite to legs)
+    for (side, arm_ang) in [(-1.0f32, -swing * 0.7), (1.0f32, swing * 0.7)] {
+        let shoulder = torso
+            * Mat4::from_translation(Vec3::new(side * 0.27, 0.20, 0.0))
+            * Mat4::from_rotation_x(arm_ang);
+        mb.push_box_xform(
+            shoulder * Mat4::from_translation(Vec3::new(0.0, -0.22, 0.0)),
+            Vec3::new(0.068, 0.24, 0.072),
+            tiles::SUIT_FABRIC,
+            suit,
+            0.0,
+        );
+        mb.push_box_xform(
+            shoulder * Mat4::from_translation(Vec3::new(0.0, -0.47, 0.0)),
+            Vec3::new(0.055, 0.055, 0.058),
+            tiles::SOLID_WHITE,
+            skin,
+            0.0,
+        );
+    }
+}

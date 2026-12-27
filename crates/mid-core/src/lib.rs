@@ -1,0 +1,26 @@
+pub mod adapter;
+pub mod ag_swarm;
+pub mod composite;
+pub mod dialogue;
+pub mod live;
+pub mod mock;
+pub mod model;
+pub mod office;
+
+pub use adapter::HerdrAdapter;
+pub use ag_swarm::{
+    AntigravitySwarmConfig, AntigravitySwarmMonitor, ENV_AG_BRAIN_DIR, ENV_AG_INCLUDE_STALE,
+    SWARM_ID_PREFIX, default_brain_dirs, format_swarm_host_name, is_swarm_agent_id,
+    is_swarm_host_name,
+};
+pub use composite::CompositeAdapter;
+pub use live::{LiveHerdrAdapter, LiveHerdrConfig};
+pub use mock::MockHerdrAdapter;
+pub use model::{
+    AdapterStatus, AgentCounts, AgentSession, AgentSource, AgentState, HostInfo, SendOutcome,
+    TerminalSnapshot, derive_hosts_from_sessions, parse_host_from_address,
+};
+pub use office::{
+    ColliderAabb, CubicleSlot, FilingCabinet, HostPod, HostPodSpec, LightFixture, OfficeLayout,
+    PlayerState, WallKind, WallRect,
+};

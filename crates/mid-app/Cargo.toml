@@ -1,0 +1,24 @@
+[package]
+name = "mid-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "midmngmnt"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+egui.workspace = true
+glam.workspace = true
+image.workspace = true
+mid-core = { path = "../mid-core" }
+mid-term = { path = "../mid-term" }
+mid-voice = { path = "../mid-voice" }
+pollster.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+winit.workspace = true
