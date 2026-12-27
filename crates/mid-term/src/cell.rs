@@ -10,6 +10,7 @@ pub struct Cell {
     pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strikethrough: bool,
     pub inverse: bool,
     /// True when this cell is the right-hand placeholder of a double-width character.
     pub wide_continuation: bool,
@@ -26,6 +27,7 @@ impl Cell {
             dim: false,
             italic: false,
             underline: false,
+            strikethrough: false,
             inverse: false,
             wide_continuation: false,
         }
@@ -52,6 +54,7 @@ pub struct CellStyle {
     pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strikethrough: bool,
     pub inverse: bool,
 }
 
@@ -64,6 +67,7 @@ impl CellStyle {
             dim: false,
             italic: false,
             underline: false,
+            strikethrough: false,
             inverse: false,
         }
     }
@@ -77,6 +81,7 @@ impl CellStyle {
             dim: self.dim,
             italic: self.italic,
             underline: self.underline,
+            strikethrough: self.strikethrough,
             inverse: self.inverse,
             wide_continuation: false,
         }
@@ -92,6 +97,7 @@ impl CellStyle {
             dim: false,
             italic: false,
             underline: false,
+            strikethrough: false,
             inverse: false,
             wide_continuation: false,
         }

@@ -34,6 +34,7 @@ pub struct RenderParams {
     pub time_secs: f32,
     pub ps1_mode: bool,
     pub crt_flicker: f32,
+    pub skip_3d_scene: bool,
 }
 
 fn pack_lights(layout: &OfficeLayout) -> [[f32; 4]; MAX_LIGHTS] {
@@ -417,48 +418,6 @@ impl OfficeRenderer {
             ],
             lights: self.lights,
         };
-        self.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        build_dynamic_mesh(
-            &mut self.dynamic_mesh,
-            layout,
-            sessions,
-            player,
-            params.time_secs,
-        );
-        build_decal_mesh(
-            &mut self.decal_mesh,
-            layout,
-            sessions,
-            player,
-            selected_agent_id,
-            selected_host,
-            selected_cubicle_slot,
-            params.time_secs,
-        );
-
-        ensure_and_upload_mesh(
-            &self.device,
-            &self.queue,
-            &self.dynamic_mesh,
-            &mut self.dynamic_vb,
-            &mut self.dynamic_ib,
-            &mut self.dynamic_vb_cap,
-            &mut self.dynamic_ib_cap,
-            "dynamic",
-        );
-        ensure_and_upload_mesh(
-            &self.device,
-            &self.queue,
-            &self.decal_mesh,
-            &mut self.decal_vb,
-            &mut self.decal_ib,
-            &mut self.decal_vb_cap,
-            &mut self.decal_ib_cap,
-            "decal",
-        );
-
         self.egui_renderer
             .update_textures(&self.device, &self.queue, egui_textures);
 
@@ -468,7 +427,72 @@ impl OfficeRenderer {
                 label: Some("midmngmnt_frame_encoder"),
             });
 
-        {
+        if params.skip_3d_scene {
+            // Fast clear pass only when an opaque full-screen overlay (terminal inspect) covers the window.
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fullscreen_overlay_clear_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0028,
+                            g: 0.0036,
+                            b: 0.0052,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        } else {
+            self.queue
+                .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+            build_dynamic_mesh(
+                &mut self.dynamic_mesh,
+                layout,
+                sessions,
+                player,
+                params.time_secs,
+            );
+            build_decal_mesh(
+                &mut self.decal_mesh,
+                layout,
+                sessions,
+                player,
+                selected_agent_id,
+                selected_host,
+                selected_cubicle_slot,
+                params.time_secs,
+            );
+
+            ensure_and_upload_mesh(
+                &self.device,
+                &self.queue,
+                &self.dynamic_mesh,
+                &mut self.dynamic_vb,
+                &mut self.dynamic_ib,
+                &mut self.dynamic_vb_cap,
+                &mut self.dynamic_ib_cap,
+                "dynamic",
+            );
+            ensure_and_upload_mesh(
+                &self.device,
+                &self.queue,
+                &self.decal_mesh,
+                &mut self.decal_vb,
+                &mut self.decal_ib,
+                &mut self.decal_vb_cap,
+                &mut self.decal_ib_cap,
+                "decal",
+            );
+
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("office_3d_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

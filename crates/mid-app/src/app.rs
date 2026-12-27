@@ -1,15 +1,18 @@
 use crate::camera::{CameraMode, OfficeCamera};
-use crate::hud::{
-    HudAction, HudState, SpeechBubble, TerminalRenderSnapshot, configure_retro_style, draw_hud,
-};
+use crate::hud::{HudAction, HudState, SpeechBubble, configure_retro_style, draw_hud};
 use crate::renderer::{OfficeRenderer, RenderParams, create_headless_device};
+use crate::terminal_view::{
+    FullscreenTerminalUiState, TERM_FONT_SIZE_DEFAULT, TERM_FONT_SIZE_MAX, TERM_FONT_SIZE_MIN,
+    TerminalRenderSnapshot, copy_to_clipboard, encode_terminal_key, estimate_fullscreen_grid,
+    extract_selected_text, format_paste_payload, install_terminal_fonts, paste_from_clipboard,
+};
 use anyhow::{Context, Result};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2 as EguiVec2};
 use glam::Vec2;
 use mid_core::dialogue;
 use mid_core::{
-    AgentSession, AgentState, CompositeAdapter, HerdrAdapter, HostInfo, LiveHerdrAdapter,
-    LiveHerdrConfig, MockHerdrAdapter, OfficeLayout, PlayerState,
+    AgentSession, CompositeAdapter, HerdrAdapter, HostInfo, LiveHerdrAdapter, LiveHerdrConfig,
+    MockHerdrAdapter, OfficeLayout, PlayerState,
 };
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
@@ -24,9 +27,6 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
-
-const TERM_DEFAULT_COLS: usize = 90;
-const TERM_DEFAULT_ROWS: usize = 24;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -51,72 +51,82 @@ pub struct ActiveTerminalView {
     pub attach_client: Option<HerdrAttachClient>,
     pub fallback_emulator: TerminalEmulator,
     pub last_snapshot_raw: String,
+    pub mock_input_line: String,
+    pub last_pty_size: (usize, usize),
     pub is_live_stream: bool,
     pub is_swarm_feed: bool,
     pub scroll_offset: usize,
     pub terminal_focused: bool,
-    pub last_summary_revision: u64,
 }
 
 impl ActiveTerminalView {
-    fn new_snapshot(agent_id: impl Into<String>) -> Self {
+    fn new_snapshot(agent_id: impl Into<String>, cols: usize, rows: usize) -> Self {
         Self {
             agent_id: agent_id.into(),
             attach_client: None,
             fallback_emulator: TerminalEmulator::with_options(
-                TERM_DEFAULT_COLS,
-                TERM_DEFAULT_ROWS,
-                1000,
-                Palette::ghostty_retro(),
+                cols.max(40),
+                rows.max(12),
+                4000,
+                Palette::herdr_dark(),
             ),
             last_snapshot_raw: String::new(),
+            mock_input_line: String::new(),
+            last_pty_size: (cols, rows),
             is_live_stream: false,
             is_swarm_feed: false,
             scroll_offset: 0,
-            terminal_focused: false,
-            last_summary_revision: 0,
+            terminal_focused: true,
         }
     }
 
-    fn new_swarm_feed(agent_id: impl Into<String>) -> Self {
+    fn new_swarm_feed(agent_id: impl Into<String>, cols: usize, rows: usize) -> Self {
         Self {
             agent_id: agent_id.into(),
             attach_client: None,
             fallback_emulator: TerminalEmulator::with_options(
-                TERM_DEFAULT_COLS,
-                TERM_DEFAULT_ROWS,
-                1000,
-                Palette::ghostty_retro(),
+                cols.max(40),
+                rows.max(12),
+                4000,
+                Palette::herdr_dark(),
             ),
             last_snapshot_raw: String::new(),
+            mock_input_line: String::new(),
+            last_pty_size: (cols, rows),
             is_live_stream: false,
             is_swarm_feed: true,
             scroll_offset: 0,
             terminal_focused: false,
-            last_summary_revision: 0,
         }
     }
 
-    fn new_live(agent_id: impl Into<String>, client: HerdrAttachClient) -> Self {
+    fn new_live(
+        agent_id: impl Into<String>,
+        client: HerdrAttachClient,
+        cols: usize,
+        rows: usize,
+    ) -> Self {
         Self {
             agent_id: agent_id.into(),
             attach_client: Some(client),
             fallback_emulator: TerminalEmulator::with_options(
-                TERM_DEFAULT_COLS,
-                TERM_DEFAULT_ROWS,
-                1000,
-                Palette::ghostty_retro(),
+                cols.max(40),
+                rows.max(12),
+                4000,
+                Palette::herdr_dark(),
             ),
             last_snapshot_raw: String::new(),
+            mock_input_line: String::new(),
+            last_pty_size: (cols, rows),
             is_live_stream: true,
             is_swarm_feed: false,
             scroll_offset: 0,
-            terminal_focused: false,
-            last_summary_revision: 0,
+            terminal_focused: true,
         }
     }
 
-    fn plain_text(&self) -> String {
+    #[cfg(test)]
+    pub fn plain_text(&self) -> String {
         if self.is_live_stream
             && let Some(client) = &self.attach_client
         {
@@ -125,13 +135,41 @@ impl ActiveTerminalView {
         self.fallback_emulator.plain_text()
     }
 
-    fn revision(&self) -> u64 {
+    fn terminal_modes(&self) -> (bool, bool, bool, usize) {
         if self.is_live_stream
             && let Some(client) = &self.attach_client
         {
-            return client.with_emulator(|emu| emu.revision());
+            return client.with_emulator(|emu| {
+                (
+                    emu.application_cursor_keys(),
+                    emu.bracketed_paste(),
+                    emu.kitty_keyboard_enabled(),
+                    emu.rows(),
+                )
+            });
         }
-        self.fallback_emulator.revision()
+        (
+            self.fallback_emulator.application_cursor_keys(),
+            self.fallback_emulator.bracketed_paste(),
+            self.fallback_emulator.kitty_keyboard_enabled(),
+            self.fallback_emulator.rows(),
+        )
+    }
+
+    fn resize(&mut self, cols: usize, rows: usize) {
+        let cols = cols.clamp(32, 320);
+        let rows = rows.clamp(10, 140);
+        if self.last_pty_size == (cols, rows) {
+            return;
+        }
+        self.last_pty_size = (cols, rows);
+        if self.is_live_stream
+            && let Some(client) = &self.attach_client
+            && client.is_connected()
+        {
+            let _ = client.send_resize(cols as u16, rows as u16);
+        }
+        self.fallback_emulator.resize(cols, rows);
     }
 
     fn render_snapshot(&mut self) -> TerminalRenderSnapshot {
@@ -156,8 +194,8 @@ impl ActiveTerminalView {
                     scroll_offset: scroll,
                     max_scroll_offset: max_scroll,
                     is_live_stream: true,
-                    is_swarm_feed: false,
                     is_alt_screen: emu.is_alt_screen(),
+                    application_cursor_keys: emu.application_cursor_keys(),
                     title: emu.title().to_string(),
                 }
             });
@@ -181,8 +219,8 @@ impl ActiveTerminalView {
             scroll_offset: scroll,
             max_scroll_offset: max_scroll,
             is_live_stream: false,
-            is_swarm_feed: self.is_swarm_feed,
             is_alt_screen: emu.is_alt_screen(),
+            application_cursor_keys: emu.application_cursor_keys(),
             title: emu.title().to_string(),
         }
     }
@@ -204,8 +242,8 @@ pub struct MidMngmntCore {
     pub selected_cubicle_slot: Option<usize>,
     pub inspect_open: bool,
     pub terminal_view: Option<ActiveTerminalView>,
-    pub executive_summary: String,
-    pub task_input: String,
+    pub term_ui: FullscreenTerminalUiState,
+    pub last_viewport_logical: (f32, f32),
     pub spawn_open: bool,
     pub spawn_name: String,
     pub spawn_cmd: String,
@@ -222,6 +260,8 @@ pub struct MidMngmntCore {
     pub egui_ctx: egui::Context,
     pub pending_egui_events: Vec<Event>,
     pub modifiers: Modifiers,
+    pub super_key: bool,
+    pub pending_pty_resize: Option<((usize, usize), f32)>,
 }
 
 impl MidMngmntCore {
@@ -251,7 +291,9 @@ impl MidMngmntCore {
         let default_spawn_host = Self::default_spawn_host(&hosts);
         let voice = VoiceEngine::start(cfg.enable_audio);
         let egui_ctx = egui::Context::default();
+        install_terminal_fonts(&egui_ctx);
         configure_retro_style(&egui_ctx);
+        let init_viewport = (cfg.width as f32, cfg.height as f32);
 
         let mut core = Self {
             ps1_mode: cfg.ps1_mode,
@@ -269,9 +311,8 @@ impl MidMngmntCore {
             selected_cubicle_slot: None,
             inspect_open: false,
             terminal_view: None,
-            executive_summary: "Select an agent and press [E] to review personnel terminal output."
-                .to_string(),
-            task_input: String::new(),
+            term_ui: FullscreenTerminalUiState::default(),
+            last_viewport_logical: init_viewport,
             spawn_open: false,
             spawn_name: default_spawn_name,
             spawn_cmd: "sh".to_string(),
@@ -290,6 +331,8 @@ impl MidMngmntCore {
             egui_ctx,
             pending_egui_events: Vec::new(),
             modifiers: Modifiers::NONE,
+            super_key: false,
+            pending_pty_resize: None,
         };
 
         if core.cfg.start_inspect
@@ -517,9 +560,9 @@ impl MidMngmntCore {
         self.adapter.tick(dt);
         self.sync_hosts_and_sessions();
 
-        // Player WASD movement (disabled while typing into egui text fields or focused terminal).
+        // Player WASD movement (disabled while typing into egui text fields or when inspecting).
         let kb_captured =
-            self.egui_ctx.egui_wants_keyboard_input() || self.is_terminal_focused();
+            self.inspect_open || self.egui_ctx.egui_wants_keyboard_input() || self.is_terminal_focused();
         let move_dir = if kb_captured {
             Vec2::ZERO
         } else {
@@ -561,9 +604,6 @@ impl MidMngmntCore {
                 } => {
                     let target = target_agent_id.or_else(|| self.selected_agent_id.clone());
                     if let Some(tid) = target {
-                        if self.inspect_open {
-                            self.task_input = text.clone();
-                        }
                         if self.is_swarm_id(&tid) {
                             self.set_toast(
                                 format!("VOICE TRANSCRIBED: \"{text}\" (SWARM IS READ-ONLY)"),
@@ -588,11 +628,7 @@ impl MidMngmntCore {
                         self.set_toast(format!("VOICE CAPTURED: \"{text}\""), 4.0);
                     }
                 }
-                VoiceEvent::SummaryReady { agent_id, summary } => {
-                    if self.selected_agent_id.as_deref() == Some(agent_id.as_str()) {
-                        self.executive_summary = summary;
-                    }
-                }
+                VoiceEvent::SummaryReady { .. } => {}
                 VoiceEvent::SpeechFinished => {}
                 VoiceEvent::Error(e) => {
                     self.set_toast(e, 4.5);
@@ -600,8 +636,29 @@ impl MidMngmntCore {
             }
         }
 
-        // Maintain open inspect VT terminal stream or refresh snapshot fallback.
+        // Maintain open inspect VT terminal stream, flush debounced PTY resize, and keep focus consistent.
         if self.inspect_open {
+            // Eliminate focus black-hole: when inspect is open and neither the spawn modal nor
+            // an egui text widget (like sidebar Search) owns keyboard focus, keep the terminal focused!
+            if !self.spawn_open
+                && !self.term_ui.focus_search_requested
+                && !self.egui_ctx.egui_wants_keyboard_input()
+                && let Some(tv) = self.terminal_view.as_mut()
+                && !tv.is_swarm_feed
+            {
+                tv.terminal_focused = true;
+            }
+
+            // Flush debounced PTY resize (~60ms) during continuous window drag.
+            if let Some(((cols, rows), due_at)) = self.pending_pty_resize
+                && self.time_secs >= due_at
+            {
+                self.pending_pty_resize = None;
+                if let Some(tv) = self.terminal_view.as_mut() {
+                    tv.resize(cols, rows);
+                }
+            }
+
             self.terminal_refresh_timer += dt;
             let live_dropped = self.terminal_view.as_ref().is_some_and(|tv| {
                 tv.is_live_stream
@@ -625,28 +682,7 @@ impl MidMngmntCore {
                 .as_ref()
                 .is_some_and(|tv| tv.is_live_stream);
 
-            if is_live_stream {
-                if self.terminal_refresh_timer >= 2.0 {
-                    self.terminal_refresh_timer = 0.0;
-                    if let Some(tv) = self.terminal_view.as_mut() {
-                        let rev = tv.revision();
-                        if rev != tv.last_summary_revision {
-                            tv.last_summary_revision = rev;
-                            let plain = tv.plain_text();
-                            let id = tv.agent_id.clone();
-                            if !plain.trim().is_empty() {
-                                let codename = self
-                                    .sessions
-                                    .iter()
-                                    .find(|s| s.id == id)
-                                    .map(|s| s.codename.clone())
-                                    .unwrap_or_else(|| id.clone());
-                                self.voice.summarize_logs(&id, codename, plain);
-                            }
-                        }
-                    }
-                }
-            } else if self.terminal_refresh_timer >= 1.2 {
+            if !is_live_stream && self.terminal_refresh_timer >= 1.2 {
                 self.terminal_refresh_timer = 0.0;
                 if let Some(id) = self.selected_agent_id.clone() {
                     self.refresh_terminal_snapshot(&id, false);
@@ -666,13 +702,15 @@ impl MidMngmntCore {
             b.ttl > 0.0
         });
 
-        // Periodic deadpan ambient corporate memo when idle.
-        self.ambient_memo_timer -= dt;
-        if self.ambient_memo_timer <= 0.0 {
-            self.ambient_memo_timer = 28.0;
-            if self.memo_toast.is_none() {
-                self.nudge_counter += 1;
-                self.set_toast(dialogue::pick_ambient_memo(self.nudge_counter), 5.0);
+        // Periodic deadpan ambient corporate memo when idle (suppressed while inspecting terminal).
+        if !self.inspect_open {
+            self.ambient_memo_timer -= dt;
+            if self.ambient_memo_timer <= 0.0 {
+                self.ambient_memo_timer = 28.0;
+                if self.memo_toast.is_none() {
+                    self.nudge_counter += 1;
+                    self.set_toast(dialogue::pick_ambient_memo(self.nudge_counter), 5.0);
+                }
             }
         }
     }
@@ -701,15 +739,19 @@ impl MidMngmntCore {
                 HudAction::HurryUp(id) => {
                     self.hurry_up(&id);
                 }
-                HudAction::ForceSend { agent_id, text } => {
-                    self.send_task(&agent_id, &text, true);
+                HudAction::SendRawTerminalBytes(bytes) => {
+                    self.send_terminal_input_bytes(&bytes);
                 }
-                HudAction::AssignTask { agent_id, text } => {
-                    self.send_task(&agent_id, &text, false);
-                }
-                HudAction::SendTerminalKeys { agent_id, keys } => {
-                    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-                    self.send_terminal_keys(&agent_id, &refs);
+                HudAction::ResizeTerminal { cols, rows } => {
+                    if let Some(tv) = self.terminal_view.as_mut() {
+                        if tv.is_live_stream {
+                            // Debounce live PTY resize by 60ms so dragging the window border doesn't
+                            // flood the remote TUI with 60 SIGWINCHs per second.
+                            self.pending_pty_resize = Some(((cols, rows), self.time_secs + 0.06));
+                        } else {
+                            tv.resize(cols, rows);
+                        }
+                    }
                 }
                 HudAction::SetTerminalFocus(focused) => {
                     if let Some(tv) = self.terminal_view.as_mut() {
@@ -725,14 +767,30 @@ impl MidMngmntCore {
                         }
                     }
                 }
-                HudAction::InterruptAgent(id) => match self.adapter.interrupt(&id) {
-                    Ok(msg) => {
-                        self.voice.play_chime(ChimeKind::Alert);
-                        self.set_toast(msg, 4.0);
-                        self.refresh_terminal_snapshot(&id, true);
+                HudAction::ScrollTerminalToBottom => {
+                    if let Some(tv) = self.terminal_view.as_mut() {
+                        tv.scroll_offset = 0;
                     }
-                    Err(e) => self.set_toast(format!("Interrupt failed: {e}"), 4.0),
-                },
+                }
+                HudAction::CopySelection => {
+                    self.copy_terminal_selection();
+                }
+                HudAction::PasteClipboard { primary } => {
+                    self.paste_into_terminal(primary);
+                }
+                HudAction::CopyTerminalId(id) => {
+                    if copy_to_clipboard(&id, false) {
+                        self.term_ui.copied_id_until = self.time_secs + 1.6;
+                    }
+                }
+                HudAction::ToggleSidebar => {
+                    self.term_ui.sidebar_open = !self.term_ui.sidebar_open;
+                    self.term_ui.last_reported_grid = (0, 0);
+                }
+                HudAction::SetFontSize(size) => {
+                    self.term_ui.font_size = size.clamp(TERM_FONT_SIZE_MIN, TERM_FONT_SIZE_MAX);
+                    self.term_ui.last_reported_grid = (0, 0);
+                }
                 HudAction::RefreshTerminal(id) => {
                     if let Some(tv) = self.terminal_view.as_mut() {
                         tv.scroll_offset = 0;
@@ -814,7 +872,11 @@ impl MidMngmntCore {
                                 .unwrap_or(sess.cubicle_slot + 1);
                             self.selected_host = None;
                             self.selected_cubicle_slot = None;
-                            self.select_agent_and_walk(&spawned_id);
+                            if self.inspect_open {
+                                self.open_inspect(&spawned_id);
+                            } else {
+                                self.select_agent_and_walk(&spawned_id);
+                            }
                             self.set_toast(
                                 format!(
                                     "ONBOARDED {} ON {} (DESK #{})",
@@ -827,9 +889,6 @@ impl MidMngmntCore {
                         }
                         Err(e) => self.set_toast(format!("Failed spawning terminal: {e}"), 5.0),
                     }
-                }
-                HudAction::SpeakSummary(summary) => {
-                    self.voice.speak(summary);
                 }
             }
         }
@@ -854,6 +913,9 @@ impl MidMngmntCore {
 
     pub fn close_inspect(&mut self) {
         self.inspect_open = false;
+        self.pending_pty_resize = None;
+        self.term_ui.selection = None;
+        self.term_ui.last_reported_grid = (0, 0);
         // Dropping `terminal_view` cleanly closes any active `HerdrAttachClient` connect pipe.
         self.terminal_view = None;
     }
@@ -861,6 +923,10 @@ impl MidMngmntCore {
     pub fn open_inspect(&mut self, id: &str) {
         // Drop any previous attach pipe cleanly before switching agents.
         self.terminal_view = None;
+        self.pending_pty_resize = None;
+        self.term_ui.selection = None;
+        self.term_ui.last_reported_grid = (0, 0);
+        self.term_ui.last_scrolled_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
         self.selected_agent_id = Some(id.to_string());
@@ -868,11 +934,18 @@ impl MidMngmntCore {
         self.terminal_refresh_timer = 0.0;
         self.voice.play_chime(ChimeKind::Select);
 
+        let (init_cols, init_rows) = estimate_fullscreen_grid(
+            self.last_viewport_logical.0,
+            self.last_viewport_logical.1,
+            self.term_ui.sidebar_open,
+            self.term_ui.font_size,
+        );
+
         // Antigravity swarm workers are observed via rich 24-bit ANSI board/transcript feeds,
         // never via `herdr-core connect` PTY pipes.
         if self.is_swarm_id(id) {
-            self.terminal_view = Some(ActiveTerminalView::new_swarm_feed(id));
-            self.refresh_terminal_snapshot(id, true);
+            self.terminal_view = Some(ActiveTerminalView::new_swarm_feed(id, init_cols, init_rows));
+            self.refresh_terminal_snapshot(id, false);
             return;
         }
 
@@ -880,198 +953,111 @@ impl MidMngmntCore {
             let attach_cfg = HerdrAttachConfig {
                 binary_path: self.cfg.herdr_bin.clone(),
                 session: self.cfg.herdr_session.clone(),
-                cols: TERM_DEFAULT_COLS as u16,
-                rows: TERM_DEFAULT_ROWS as u16,
-                observe: true,
-                history: 200,
-                palette: Palette::ghostty_retro(),
+                cols: init_cols as u16,
+                rows: init_rows as u16,
+                observe: false,
+                history: 1000,
+                max_scrollback: 4000,
+                palette: Palette::herdr_dark(),
                 ..Default::default()
             };
             match HerdrAttachClient::attach(id, attach_cfg) {
                 Ok(client) => {
-                    info!(terminal = id, "Attached live VT500 stream via herdr-core connect");
-                    let view = ActiveTerminalView::new_live(id, client);
+                    info!(
+                        terminal = id,
+                        cols = init_cols,
+                        rows = init_rows,
+                        "Attached interactive full-screen VT500 stream via herdr-core connect"
+                    );
+                    let view = ActiveTerminalView::new_live(id, client, init_cols, init_rows);
                     self.terminal_view = Some(view);
-                    // Request an initial summary via `terminal.read` fallback (or live text once ready).
-                    self.request_initial_summary_for_live(id);
                     return;
                 }
                 Err(e) => {
                     warn!(
                         terminal = id,
                         error = %e,
-                        "Live herdr-core attach failed; falling back to snapshot VT view"
+                        "Live herdr-core interactive attach failed; falling back to snapshot VT view"
                     );
                 }
             }
         }
 
-        self.terminal_view = Some(ActiveTerminalView::new_snapshot(id));
-        self.refresh_terminal_snapshot(id, true);
+        self.terminal_view = Some(ActiveTerminalView::new_snapshot(id, init_cols, init_rows));
+        self.refresh_terminal_snapshot(id, false);
     }
 
-    fn request_initial_summary_for_live(&mut self, id: &str) {
-        let codename = self
-            .sessions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.codename.clone())
-            .unwrap_or_else(|| id.to_string());
-        if let Some(tv) = &self.terminal_view {
-            let plain = tv.plain_text();
-            if !plain.trim().is_empty() {
-                self.voice.summarize_logs(id, codename, plain);
-                return;
-            }
-        }
-        if let Ok(snap) = self.adapter.read_terminal(id, 60) {
-            self.voice.summarize_logs(id, codename, snap.text);
-        }
-    }
-
-    pub fn refresh_terminal_snapshot(&mut self, id: &str, request_summary: bool) {
-        // If live stream is actively attached, summarize directly from the live emulator!
+    pub fn refresh_terminal_snapshot(&mut self, id: &str, _request_summary: bool) {
+        // Live stream updates continuously on its background reader thread.
         if let Some(tv) = self.terminal_view.as_mut()
             && tv.agent_id == id
             && tv.is_live_stream
             && tv.attach_client.as_ref().is_some_and(|c| c.is_connected())
         {
-            if request_summary {
-                let plain = tv.plain_text();
-                tv.last_summary_revision = tv.revision();
-                let codename = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == id)
-                    .map(|s| s.codename.clone())
-                    .unwrap_or_else(|| id.to_string());
-                if !plain.trim().is_empty() {
-                    self.voice.summarize_logs(id, codename, plain);
-                }
-            }
             return;
         }
 
         let agent_meta = self.sessions.iter().find(|s| s.id == id).cloned();
         let is_swarm = self.is_swarm_id(id);
         let is_mock = self.adapter.mode_name() == "mock";
+        let (est_cols, est_rows) = estimate_fullscreen_grid(
+            self.last_viewport_logical.0,
+            self.last_viewport_logical.1,
+            self.term_ui.sidebar_open,
+            self.term_ui.font_size,
+        );
 
-        match self.adapter.read_terminal(id, 80) {
+        match self.adapter.read_terminal(id, 120) {
             Ok(snap) => {
                 let tv = self.terminal_view.get_or_insert_with(|| {
                     if is_swarm {
-                        ActiveTerminalView::new_swarm_feed(id)
+                        ActiveTerminalView::new_swarm_feed(id, est_cols, est_rows)
                     } else {
-                        ActiveTerminalView::new_snapshot(id)
+                        ActiveTerminalView::new_snapshot(id, est_cols, est_rows)
                     }
                 });
                 if tv.agent_id != id || tv.is_swarm_feed != is_swarm {
                     *tv = if is_swarm {
-                        ActiveTerminalView::new_swarm_feed(id)
+                        ActiveTerminalView::new_swarm_feed(id, est_cols, est_rows)
                     } else {
-                        ActiveTerminalView::new_snapshot(id)
+                        ActiveTerminalView::new_snapshot(id, est_cols, est_rows)
                     };
                 }
 
                 let changed = tv.last_snapshot_raw != snap.text;
                 if changed {
                     tv.last_snapshot_raw = snap.text.clone();
+                    let in_progress = tv.mock_input_line.clone();
                     tv.fallback_emulator.reset();
                     if is_swarm {
                         let crlf = snap.text.replace("\r\n", "\n").replace('\n', "\r\n");
                         tv.fallback_emulator.feed_bytes(crlf.as_bytes());
                     } else if is_mock {
-                        let ansi_stream = format_rich_ansi_mock_terminal(agent_meta.as_ref(), &snap.text);
+                        let ansi_stream = format_rich_ansi_mock_terminal(
+                            agent_meta.as_ref(),
+                            &snap.text,
+                        );
                         tv.fallback_emulator.feed_bytes(ansi_stream.as_bytes());
+                        if !in_progress.is_empty() {
+                            tv.fallback_emulator.feed_bytes(in_progress.as_bytes());
+                        }
                     } else {
                         let crlf = snap.text.replace('\n', "\r\n");
                         tv.fallback_emulator.feed_bytes(crlf.as_bytes());
                     }
                 }
-
-                if request_summary || (is_swarm && changed) {
-                    let codename = agent_meta
-                        .as_ref()
-                        .map(|s| s.codename.clone())
-                        .unwrap_or_else(|| id.to_string());
-                    let summary_src = if is_swarm {
-                        let plain = tv.fallback_emulator.plain_text();
-                        if plain.trim().is_empty() {
-                            snap.text
-                        } else {
-                            plain
-                        }
-                    } else if is_mock {
-                        snap.text
-                    } else {
-                        let plain = tv.fallback_emulator.plain_text();
-                        if plain.trim().is_empty() {
-                            snap.text
-                        } else {
-                            plain
-                        }
-                    };
-                    self.voice.summarize_logs(id, codename, summary_src);
-                }
             }
             Err(e) => {
                 let tv = self.terminal_view.get_or_insert_with(|| {
                     if is_swarm {
-                        ActiveTerminalView::new_swarm_feed(id)
+                        ActiveTerminalView::new_swarm_feed(id, est_cols, est_rows)
                     } else {
-                        ActiveTerminalView::new_snapshot(id)
+                        ActiveTerminalView::new_snapshot(id, est_cols, est_rows)
                     }
                 });
                 tv.fallback_emulator.reset();
                 let msg = format!("\x1b[1;31m(failed reading terminal {id}: {e})\x1b[0m\r\n");
                 tv.fallback_emulator.feed_bytes(msg.as_bytes());
-            }
-        }
-    }
-
-    pub fn send_terminal_keys(&mut self, id: &str, keys: &[&str]) {
-        if keys.is_empty() {
-            return;
-        }
-        if let Some(tv) = &self.terminal_view
-            && tv.agent_id == id
-            && let Some(client) = &tv.attach_client
-            && client.is_connected()
-        {
-            match client.send_keys(keys) {
-                Ok(()) => {
-                    self.voice.play_chime(ChimeKind::Select);
-                    self.set_toast(format!("SENT KEYS [{}] -> {id}", keys.join(" ")), 2.5);
-                }
-                Err(e) => {
-                    self.voice.play_chime(ChimeKind::Alert);
-                    self.set_toast(format!("Key send failed: {e}"), 4.0);
-                }
-            }
-            return;
-        }
-
-        // Mock / snapshot fallback mapping for quick terminal special keys.
-        match keys[0] {
-            "ctrl+c" | "esc" => match self.adapter.interrupt(id) {
-                Ok(msg) => {
-                    self.voice.play_chime(ChimeKind::Alert);
-                    self.set_toast(msg, 3.5);
-                    self.refresh_terminal_snapshot(id, true);
-                }
-                Err(e) => self.set_toast(format!("Interrupt failed: {e}"), 4.0),
-            },
-            "y" => {
-                self.send_task(id, "y", true);
-            }
-            "n" => {
-                self.send_task(id, "n", true);
-            }
-            "enter" => {
-                self.send_task(id, "", false);
-            }
-            other => {
-                self.set_toast(format!("KEY [{other}] queued ({id})"), 2.5);
             }
         }
     }
@@ -1087,6 +1073,14 @@ impl MidMngmntCore {
         else {
             return;
         };
+
+        self.term_ui.last_input_time = self.time_secs;
+        self.term_ui.selection = None;
+
+        if let Some(tv) = self.terminal_view.as_mut() {
+            tv.scroll_offset = 0;
+        }
+
         if let Some(tv) = &self.terminal_view
             && let Some(client) = &tv.attach_client
             && client.is_connected()
@@ -1097,15 +1091,108 @@ impl MidMngmntCore {
             return;
         }
 
-        // In mock mode, echo typed characters into the fallback VT emulator for instant feedback!
+        // In mock / snapshot fallback mode, emulate clean interactive line editing & submission!
+        let mut submit_line: Option<String> = None;
+        let mut trigger_interrupt = false;
         if let Some(tv) = self.terminal_view.as_mut() {
-            tv.fallback_emulator.feed_bytes(bytes);
+            let s = String::from_utf8_lossy(bytes);
+            for ch in s.chars() {
+                match ch {
+                    '\x03' => {
+                        tv.mock_input_line.clear();
+                        tv.fallback_emulator.feed_bytes(b"^C\r\n");
+                        trigger_interrupt = true;
+                    }
+                    '\x7f' | '\x08' => {
+                        if tv.mock_input_line.pop().is_some() {
+                            tv.fallback_emulator.feed_bytes(b"\x08 \x08");
+                        }
+                    }
+                    '\r' | '\n' => {
+                        tv.fallback_emulator.feed_bytes(b"\r\n");
+                        submit_line = Some(std::mem::take(&mut tv.mock_input_line));
+                    }
+                    c if !c.is_control() => {
+                        tv.mock_input_line.push(c);
+                        let mut buf = [0u8; 4];
+                        let encoded = c.encode_utf8(&mut buf);
+                        tv.fallback_emulator.feed_bytes(encoded.as_bytes());
+                    }
+                    _ => {}
+                }
+            }
         }
-        if let Ok(s) = std::str::from_utf8(bytes)
-            && s.contains('\r')
-        {
+        if trigger_interrupt {
+            let _ = self.adapter.interrupt(&id);
             self.refresh_terminal_snapshot(&id, false);
+        } else if let Some(line) = submit_line {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                let _ = self.adapter.send_text(&id, trimmed, true);
+                self.refresh_terminal_snapshot(&id, false);
+            } else if let Some(tv) = self.terminal_view.as_mut() {
+                let (codename, host) = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.codename.as_str(), s.host.as_str()))
+                    .unwrap_or(("worker", "local"));
+                let prompt = format!(
+                    "\x1b[1;38;2;74;222;128m{codename}@{host}\x1b[0m:\x1b[38;2;96;165;250m~\x1b[0m$ "
+                );
+                tv.fallback_emulator.feed_bytes(prompt.as_bytes());
+            }
         }
+    }
+
+    pub fn copy_terminal_selection(&mut self) -> bool {
+        let Some(sel) = self.term_ui.selection else {
+            return false;
+        };
+        if sel.is_empty() {
+            return false;
+        }
+        let Some(tv) = self.terminal_view.as_mut() else {
+            return false;
+        };
+        let snap = tv.render_snapshot();
+        if let Some(text) = extract_selected_text(&snap, sel) {
+            if copy_to_clipboard(&text, false) {
+                self.term_ui.copied_text_until = self.time_secs + 1.5;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn paste_into_terminal(&mut self, primary: bool) {
+        if !self.is_terminal_focused() {
+            return;
+        }
+        let Some(text) = paste_from_clipboard(primary) else {
+            return;
+        };
+        let bracketed = self
+            .terminal_view
+            .as_ref()
+            .is_some_and(|tv| tv.terminal_modes().1);
+        let payload = format_paste_payload(&text, bracketed);
+        self.send_terminal_input_bytes(&payload);
+    }
+
+    fn switch_inspect_session_by(&mut self, delta: isize) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let len = self.sessions.len() as isize;
+        let cur = self
+            .selected_agent_id
+            .as_deref()
+            .and_then(|id| self.sessions.iter().position(|s| s.id == id))
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        let next_id = self.sessions[next].id.clone();
+        self.open_inspect(&next_id);
     }
 
     pub fn hurry_up(&mut self, id: &str) {
@@ -1342,6 +1429,7 @@ impl MidMngmntCore {
     ) -> (egui::TexturesDelta, Vec<egui::ClippedPrimitive>) {
         let logical_w = width_px as f32 / pixels_per_point;
         let logical_h = height_px as f32 / pixels_per_point;
+        self.last_viewport_logical = (logical_w, logical_h);
 
         let raw_input = RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -1358,7 +1446,6 @@ impl MidMngmntCore {
         let waveform = self.voice.waveform_bars(self.time_secs);
         let stt_backend = self.voice.stt_backend().to_string();
         let tts_backend = self.voice.tts_backend().to_string();
-        let helper_backend = self.voice.helper_backend().to_string();
         let hum_enabled = self.voice.hum_enabled();
         let swarm_enabled = self.adapter.swarm_enabled();
         let memo_text = self.memo_toast.as_ref().map(|(s, _)| s.clone());
@@ -1386,8 +1473,7 @@ impl MidMngmntCore {
                 inspect_open: self.inspect_open,
                 terminal_snapshot: terminal_snapshot.as_ref(),
                 terminal_focused,
-                executive_summary: &self.executive_summary,
-                task_input: &mut self.task_input,
+                term_ui: &mut self.term_ui,
                 spawn_open: &mut self.spawn_open,
                 spawn_name: &mut self.spawn_name,
                 spawn_cmd: &mut self.spawn_cmd,
@@ -1396,7 +1482,6 @@ impl MidMngmntCore {
                 waveform_bars: &waveform,
                 stt_backend: &stt_backend,
                 tts_backend: &tts_backend,
-                helper_backend: &helper_backend,
                 ps1_mode: self.ps1_mode,
                 hum_enabled,
                 swarm_enabled,
@@ -1414,13 +1499,184 @@ impl MidMngmntCore {
         (full_output.textures_delta, primitives)
     }
 
-    pub fn handle_shortcut_key(&mut self, code: KeyCode) {
-        if self.is_terminal_focused() {
-            if code == KeyCode::Escape {
-                if let Some(tv) = self.terminal_view.as_mut() {
-                    tv.terminal_focused = false;
+    /// Handle workspace-level terminal shortcuts that work seamlessly alongside a real PTY
+    /// (`Ctrl+Shift+O`/`Ctrl+Shift+Esc` Office, `Ctrl+Shift+B` Sidebar, `Ctrl+Shift+P` Search,
+    /// `Ctrl+Shift+C`/`V` and `Ctrl+Insert`/`Shift+Insert` Copy/Paste, `Ctrl+Shift+N` New terminal,
+    /// `Ctrl+=/−/0` Zoom, `Shift+PageUp/PageDown/Home/End` Scrollback, `Ctrl+Shift+[/]` Switch).
+    ///
+    /// Always runs BEFORE PTY forwarding (even on `is_repeat == true`) so holding a shortcut key
+    /// never leaks escape garbage into the PTY or snaps scrollback to the bottom!
+    /// Returns `true` if the key event was consumed.
+    pub fn handle_fullscreen_terminal_shortcut(&mut self, code: KeyCode, is_repeat: bool) -> bool {
+        if !self.inspect_open || self.spawn_open {
+            return false;
+        }
+        let ctrl = self.modifiers.ctrl;
+        let shift = self.modifiers.shift;
+        let alt = self.modifiers.alt;
+
+        // Ctrl+Shift shortcuts (non-repeatable; consumed on repeat so they never leak to PTY!)
+        if ctrl && shift && !alt {
+            match code {
+                KeyCode::KeyO | KeyCode::Escape => {
+                    if !is_repeat {
+                        self.close_inspect();
+                    }
+                    return true;
                 }
-                self.set_toast("TERMINAL KEYBOARD FOCUS RELEASED", 2.0);
+                KeyCode::KeyB => {
+                    if !is_repeat {
+                        self.term_ui.sidebar_open = !self.term_ui.sidebar_open;
+                        self.term_ui.last_reported_grid = (0, 0);
+                    }
+                    return true;
+                }
+                KeyCode::KeyP => {
+                    if !is_repeat {
+                        self.term_ui.sidebar_open = true;
+                        self.term_ui.focus_search_requested = true;
+                        if let Some(tv) = self.terminal_view.as_mut() {
+                            tv.terminal_focused = false;
+                        }
+                    }
+                    return true;
+                }
+                KeyCode::KeyN => {
+                    if !is_repeat {
+                        self.open_spawn_modal(None);
+                    }
+                    return true;
+                }
+                KeyCode::KeyC => {
+                    if !is_repeat {
+                        self.copy_terminal_selection();
+                    }
+                    return true;
+                }
+                KeyCode::KeyV => {
+                    if !is_repeat {
+                        self.paste_into_terminal(false);
+                    }
+                    return true;
+                }
+                KeyCode::BracketLeft => {
+                    if !is_repeat {
+                        self.switch_inspect_session_by(-1);
+                    }
+                    return true;
+                }
+                KeyCode::BracketRight => {
+                    if !is_repeat {
+                        self.switch_inspect_session_by(1);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Standard Linux terminal Insert copy/paste (`Ctrl+Insert` copy, `Shift+Insert` paste)
+        if ctrl && !shift && !alt && code == KeyCode::Insert {
+            if !is_repeat {
+                self.copy_terminal_selection();
+            }
+            return true;
+        }
+        if shift && !ctrl && !alt && code == KeyCode::Insert {
+            if !is_repeat {
+                self.paste_into_terminal(false);
+            }
+            return true;
+        }
+
+        // Standard terminal font zoom (`Ctrl+=` / `Ctrl+-` repeatable; `Ctrl+0` non-repeatable)
+        if ctrl && !alt {
+            match code {
+                KeyCode::Equal | KeyCode::NumpadAdd => {
+                    self.term_ui.font_size =
+                        (self.term_ui.font_size + 1.0).clamp(TERM_FONT_SIZE_MIN, TERM_FONT_SIZE_MAX);
+                    self.term_ui.last_reported_grid = (0, 0);
+                    return true;
+                }
+                KeyCode::Minus | KeyCode::NumpadSubtract if !shift => {
+                    self.term_ui.font_size =
+                        (self.term_ui.font_size - 1.0).clamp(TERM_FONT_SIZE_MIN, TERM_FONT_SIZE_MAX);
+                    self.term_ui.last_reported_grid = (0, 0);
+                    return true;
+                }
+                KeyCode::Digit0 | KeyCode::Numpad0 if !shift => {
+                    if !is_repeat {
+                        self.term_ui.font_size = TERM_FONT_SIZE_DEFAULT;
+                        self.term_ui.last_reported_grid = (0, 0);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Standard terminal scrollback navigation (`Shift+PageUp/PageDown` repeatable; `Home/End` non-repeatable)
+        if shift && !ctrl && !alt {
+            let page_step = self
+                .terminal_view
+                .as_ref()
+                .map(|tv| (tv.terminal_modes().3 / 2).max(6))
+                .unwrap_or(12);
+            match code {
+                KeyCode::PageUp => {
+                    if let Some(tv) = self.terminal_view.as_mut() {
+                        tv.scroll_offset = tv.scroll_offset.saturating_add(page_step);
+                    }
+                    return true;
+                }
+                KeyCode::PageDown => {
+                    if let Some(tv) = self.terminal_view.as_mut() {
+                        tv.scroll_offset = tv.scroll_offset.saturating_sub(page_step);
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    if !is_repeat
+                        && let Some(tv) = self.terminal_view.as_mut()
+                    {
+                        tv.scroll_offset = usize::MAX / 2;
+                    }
+                    return true;
+                }
+                KeyCode::End => {
+                    if !is_repeat
+                        && let Some(tv) = self.terminal_view.as_mut()
+                    {
+                        tv.scroll_offset = 0;
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        false
+    }
+
+    pub fn handle_shortcut_key(&mut self, code: KeyCode) {
+        if self.inspect_open {
+            if self.spawn_open {
+                if code == KeyCode::Escape {
+                    self.spawn_open = false;
+                }
+                return;
+            }
+            if self.handle_fullscreen_terminal_shortcut(code, false) {
+                return;
+            }
+            // For read-only swarm feeds, Escape exits inspect cleanly.
+            if self
+                .terminal_view
+                .as_ref()
+                .is_some_and(|tv| tv.is_swarm_feed)
+                && code == KeyCode::Escape
+            {
+                self.close_inspect();
             }
             return;
         }
@@ -1428,8 +1684,6 @@ impl MidMngmntCore {
             if code == KeyCode::Escape {
                 if self.spawn_open {
                     self.spawn_open = false;
-                } else if self.inspect_open {
-                    self.close_inspect();
                 } else {
                     self.clear_selection();
                 }
@@ -1438,9 +1692,7 @@ impl MidMngmntCore {
         }
         match code {
             KeyCode::KeyE => {
-                if self.inspect_open {
-                    self.close_inspect();
-                } else if let Some(id) = self.selected_agent_id.clone() {
+                if let Some(id) = self.selected_agent_id.clone() {
                     self.open_inspect(&id);
                 }
             }
@@ -1503,7 +1755,7 @@ impl MidMngmntCore {
                 if self.inspect_open
                     && let Some(id) = self.selected_agent_id.clone()
                 {
-                    self.refresh_terminal_snapshot(&id, true);
+                    self.refresh_terminal_snapshot(&id, false);
                     self.set_toast("TERMINAL FEED REFRESHED", 2.0);
                 }
             }
@@ -1523,8 +1775,6 @@ impl MidMngmntCore {
             KeyCode::Escape => {
                 if self.spawn_open {
                     self.spawn_open = false;
-                } else if self.inspect_open {
-                    self.close_inspect();
                 } else if self.selected_agent_id.is_some() || self.selected_host.is_some() {
                     self.clear_selection();
                 }
@@ -1533,110 +1783,57 @@ impl MidMngmntCore {
         }
     }
 
-    /// Forward a winit keyboard event directly into the live attached VT terminal when focused.
+    /// Forward a winit keyboard event directly into the live attached VT terminal when focused
+    /// using full VT/xterm key encoding (Escape, Ctrl+A..Z, Alt combos, Shift+Tab, Shift+Enter,
+    /// arrows with DECCKM & modifiers, Home/End/PgUp/PgDn/Ins/Del, F1-F12, and UTF-8 text).
     pub fn forward_focused_terminal_key(&mut self, code: KeyCode, text: Option<&str>) {
-        if !self.is_terminal_focused() {
+        if !self.is_terminal_focused() || self.super_key {
             return;
         }
-        let Some(agent_id) = self.terminal_view.as_ref().map(|tv| tv.agent_id.clone()) else {
+        let Some((app_cursor, _bracketed, kitty_kb, _rows)) = self
+            .terminal_view
+            .as_ref()
+            .map(ActiveTerminalView::terminal_modes)
+        else {
             return;
         };
 
-        if self.modifiers.ctrl {
-            let ctrl_key = match code {
-                KeyCode::KeyC => Some("ctrl+c"),
-                KeyCode::KeyD => Some("ctrl+d"),
-                KeyCode::KeyZ => Some("ctrl+z"),
-                KeyCode::KeyL => Some("ctrl+l"),
-                _ => None,
-            };
-            if let Some(k) = ctrl_key {
-                self.send_terminal_keys(&agent_id, &[k]);
-                return;
-            }
-        }
-
-        let special = match code {
-            KeyCode::Enter => Some("enter"),
-            KeyCode::Backspace => Some("backspace"),
-            KeyCode::Tab => Some("tab"),
-            KeyCode::ArrowUp => Some("up"),
-            KeyCode::ArrowDown => Some("down"),
-            KeyCode::ArrowLeft => Some("left"),
-            KeyCode::ArrowRight => Some("right"),
-            KeyCode::Home => Some("home"),
-            KeyCode::End => Some("end"),
-            KeyCode::Delete => Some("delete"),
-            _ => None,
-        };
-        if let Some(k) = special {
-            self.send_terminal_keys(&agent_id, &[k]);
-            return;
-        }
-
-        if let Some(txt) = text {
-            let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-            if !clean.is_empty() {
-                self.send_terminal_input_bytes(clean.as_bytes());
-            }
+        if let Some(bytes) = encode_terminal_key(
+            code,
+            text,
+            self.modifiers.ctrl,
+            self.modifiers.alt,
+            self.modifiers.shift,
+            app_cursor,
+            kitty_kb,
+        ) {
+            self.send_terminal_input_bytes(&bytes);
         }
     }
 }
 
-/// Synthesize rich ANSI 24-bit truecolor + box-drawing terminal output for mock agents
-/// so mock mode showcases the full Ghostty-compatible VT500 cell-grid CRT renderer!
+/// Synthesize clean, realistic ANSI 24-bit truecolor terminal output for mock agents
+/// (no redundant boxed header duplicating the terminal pane's top bar).
 fn format_rich_ansi_mock_terminal(agent: Option<&AgentSession>, raw_text: &str) -> String {
-    let mut out = String::with_capacity(raw_text.len() * 2 + 512);
-    let (host, codename, cwd, state) = if let Some(a) = agent {
-        (a.host.as_str(), a.codename.as_str(), a.cwd.as_str(), a.state)
+    let mut out = String::with_capacity(raw_text.len() * 2 + 256);
+    let (host, codename) = if let Some(a) = agent {
+        (a.host.as_str(), a.codename.as_str())
     } else {
-        ("local", "WORKER", "/workspace", AgentState::Idle)
+        ("local", "worker")
     };
-    let (state_fg, state_lbl) = match state {
-        AgentState::Working => ("\x1b[1;38;2;242;194;78m", "WORKING"),
-        AgentState::Blocked => ("\x1b[1;38;2;242;92;84m", "BLOCKED"),
-        AgentState::Idle => ("\x1b[1;38;2;82;224;134m", "IDLE"),
-    };
-
-    // Box-drawing CRT session banner (80 cols wide = `┌` + 78 inner cols + `┐`)
-    const INNER_W: usize = 78;
-    let prefix_plain = format!(" {codename} @ {host}  ");
-    let suffix_plain = format!("  [{state_lbl}] ");
-    let avail_cwd = INNER_W.saturating_sub(prefix_plain.chars().count() + suffix_plain.chars().count());
-    let cwd_display: String = if cwd.chars().count() > avail_cwd {
-        if avail_cwd > 3 {
-            let tail: String = cwd
-                .chars()
-                .rev()
-                .take(avail_cwd - 3)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            format!("...{tail}")
-        } else {
-            cwd.chars().take(avail_cwd).collect()
-        }
-    } else {
-        cwd.to_string()
-    };
-    let used_cols =
-        prefix_plain.chars().count() + cwd_display.chars().count() + suffix_plain.chars().count();
-    let pad = " ".repeat(INNER_W.saturating_sub(used_cols));
-
-    out.push_str("\x1b[38;2;78;112;118m┌──────────────────────────────────────────────────────────────────────────────┐\x1b[0m\r\n");
-    out.push_str(&format!(
-        "\x1b[38;2;78;112;118m│\x1b[0m \x1b[1;38;2;126;246;168m{codename}\x1b[0m \x1b[2m@\x1b[0m \x1b[1;38;2;110;205;235m{host}\x1b[0m  \x1b[2m{cwd_display}\x1b[0m{pad}  [{state_fg}{state_lbl}\x1b[0m] \x1b[38;2;78;112;118m│\x1b[0m\r\n"
-    ));
-    out.push_str("\x1b[38;2;78;112;118m└──────────────────────────────────────────────────────────────────────────────┘\x1b[0m\r\n");
 
     for (idx, line) in raw_text.lines().enumerate() {
         let trimmed = line.trim_start();
-        let ts = format!("\x1b[2;38;2;110;132;134m{:02}:{:02}:{:02}\x1b[0m ", 9, 14 + (idx / 6), (idx * 9) % 60);
+        let ts = format!(
+            "\x1b[38;2;78;90;108m{:02}:{:02}:{:02}\x1b[0m  ",
+            9,
+            14 + (idx / 6),
+            (idx * 9) % 60
+        );
         if let Some(cmd) = trimmed.strip_prefix('$') {
             out.push_str(&ts);
-            out.push_str("\x1b[1;38;2;82;224;134m$\x1b[0m");
-            out.push_str("\x1b[1;38;2;236;244;240m");
+            out.push_str("\x1b[1;38;2;74;222;128m$\x1b[0m");
+            out.push_str("\x1b[1;38;2;240;246;252m");
             out.push_str(cmd);
             out.push_str("\x1b[0m\r\n");
         } else if trimmed.contains("[!]")
@@ -1646,7 +1843,7 @@ fn format_rich_ansi_mock_terminal(agent: Option<&AgentSession>, raw_text: &str) 
             || trimmed.contains("ERROR")
         {
             out.push_str(&ts);
-            out.push_str("\x1b[1;38;2;242;92;84m");
+            out.push_str("\x1b[1;38;2;248;113;113m");
             out.push_str(line);
             out.push_str("\x1b[0m\r\n");
         } else if trimmed.contains("... ok")
@@ -1657,7 +1854,7 @@ fn format_rich_ansi_mock_terminal(agent: Option<&AgentSession>, raw_text: &str) 
             || trimmed.contains("All 128 checks passed")
         {
             out.push_str(&ts);
-            out.push_str("\x1b[1;38;2;82;224;134m");
+            out.push_str("\x1b[1;38;2;74;222;128m");
             out.push_str(line);
             out.push_str("\x1b[0m\r\n");
         } else if trimmed.contains("running")
@@ -1667,14 +1864,14 @@ fn format_rich_ansi_mock_terminal(agent: Option<&AgentSession>, raw_text: &str) 
             || trimmed.contains("[Y]")
         {
             out.push_str(&ts);
-            out.push_str("\x1b[38;2;242;194;78m");
+            out.push_str("\x1b[38;2;250;204;21m");
             out.push_str(line);
             out.push_str("\x1b[0m\r\n");
         } else if trimmed.starts_with('[')
             && let Some(close) = trimmed.find(']')
         {
             out.push_str(&ts);
-            out.push_str("\x1b[38;2;110;205;235m");
+            out.push_str("\x1b[38;2;96;165;250m");
             out.push_str(&trimmed[..=close]);
             out.push_str("\x1b[0m");
             out.push_str(&trimmed[close + 1..]);
@@ -1686,9 +1883,9 @@ fn format_rich_ansi_mock_terminal(agent: Option<&AgentSession>, raw_text: &str) 
         }
     }
 
-    // Active prompt line leaving cursor positioned visibly at the bottom!
+    // Active prompt line leaving cursor positioned visibly ready to type!
     out.push_str(&format!(
-        "\r\n\x1b[1;38;2;126;246;168m{codename}@{host}\x1b[0m:\x1b[38;2;110;205;235m~\x1b[0m$ "
+        "\r\n\x1b[1;38;2;74;222;128m{codename}@{host}\x1b[0m:\x1b[38;2;96;165;250m~\x1b[0m$ "
     ));
     out
 }
@@ -1764,14 +1961,17 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
     );
 
     let (mut delta1, _) = core.run_egui_frame(width, height, 1.0);
-    let (delta2, prims_final) = core.run_egui_frame(width, height, 1.0);
+    let (delta2, _) = core.run_egui_frame(width, height, 1.0);
+    let (delta3, prims_final) = core.run_egui_frame(width, height, 1.0);
     delta1.append(delta2);
+    delta1.append(delta3);
     let mut delta_final = delta1;
 
     let params = RenderParams {
         time_secs: core.time_secs,
         ps1_mode: core.ps1_mode,
         crt_flicker: 1.0,
+        skip_3d_scene: core.inspect_open,
     };
 
     renderer.render_offscreen_png(
@@ -1947,6 +2147,7 @@ impl ApplicationHandler for WindowedApp {
                 }
                 if pressed
                     && button == MouseButton::Left
+                    && !self.core.inspect_open
                     && !self.core.egui_ctx.egui_wants_pointer_input()
                     && let Some(gpu) = &self.gpu
                 {
@@ -1965,7 +2166,7 @@ impl ApplicationHandler for WindowedApp {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
                 };
-                if self.core.egui_ctx.egui_wants_pointer_input() {
+                if self.core.inspect_open || self.core.egui_ctx.egui_wants_pointer_input() {
                     self.core.pending_egui_events.push(Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
                         delta: EguiVec2::new(0.0, dy),
@@ -1979,6 +2180,7 @@ impl ApplicationHandler for WindowedApp {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 let st = mods.state();
+                self.core.super_key = st.super_key();
                 self.core.modifiers = Modifiers {
                     alt: st.alt_key(),
                     ctrl: st.control_key(),
@@ -1992,14 +2194,31 @@ impl ApplicationHandler for WindowedApp {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if pressed {
                         self.core.pressed_keys.insert(code);
-                        if self.core.is_terminal_focused()
+                        // In full-screen terminal inspect mode (unless typing in search/spawn modal):
+                        // 1) Ignore WM Super+<key> combinations so they never leak stray letters into the PTY.
+                        // 2) Check non-conflicting workspace shortcuts ALWAYS (even on key repeat!) so
+                        //    holding Shift+PageUp / Ctrl+- never leaks escape garbage into the PTY.
+                        // 3) Forward ALL remaining keys (Escape, Tab, Shift+Tab, Ctrl+A..Z, Alt/AltGr, Arrows, F1-F12) directly to the PTY!
+                        if self.core.inspect_open
+                            && !self.core.spawn_open
                             && !self.core.egui_ctx.egui_wants_keyboard_input()
                         {
-                            if code == KeyCode::Escape {
-                                self.core.handle_shortcut_key(code);
-                            } else {
+                            if self.core.super_key {
+                                return;
+                            }
+                            if self
+                                .core
+                                .handle_fullscreen_terminal_shortcut(code, event.repeat)
+                            {
+                                return;
+                            }
+                            if self.core.is_terminal_focused() {
                                 self.core
                                     .forward_focused_terminal_key(code, event.text.as_deref());
+                                return;
+                            }
+                            if !event.repeat {
+                                self.core.handle_shortcut_key(code);
                             }
                             return;
                         }
@@ -2053,6 +2272,7 @@ impl ApplicationHandler for WindowedApp {
                                 time_secs: self.core.time_secs,
                                 ps1_mode: self.core.ps1_mode,
                                 crt_flicker: 1.0,
+                                skip_3d_scene: self.core.inspect_open,
                             };
                             gpu.renderer.render_to_view(
                                 &view,
@@ -2173,6 +2393,10 @@ mod tests {
         core.handle_hud_actions(vec![HudAction::SetTerminalFocus(true)]);
         assert!(!core.is_terminal_focused());
 
+        // Plain Esc closes read-only swarm inspect cleanly back to the 3D office.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.inspect_open);
+
         // `[G]` toggles Antigravity swarm pods off and updates layout & sessions cleanly.
         let sig_with_swarm = core.layout_signature;
         core.handle_shortcut_key(KeyCode::KeyG);
@@ -2200,27 +2424,102 @@ mod tests {
     }
 
     #[test]
-    fn layered_escape_and_empty_floor_click_unselect_without_reselecting_on_update() {
+    fn fullscreen_terminal_auto_focuses_forwards_escape_and_exits_with_ctrl_shift_o() {
         let mut core = MidMngmntCore::new(test_mock_cfg(false, false, true));
         assert!(core.selected_agent_id.is_some());
         assert!(core.inspect_open);
+        assert!(
+            core.is_terminal_focused(),
+            "inspecting a normal terminal must focus keyboard input immediately"
+        );
 
         // Open spawn modal on top of inspect.
         core.open_spawn_modal(None);
         assert!(core.spawn_open);
 
-        // Esc 1: closes spawn modal, keeps inspect & agent selected.
+        // Esc 1: closes spawn modal, keeps full-screen terminal open & focused.
         core.handle_shortcut_key(KeyCode::Escape);
         assert!(!core.spawn_open);
         assert!(core.inspect_open);
-        assert!(core.selected_agent_id.is_some());
+        assert!(core.is_terminal_focused());
 
-        // Esc 2: closes inspect, keeps agent selected.
+        // Plain Esc while terminal is focused must NOT close inspect (passes ESC to PTY/vim/TUI).
         core.handle_shortcut_key(KeyCode::Escape);
+        assert!(core.inspect_open);
+
+        // Ctrl+Shift+B toggles sidebar; repeat must be consumed without re-toggling!
+        assert!(core.term_ui.sidebar_open);
+        core.modifiers = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(core.handle_fullscreen_terminal_shortcut(KeyCode::KeyB, false));
+        assert!(!core.term_ui.sidebar_open);
+        assert!(core.handle_fullscreen_terminal_shortcut(KeyCode::KeyB, true));
+        assert!(!core.term_ui.sidebar_open);
+
+        // Ctrl+= zooms font (including on key repeat); Shift+PageUp scrolls smoothly on key repeat!
+        core.modifiers = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let prev_font = core.term_ui.font_size;
+        assert!(core.handle_fullscreen_terminal_shortcut(KeyCode::Equal, false));
+        assert!(core.term_ui.font_size > prev_font);
+
+        core.modifiers = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(core.handle_fullscreen_terminal_shortcut(KeyCode::PageUp, false));
+        let scroll_after_1 = core.terminal_view.as_ref().unwrap().scroll_offset;
+        assert!(scroll_after_1 > 0);
+        assert!(core.handle_fullscreen_terminal_shortcut(KeyCode::PageUp, true));
+        assert!(core.terminal_view.as_ref().unwrap().scroll_offset > scroll_after_1);
+
+        core.handle_hud_actions(vec![HudAction::ResizeTerminal { cols: 140, rows: 42 }]);
+        assert_eq!(
+            core.terminal_view.as_ref().unwrap().fallback_emulator.cols(),
+            140
+        );
+        assert_eq!(
+            core.terminal_view.as_ref().unwrap().fallback_emulator.rows(),
+            42
+        );
+
+        // Typing echoes immediately into the terminal and Backspace erases cleanly;
+        // Super+<key> must be ignored so WM shortcuts never leak into the PTY.
+        core.modifiers = Modifiers::NONE;
+        core.super_key = true;
+        core.forward_focused_terminal_key(KeyCode::KeyZ, Some("z"));
+        assert!(core.terminal_view.as_ref().unwrap().mock_input_line.is_empty());
+        core.super_key = false;
+
+        core.forward_focused_terminal_key(KeyCode::KeyH, Some("h"));
+        core.forward_focused_terminal_key(KeyCode::KeyI, Some("i"));
+        core.forward_focused_terminal_key(KeyCode::KeyX, Some("x"));
+        core.forward_focused_terminal_key(KeyCode::Backspace, None);
+        assert_eq!(core.terminal_view.as_ref().unwrap().mock_input_line, "hi");
+
+        // Focus black-hole guard: if terminal_focused becomes false while inspect is open and no
+        // egui text widget owns keyboard focus, update() automatically restores terminal focus.
+        core.terminal_view.as_mut().unwrap().terminal_focused = false;
+        core.update(0.016);
+        assert!(core.is_terminal_focused());
+
+        // Ctrl+Shift+O exits full-screen terminal cleanly back to the 3D office.
+        core.modifiers = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(core.handle_fullscreen_terminal_shortcut(KeyCode::KeyO, false));
         assert!(!core.inspect_open);
         assert!(core.selected_agent_id.is_some());
 
-        // Esc 3: clears selection completely.
+        // Plain Esc in 3D office clears selection completely.
+        core.modifiers = Modifiers::NONE;
         core.handle_shortcut_key(KeyCode::Escape);
         assert!(core.selected_agent_id.is_none());
         assert!(core.selected_host.is_none());

@@ -75,6 +75,35 @@ impl Palette {
         }
     }
 
+    /// Clean pure-black high-contrast terminal palette inspired by the official `herdr` app.
+    pub const fn herdr_dark() -> Self {
+        Self {
+            default_fg: Rgb::new(230, 237, 243),
+            default_bg: Rgb::new(0, 0, 0),
+            cursor: Rgb::new(230, 237, 243),
+            ansi: [
+                // Normal 0..7
+                Rgb::new(30, 35, 42),    // 0: Black
+                Rgb::new(248, 113, 113), // 1: Red
+                Rgb::new(74, 222, 128),  // 2: Green
+                Rgb::new(250, 204, 21),  // 3: Yellow
+                Rgb::new(96, 165, 250),  // 4: Blue
+                Rgb::new(192, 132, 252), // 5: Magenta
+                Rgb::new(56, 189, 248),  // 6: Cyan
+                Rgb::new(209, 213, 219), // 7: White
+                // Bright 8..15
+                Rgb::new(107, 114, 128), // 8: Bright Black (Gray)
+                Rgb::new(252, 165, 165), // 9: Bright Red
+                Rgb::new(134, 239, 172), // 10: Bright Green
+                Rgb::new(253, 224, 71),  // 11: Bright Yellow
+                Rgb::new(147, 197, 253), // 12: Bright Blue
+                Rgb::new(216, 180, 254), // 13: Bright Magenta
+                Rgb::new(125, 211, 252), // 14: Bright Cyan
+                Rgb::new(249, 250, 251), // 15: Bright White
+            ],
+        }
+    }
+
     /// Stock Ghostty default terminal palette (`#282c34` background, `#ffffff` foreground).
     pub const fn ghostty_default() -> Self {
         Self {

@@ -2,6 +2,7 @@ mod app;
 mod camera;
 mod hud;
 mod renderer;
+mod terminal_view;
 
 use anyhow::Result;
 use app::{AppConfig, run_headless_screenshot, run_windowed};

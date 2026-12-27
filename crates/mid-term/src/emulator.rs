@@ -256,6 +256,11 @@ pub struct TerminalEmulator {
     style: CellStyle,
     auto_wrap: bool,
     origin_mode: bool,
+    application_cursor_keys: bool,
+    bracketed_paste: bool,
+    mouse_tracking: bool,
+    mouse_sgr: bool,
+    kitty_keyboard_stack: Vec<u16>,
     charset_g0: Charset,
     charset_g1: Charset,
     use_g1: bool,
@@ -318,6 +323,11 @@ impl TerminalEmulator {
             style: CellStyle::default_for(&palette),
             auto_wrap: true,
             origin_mode: false,
+            application_cursor_keys: false,
+            bracketed_paste: false,
+            mouse_tracking: false,
+            mouse_sgr: false,
+            kitty_keyboard_stack: Vec::new(),
             charset_g0: Charset::Ascii,
             charset_g1: Charset::Ascii,
             use_g1: false,
@@ -391,6 +401,26 @@ impl TerminalEmulator {
 
     pub fn is_alt_screen(&self) -> bool {
         self.using_alt
+    }
+
+    pub fn application_cursor_keys(&self) -> bool {
+        self.application_cursor_keys
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    pub fn mouse_tracking(&self) -> bool {
+        self.mouse_tracking
+    }
+
+    pub fn mouse_sgr(&self) -> bool {
+        self.mouse_sgr
+    }
+
+    pub fn kitty_keyboard_enabled(&self) -> bool {
+        self.kitty_keyboard_stack.last().copied().unwrap_or(0) != 0
     }
 
     pub fn palette(&self) -> &Palette {
@@ -863,8 +893,39 @@ impl TerminalEmulator {
             return;
         }
 
-        // Ignore Kitty keyboard (`CSI = ... u` / `CSI > ... u` / `CSI < ... u`) & DA2/XTVERSION (`>`).
-        if prefix.is_some() {
+        // Track Kitty keyboard protocol push (`CSI > flags u`) / pop (`CSI < count u`) / set (`CSI = flags u`).
+        if let Some(p) = prefix {
+            if final_byte == b'u' {
+                let params = parse_csi_params(&self.csi_params_raw);
+                let val = params.first().copied().flatten().unwrap_or(0);
+                match p {
+                    b'>' => {
+                        if self.kitty_keyboard_stack.len() < 16 {
+                            self.kitty_keyboard_stack.push(val);
+                        }
+                    }
+                    b'<' => {
+                        let pop_n = (val as usize).max(1);
+                        let new_len = self.kitty_keyboard_stack.len().saturating_sub(pop_n);
+                        self.kitty_keyboard_stack.truncate(new_len);
+                    }
+                    b'=' => {
+                        let mode = params.get(1).copied().flatten().unwrap_or(1);
+                        if self.kitty_keyboard_stack.is_empty() {
+                            self.kitty_keyboard_stack.push(0);
+                        }
+                        if let Some(top) = self.kitty_keyboard_stack.last_mut() {
+                            match mode {
+                                1 => *top = val,
+                                2 => *top |= val,
+                                3 => *top &= !val,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
 
@@ -1175,6 +1236,10 @@ impl TerminalEmulator {
 
     fn set_dec_private_mode(&mut self, mode: u16, enabled: bool) {
         match mode {
+            1 => {
+                // DECCKM: application cursor keys
+                self.application_cursor_keys = enabled;
+            }
             6 => {
                 // DECOM: origin mode
                 self.origin_mode = enabled;
@@ -1225,8 +1290,16 @@ impl TerminalEmulator {
                     self.using_alt = false;
                 }
             }
-            // All other private modes (mouse tracking 1000..1016, focus 1004, bracketed paste
-            // 2004, synchronized output 2026, DECCKM 1, etc.) are safely accepted.
+            1000 | 1002 | 1003 => {
+                self.mouse_tracking = enabled;
+            }
+            1006 => {
+                self.mouse_sgr = enabled;
+            }
+            2004 => {
+                self.bracketed_paste = enabled;
+            }
+            // All other private modes (focus 1004, synchronized output 2026, etc.) are safely accepted.
             _ => {}
         }
     }
@@ -1280,6 +1353,7 @@ impl TerminalEmulator {
                 3 => self.style.italic = true,
                 4 | 21 => self.style.underline = true,
                 7 => self.style.inverse = true,
+                9 => self.style.strikethrough = true,
                 22 => {
                     self.style.bold = false;
                     self.style.dim = false;
@@ -1287,6 +1361,7 @@ impl TerminalEmulator {
                 23 => self.style.italic = false,
                 24 => self.style.underline = false,
                 27 => self.style.inverse = false,
+                29 => self.style.strikethrough = false,
                 30..=37 => {
                     self.style.fg = self.palette.ansi[(code - 30) as usize];
                 }
@@ -1378,6 +1453,11 @@ impl TerminalEmulator {
         self.style = CellStyle::default_for(&self.palette);
         self.origin_mode = false;
         self.auto_wrap = true;
+        self.application_cursor_keys = false;
+        self.bracketed_paste = false;
+        self.mouse_tracking = false;
+        self.mouse_sgr = false;
+        self.kitty_keyboard_stack.clear();
         self.charset_g0 = Charset::Ascii;
         self.charset_g1 = Charset::Ascii;
         self.use_g1 = false;
