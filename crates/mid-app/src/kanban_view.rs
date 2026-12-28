@@ -402,6 +402,15 @@ pub fn insertion_indicator_y(
     Some(y)
 }
 
+/// Keyboard scroll commands routed to the hovered or active Kanban pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KanbanScrollCommand {
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
 /// Persistent UI state for the full-screen inspected Wall Kanban Board overlay.
 #[derive(Debug, Clone, Default)]
 pub struct KanbanUiState {
@@ -426,8 +435,15 @@ pub struct KanbanUiState {
     pub reject_validation_error: Option<String>,
     pub last_status_banner: Option<String>,
     pub active_drag: Option<KanbanCardDrag>,
+    pub scroll_selected_into_view: bool,
     #[cfg(test)]
     pub last_card_rects: std::collections::HashMap<String, Rect>,
+    #[cfg(test)]
+    pub last_column_rects: std::collections::HashMap<CardStatus, Rect>,
+    #[cfg(test)]
+    pub last_column_scroll_offsets: std::collections::HashMap<CardStatus, f32>,
+    #[cfg(test)]
+    pub last_column_viewport_rects: std::collections::HashMap<CardStatus, Rect>,
 }
 
 /// Find a live `AgentSession` in `sessions` matching a card's `herdr_session_id`.
@@ -472,13 +488,23 @@ pub fn draw_fullscreen_kanban_workspace(
     let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(viewport_w, viewport_h));
     let now_epoch = now_epoch_secs();
     #[cfg(test)]
-    ui_state.last_card_rects.clear();
+    {
+        ui_state.last_card_rects.clear();
+        ui_state.last_column_rects.clear();
+        ui_state.last_column_scroll_offsets.clear();
+        ui_state.last_column_viewport_rects.clear();
+    }
 
     egui::Area::new(egui::Id::unique("fullscreen_kanban_workspace"))
         .fade_in(false)
         .fixed_pos(Pos2::ZERO)
+        .default_size(screen_rect.size())
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            // Ensure the Area reports its full viewport bounds to egui's layer hit-testing so
+            // `ScrollArea` wheel scrolling and hover detection work across every column and pane.
+            ui.set_min_size(screen_rect.size());
+            ui.set_max_size(screen_rect.size());
             ui.painter()
                 .rect_filled(screen_rect, CornerRadius::ZERO, CHROME_BG);
 
@@ -613,10 +639,137 @@ pub fn draw_fullscreen_kanban_workspace(
             // Render 4 equal columns: TODO | IN_PROGRESS | IN_REVIEW | DONE
             let col_gap = 8.0;
             let col_w = ((columns_rect.width() - col_gap * 3.0) / 4.0).max(110.0);
-            for (idx, status) in CardStatus::ALL.iter().enumerate() {
+            let col_rects: [(CardStatus, Rect); 4] = std::array::from_fn(|idx| {
+                let status = CardStatus::ALL[idx];
                 let cx0 = columns_rect.left() + (idx as f32) * (col_w + col_gap);
-                let col_rect =
-                    Rect::from_min_size(Pos2::new(cx0, columns_rect.top()), Vec2::new(col_w, columns_rect.height()));
+                let col_rect = Rect::from_min_size(
+                    Pos2::new(cx0, columns_rect.top()),
+                    Vec2::new(col_w, columns_rect.height()),
+                );
+                (status, col_rect)
+            });
+
+            // Keyboard vertical scrolling & card navigation (disabled while modals/inputs are active).
+            let mut col_scroll_target: Option<(CardStatus, KanbanScrollCommand)> = None;
+            let mut insp_scroll_cmd: Option<KanbanScrollCommand> = None;
+            let board_kb_active = !ui_state.create_modal_open
+                && !ui_state.guardrails_modal_open
+                && !ui_state.gate_config_modal_open
+                && !ui_state.wip_edit_active
+                && !ui_state.review_surface_open
+                && ui_state.active_drag.is_none()
+                && !ctx.egui_wants_keyboard_input();
+
+            if board_kb_active {
+                let (no_mods, up, down, page_up, page_down, home, end, pointer_pos) =
+                    ctx.input(|i| {
+                        let no_mods = !i.modifiers.ctrl
+                            && !i.modifiers.alt
+                            && !i.modifiers.command;
+                        (
+                            no_mods,
+                            i.key_pressed(egui::Key::ArrowUp),
+                            i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::PageUp),
+                            i.key_pressed(egui::Key::PageDown),
+                            i.key_pressed(egui::Key::Home),
+                            i.key_pressed(egui::Key::End),
+                            i.pointer.latest_pos(),
+                        )
+                    });
+
+                if no_mods {
+                    if up || down {
+                        let active_status = ui_state
+                            .selected_card_id
+                            .as_deref()
+                            .and_then(|id| snap.cards.iter().find(|c| c.id == id))
+                            .map(|c| c.status)
+                            .or_else(|| {
+                                pointer_pos.and_then(|p| {
+                                    col_rects
+                                        .iter()
+                                        .find(|(_, r)| r.contains(p))
+                                        .map(|(st, _)| *st)
+                                })
+                            });
+                        if let Some(st) = active_status {
+                            let col_ids: Vec<&str> = snap
+                                .cards
+                                .iter()
+                                .filter(|c| c.status == st)
+                                .map(|c| c.id.as_str())
+                                .collect();
+                            if !col_ids.is_empty() {
+                                let cur = ui_state
+                                    .selected_card_id
+                                    .as_deref()
+                                    .and_then(|id| col_ids.iter().position(|&cid| cid == id))
+                                    .unwrap_or(0);
+                                let next = if down {
+                                    (cur + 1).min(col_ids.len() - 1)
+                                } else {
+                                    cur.saturating_sub(1)
+                                };
+                                let next_id = col_ids[next].to_string();
+                                if ui_state.selected_card_id.as_deref() != Some(next_id.as_str()) {
+                                    ui_state.selected_card_id = Some(next_id.clone());
+                                    ui_state.reject_validation_error = None;
+                                    ui_state.review_selected_commit = None;
+                                    ui_state.review_selected_file = None;
+                                    actions.push(HudAction::KanbanSelectCard(next_id));
+                                }
+                                ui_state.scroll_selected_into_view = true;
+                            }
+                        }
+                    }
+
+                    let kb_scroll_cmd = if page_down {
+                        Some(KanbanScrollCommand::PageDown)
+                    } else if page_up {
+                        Some(KanbanScrollCommand::PageUp)
+                    } else if end {
+                        Some(KanbanScrollCommand::End)
+                    } else if home {
+                        Some(KanbanScrollCommand::Home)
+                    } else {
+                        None
+                    };
+
+                    if let Some(cmd) = kb_scroll_cmd {
+                        if pointer_pos.is_some_and(|p| inspector_rect.contains(p)) {
+                            insp_scroll_cmd = Some(cmd);
+                        } else {
+                            let hovered_col = pointer_pos.and_then(|p| {
+                                col_rects
+                                    .iter()
+                                    .find(|(_, r)| r.contains(p))
+                                    .map(|(st, _)| *st)
+                            });
+                            let target_col = hovered_col
+                                .or_else(|| {
+                                    ui_state
+                                        .selected_card_id
+                                        .as_deref()
+                                        .and_then(|id| snap.cards.iter().find(|c| c.id == id))
+                                        .map(|c| c.status)
+                                })
+                                .or_else(|| {
+                                    CardStatus::ALL
+                                        .into_iter()
+                                        .find(|st| snap.cards.iter().any(|c| c.status == *st))
+                                })
+                                .unwrap_or(CardStatus::Todo);
+                            col_scroll_target = Some((target_col, cmd));
+                        }
+                    }
+                }
+            }
+
+            for (status, col_rect) in col_rects {
+                let scroll_cmd = col_scroll_target
+                    .filter(|(st, _)| *st == status)
+                    .map(|(_, cmd)| cmd);
                 let mut col_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(col_rect)
@@ -626,10 +779,11 @@ pub fn draw_fullscreen_kanban_workspace(
                 draw_kanban_column(
                     &mut col_ui,
                     col_rect,
-                    *status,
+                    status,
                     &snap.cards,
                     &snap.guardrails,
                     now_epoch,
+                    scroll_cmd,
                     ui_state,
                     actions,
                 );
@@ -671,6 +825,7 @@ pub fn draw_fullscreen_kanban_workspace(
                 sessions,
                 &snap.guardrails,
                 now_epoch,
+                insp_scroll_cmd,
                 ui_state,
                 actions,
             );
@@ -873,6 +1028,16 @@ fn draw_kanban_header(
         });
 }
 
+fn configure_solid_kanban_scrollbar(ui: &mut egui::Ui) {
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 7.0;
+    scroll.bar_inner_margin = 4.0;
+    scroll.bar_outer_margin = 1.0;
+    scroll.handle_min_length = 24.0;
+    scroll.foreground_color = false;
+    ui.spacing_mut().scroll = scroll;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_kanban_column(
     ui: &mut egui::Ui,
@@ -881,11 +1046,15 @@ fn draw_kanban_column(
     all_cards: &[Card],
     board_guardrails: &GuardrailPolicy,
     now_epoch: i64,
+    scroll_cmd: Option<KanbanScrollCommand>,
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
 ) {
     let accent = status_accent(status);
     let col_cards: Vec<&Card> = all_cards.iter().filter(|c| c.status == status).collect();
+    let _ = rect;
+    #[cfg(test)]
+    ui_state.last_column_rects.insert(status, rect);
 
     Frame::new()
         .fill(COLUMN_BG)
@@ -893,7 +1062,8 @@ fn draw_kanban_column(
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(rect.width() - 16.0, rect.height() - 16.0));
+            let avail = ui.available_size();
+            ui.set_min_size(avail);
 
             // Top accent bar & column title + count
             let (bar_r, _) =
@@ -910,10 +1080,12 @@ fn draw_kanban_column(
                 );
                 if status == CardStatus::Todo {
                     col_title.on_hover_text(
-                        "Drag cards up/down to set priority (top card is dispatched first)",
+                        "Drag cards up/down to set priority (top card is dispatched first); scroll to view all cards",
                     );
                 } else if col_cards.len() >= 2 {
-                    col_title.on_hover_text("Drag cards up/down to reorder this column");
+                    col_title.on_hover_text(
+                        "Drag cards up/down to reorder; scroll to view all cards",
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     badge_pill(ui, &col_cards.len().to_string(), accent);
@@ -934,14 +1106,27 @@ fn draw_kanban_column(
             ui.add_space(4.0);
 
             let can_reorder = col_cards.len() >= 2;
-            ScrollArea::vertical()
-                .id_salt(("kanban_col_scroll", status.as_str()))
-                .auto_shrink([false, false])
-                .scroll_source(egui::scroll_area::ScrollSource {
-                    drag: egui::scroll_area::DragScroll::Never,
-                    ..egui::scroll_area::ScrollSource::default()
-                })
-                .show(ui, |ui| {
+            let scroll_max_h = ui.available_height().max(40.0);
+            ui.scope(|ui| {
+                configure_solid_kanban_scrollbar(ui);
+                let visuals = ui.visuals_mut();
+                visuals.extreme_bg_color = Color32::from_rgb(10, 14, 19);
+                visuals.widgets.inactive.bg_fill = BORDER_SLATE;
+                visuals.widgets.hovered.bg_fill = TEXT_SECONDARY;
+                visuals.widgets.active.bg_fill = accent;
+
+                let scroll_out = ScrollArea::vertical()
+                    .id_salt(("kanban_col_scroll", status.as_str()))
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        drag: egui::scroll_area::DragScroll::Never,
+                        ..egui::scroll_area::ScrollSource::default()
+                    })
+                    .show(ui, |ui| {
                     if col_cards.is_empty() {
                         ui.add_space(12.0);
                         ui.label(
@@ -1210,6 +1395,10 @@ fn draw_kanban_column(
                         card_rects.push(card_rect);
                         #[cfg(test)]
                         ui_state.last_card_rects.insert(card.id.clone(), card_rect);
+                        if is_selected && ui_state.scroll_selected_into_view {
+                            ui.scroll_to_rect(card_rect.expand(4.0), None);
+                            ui_state.scroll_selected_into_view = false;
+                        }
 
                         let drag_id = ui.make_persistent_id(("kanban_card_dnd", &card.id));
                         let sense = if can_reorder {
@@ -1334,7 +1523,41 @@ fn draw_kanban_column(
                             painter.circle_filled(Pos2::new(x1, line_y), 3.5, accent);
                         }
                     }
+
+                    if let Some(cmd) = scroll_cmd {
+                        let page_step = (scroll_viewport.height() * 0.85).max(80.0);
+                        match cmd {
+                            KanbanScrollCommand::PageUp => {
+                                ui.scroll_with_delta(Vec2::new(0.0, page_step));
+                            }
+                            KanbanScrollCommand::PageDown => {
+                                ui.scroll_with_delta(Vec2::new(0.0, -page_step));
+                            }
+                            KanbanScrollCommand::Home => {
+                                if let Some(first) = card_rects.first() {
+                                    ui.scroll_to_rect(first.expand(4.0), Some(egui::Align::TOP));
+                                }
+                            }
+                            KanbanScrollCommand::End => {
+                                if let Some(last) = card_rects.last() {
+                                    ui.scroll_to_rect(last.expand(4.0), Some(egui::Align::BOTTOM));
+                                }
+                            }
+                        }
+                    }
                 });
+
+                #[cfg(test)]
+                {
+                    ui_state
+                        .last_column_scroll_offsets
+                        .insert(status, scroll_out.state.clamped_offset().y);
+                    ui_state
+                        .last_column_viewport_rects
+                        .insert(status, scroll_out.inner_rect);
+                }
+                let _ = scroll_out;
+            });
         });
 }
 
@@ -1408,7 +1631,7 @@ fn draw_drag_ghost(ctx: &Context, snap: &BoardSnapshot, drag: &KanbanCardDrag) {
 #[allow(clippy::too_many_arguments)]
 fn draw_card_inspector(
     ui: &mut egui::Ui,
-    rect: Rect,
+    _rect: Rect,
     card: Option<&Card>,
     column_order: Option<(usize, usize)>,
     card_events: &[CardEvent],
@@ -1418,6 +1641,7 @@ fn draw_card_inspector(
     sessions: &[AgentSession],
     board_guardrails: &GuardrailPolicy,
     now_epoch: i64,
+    scroll_cmd: Option<KanbanScrollCommand>,
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
 ) {
@@ -1427,7 +1651,8 @@ fn draw_card_inspector(
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(rect.width() - 20.0, rect.height() - 20.0));
+            let avail = ui.available_size();
+            ui.set_min_size(avail);
 
             let Some(card) = card else {
                 ui.label(
@@ -1449,11 +1674,57 @@ fn draw_card_inspector(
             };
 
             let accent = status_accent(card.status);
+            ui.scope(|ui| {
+                configure_solid_kanban_scrollbar(ui);
+                let orig_extreme = ui.visuals().extreme_bg_color;
+                let orig_inactive = ui.visuals().widgets.inactive.bg_fill;
+                let orig_hovered = ui.visuals().widgets.hovered.bg_fill;
+                let orig_active = ui.visuals().widgets.active.bg_fill;
+                {
+                    let visuals = ui.visuals_mut();
+                    visuals.extreme_bg_color = Color32::from_rgb(10, 14, 19);
+                    visuals.widgets.inactive.bg_fill = BORDER_SLATE;
+                    visuals.widgets.hovered.bg_fill = TEXT_SECONDARY;
+                    visuals.widgets.active.bg_fill = accent;
+                }
 
-            ScrollArea::vertical()
-                .id_salt("kanban_inspector_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("kanban_inspector_scroll")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(ui, |ui| {
+                        {
+                            let visuals = ui.visuals_mut();
+                            visuals.extreme_bg_color = orig_extreme;
+                            visuals.widgets.inactive.bg_fill = orig_inactive;
+                            visuals.widgets.hovered.bg_fill = orig_hovered;
+                            visuals.widgets.active.bg_fill = orig_active;
+                        }
+                        if let Some(cmd) = scroll_cmd {
+                            let page_step = (ui.clip_rect().height() * 0.85).max(80.0);
+                            match cmd {
+                                KanbanScrollCommand::PageUp => {
+                                    ui.scroll_with_delta(Vec2::new(0.0, page_step));
+                                }
+                                KanbanScrollCommand::PageDown => {
+                                    ui.scroll_with_delta(Vec2::new(0.0, -page_step));
+                                }
+                                KanbanScrollCommand::Home => {
+                                    ui.scroll_with_delta_animation(
+                                        Vec2::new(0.0, 100_000.0),
+                                        egui::style::ScrollAnimation::none(),
+                                    );
+                                }
+                                KanbanScrollCommand::End => {
+                                    ui.scroll_with_delta_animation(
+                                        Vec2::new(0.0, -100_000.0),
+                                        egui::style::ScrollAnimation::none(),
+                                    );
+                                }
+                            }
+                        }
                     // Header: Title + Status Badge + Blocked / Attention Banners
                     ui.horizontal(|ui| {
                         badge_pill(ui, card.status.display_label(), accent);
@@ -2048,6 +2319,7 @@ fn draw_card_inspector(
                         }
                     }
                 });
+            });
         });
 }
 
@@ -2707,10 +2979,15 @@ fn draw_full_review_surface(
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::same(8))
         .show(&mut left_ui, |ui| {
-            ui.set_min_size(Vec2::new(left_rect.width() - 16.0, left_rect.height() - 16.0));
+            let avail = ui.available_size();
+            ui.set_min_size(avail);
+            configure_solid_kanban_scrollbar(ui);
             ScrollArea::vertical()
                 .id_salt("review_surface_left_scroll")
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                )
                 .show(ui, |ui| {
                     // Agent Submission Summary
                     section_label(ui, "SUBMISSION SUMMARY");
@@ -3291,9 +3568,11 @@ fn draw_diff_viewer_pane(
         return;
     }
 
+    configure_solid_kanban_scrollbar(ui);
     ScrollArea::both()
         .id_salt("review_surface_diff_scroll")
         .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             for file_diff in visible_diffs {
                 draw_diff_file_block(ui, file_diff);
