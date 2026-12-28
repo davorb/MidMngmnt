@@ -242,6 +242,14 @@ pub enum BoardCommand {
         #[arg(long)]
         json: bool,
     },
+
+    /// Inspect or update the persisted WIP limit (does not override host CPU/RAM/VRAM resource gates).
+    Wip {
+        /// Optional new maximum concurrent IN_PROGRESS cards (>= 1); omit to display current setting.
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Parse an iterator of CLI args (like `["mid-factory", "board", "status", "--json"]`) and execute.
@@ -263,11 +271,16 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
     if let Some(host) = args.host_id {
         cfg.host_id = crate::config::sanitize_host_id(&host);
     }
-    if let Some(wip) = args.max_wip {
+    let max_wip_override = args.max_wip;
+    if let Some(wip) = max_wip_override {
         cfg.max_wip = wip;
     }
 
-    let service = Arc::new(BoardService::open(cfg)?);
+    let mut service = BoardService::open(cfg)?;
+    if let Some(wip) = max_wip_override {
+        service = service.with_max_wip_override(wip)?;
+    }
+    let service = Arc::new(service);
     let launcher: Arc<dyn SessionLauncher> = if args.direct {
         Arc::new(DirectProcessLauncher::new())
     } else {
@@ -716,6 +729,22 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                 Ok(format!(
                     "Auto-dispatch: {}",
                     if enabled { "ON" } else { "OFF" }
+                ))
+            }
+        }
+
+        BoardCommand::Wip { limit, json } => {
+            let max_wip = match limit {
+                Some(n) => service.set_max_wip(n)?,
+                None => service.max_wip()?,
+            };
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "max_wip": max_wip,
+                }))?)
+            } else {
+                Ok(format!(
+                    "WIP limit: {max_wip} (host CPU/RAM/VRAM resource gates still apply)"
                 ))
             }
         }

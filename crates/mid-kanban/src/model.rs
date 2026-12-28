@@ -343,6 +343,26 @@ pub struct BoardSnapshot {
     pub auto_dispatch: bool,
 }
 
+impl BoardSnapshot {
+    /// Returns a human-readable reason if live host CPU/RAM safety floors currently block
+    /// admitting any new card, regardless of how high `max_wip` is configured.
+    pub fn resource_gate_denial(&self) -> Option<String> {
+        if self.resources.cpu_pct > self.max_cpu_pct {
+            return Some(format!(
+                "CPU load {:.1}% exceeds cap {:.1}%",
+                self.resources.cpu_pct, self.max_cpu_pct
+            ));
+        }
+        if self.resources.free_ram_gb < self.min_free_ram_gb {
+            return Some(format!(
+                "Free RAM {:.2} GB below floor {:.2} GB",
+                self.resources.free_ram_gb, self.min_free_ram_gb
+            ));
+        }
+        None
+    }
+}
+
 /// Result for each card processed by `sweep_expired_leases`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepOutcome {

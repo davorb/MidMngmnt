@@ -708,6 +708,7 @@ impl MidMngmntCore {
             let mut auto_dispatch_deferred = None;
             let mut auto_dispatch_error = None;
             if try_auto_dispatch && svc.auto_dispatch().unwrap_or(false) {
+                let max_wip = svc.max_wip().unwrap_or(svc.config().max_wip);
                 let should_attempt = svc.list_cards(None).ok().is_some_and(|cards| {
                     let active_wip = cards
                         .iter()
@@ -716,7 +717,7 @@ impl MidMngmntCore {
                     let has_eligible_todo = cards
                         .iter()
                         .any(|c| c.status == CardStatus::Todo && !c.needs_human_attention);
-                    active_wip < svc.config().max_wip && has_eligible_todo
+                    active_wip < max_wip && has_eligible_todo
                 });
                 if should_attempt {
                     const OWNER: &str = "midmngmnt-ui";
@@ -809,6 +810,8 @@ impl MidMngmntCore {
     pub fn close_kanban_board(&mut self) {
         self.kanban_open = false;
         self.kanban_ui.create_modal_open = false;
+        self.kanban_ui.wip_edit_active = false;
+        self.kanban_ui.wip_edit_just_opened = false;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, secs: f32) {
@@ -1538,6 +1541,9 @@ impl MidMngmntCore {
                 HudAction::KanbanSetAutoDispatch(enabled) => {
                     self.kanban_set_auto_dispatch(enabled);
                 }
+                HudAction::KanbanSetMaxWip(limit) => {
+                    self.kanban_set_max_wip(limit);
+                }
                 HudAction::KanbanClaimCard(card_id) => {
                     self.kanban_claim_card(&card_id);
                 }
@@ -1664,6 +1670,37 @@ impl MidMngmntCore {
             }
             Err(e) => {
                 self.kanban_status_feedback(format!("Auto-dispatch toggle failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_set_max_wip(&mut self, limit: usize) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        match svc.set_max_wip(limit) {
+            Ok(val) => {
+                self.kanban_auto_dispatch_cooldown = 0.0;
+                self.kanban_last_auto_defer_reason = None;
+                self.refresh_kanban_now();
+                let res_note = self
+                    .kanban_snapshot
+                    .as_ref()
+                    .and_then(|s| s.resource_gate_denial())
+                    .map(|r| format!(" (RES CAP ACTIVE: {r})"))
+                    .unwrap_or_else(|| " (CPU/RAM/VRAM GATES ACTIVE)".to_string());
+                self.kanban_status_feedback(format!("WIP LIMIT: {val}{res_note}"), false);
+                if svc.auto_dispatch().unwrap_or(false) && self.allow_kanban_auto_dispatch {
+                    if self.spawn_kanban_bg_refresh(false, true) {
+                        self.kanban_refresh_timer = 0.0;
+                    } else {
+                        self.kanban_refresh_timer = 2.5;
+                    }
+                }
+            }
+            Err(e) => {
+                self.kanban_status_feedback(format!("WIP limit update failed: {e}"), true);
             }
         }
     }
@@ -2916,6 +2953,8 @@ impl MidMngmntCore {
             if code == KeyCode::Escape {
                 if self.kanban_ui.create_modal_open {
                     self.kanban_ui.create_modal_open = false;
+                } else if self.kanban_ui.wip_edit_active {
+                    self.kanban_ui.wip_edit_active = false;
                 } else {
                     self.close_kanban_board();
                 }
@@ -4786,5 +4825,166 @@ mod tests {
         assert!(core.selected_cfo_office);
         core.handle_shortcut_key(KeyCode::Escape);
         assert!(!core.selected_cfo_office);
+    }
+
+    #[test]
+    fn kanban_wip_limit_edit_persists_drives_auto_dispatch_and_respects_resource_gates() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        let mut fcfg = FactoryConfig::for_dir(
+            core.cfg.kanban_state_dir.clone().unwrap(),
+            "ui-wip-edit-host",
+        );
+        fcfg.max_wip = 1;
+        fcfg.harnesses.insert(
+            "ui-sleep".to_string(),
+            mid_kanban::HarnessConfig {
+                name: "ui-sleep".to_string(),
+                executable: "sh".to_string(),
+                args_template: vec!["-c".into(), "sleep 30".into()],
+                prompt_delivery: mid_kanban::PromptDelivery::StdinFile,
+                resume_flag: None,
+                cooldown_secs: 0,
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let svc = Arc::new(
+            BoardService::with_probe(
+                fcfg.clone(),
+                Arc::new(mid_kanban::StaticResourceProbe::healthy()),
+            )
+            .unwrap(),
+        );
+        let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
+        let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
+        core.kanban_service = Some(Arc::clone(&svc));
+        core.kanban_dispatcher = Some(disp);
+        core.refresh_kanban_now();
+
+        assert_eq!(core.kanban_snapshot.as_ref().unwrap().max_wip, 1);
+
+        // Create 3 TODO cards.
+        for title in ["WIP Card 1", "WIP Card 2", "WIP Card 3"] {
+            let mut req = NewCardRequest::new(title, "Test editable WIP", "/tmp");
+            req.use_worktree = Some(false);
+            req.harness = Some("ui-sleep".to_string());
+            core.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
+        }
+        let cards = svc.list_cards(None).unwrap();
+        assert_eq!(cards.len(), 3);
+        let cid1 = cards[0].id.clone();
+        let cid2 = cards[1].id.clone();
+        let cid3 = cards[2].id.clone();
+
+        // Enable auto-dispatch with max_wip=1 -> only Card 1 dispatches.
+        core.handle_hud_actions(vec![HudAction::KanbanSetAutoDispatch(true)]);
+        let mut card1_dispatched = false;
+        for _ in 0..40 {
+            core.update(0.05);
+            if svc.get_card(&cid1).unwrap().status == CardStatus::InProgress
+                && core.kanban_monitors.contains_key(&cid1)
+            {
+                card1_dispatched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(card1_dispatched, "card 1 should dispatch under max_wip=1");
+        assert_eq!(svc.get_card(&cid2).unwrap().status, CardStatus::Todo);
+        assert_eq!(svc.get_card(&cid3).unwrap().status, CardStatus::Todo);
+
+        // Increase WIP limit from 1 -> 2 via Kanban board UI action -> persists and dispatches Card 2.
+        core.handle_hud_actions(vec![HudAction::KanbanSetMaxWip(2)]);
+        assert_eq!(svc.max_wip().unwrap(), 2);
+        assert_eq!(core.kanban_snapshot.as_ref().unwrap().max_wip, 2);
+
+        let mut card2_dispatched = false;
+        for _ in 0..40 {
+            core.update(0.05);
+            if svc.get_card(&cid2).unwrap().status == CardStatus::InProgress
+                && core.kanban_monitors.contains_key(&cid2)
+            {
+                card2_dispatched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            card2_dispatched,
+            "raising WIP limit to 2 should allow auto-dispatch to claim card 2"
+        );
+        assert_eq!(
+            svc.get_card(&cid3).unwrap().status,
+            CardStatus::Todo,
+            "max_wip=2 must still cap card 3"
+        );
+
+        // Test inline WIP editor Escape behavior: Esc closes inline edit without closing Kanban overlay.
+        core.open_kanban_board(false);
+        core.kanban_ui.wip_edit_active = true;
+        core.kanban_ui.wip_limit_input = "4".to_string();
+        let (mut d_edit, _) = core.run_egui_frame(1280, 720, 1.0);
+        d_edit.clear();
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(core.kanban_open, "Escape during WIP edit should keep board open");
+        assert!(!core.kanban_ui.wip_edit_active);
+        core.close_kanban_board();
+
+        // Now switch to an overloaded host probe (CPU 95% > 85%) and raise WIP limit to 8:
+        // user WIP limit MUST NOT override processor/memory resource gating!
+        let hot_probe = Arc::new(mid_kanban::StaticResourceProbe::new(
+            mid_kanban::ResourceSnapshot {
+                cpu_pct: 95.0,
+                free_ram_gb: 24.0,
+                total_ram_gb: 32.0,
+                free_vram_gb: Some(12.0),
+                total_vram_gb: Some(16.0),
+            },
+        ));
+        let hot_svc = Arc::new(BoardService::with_probe(fcfg, hot_probe).unwrap());
+        let hot_disp = Arc::new(FactoryDispatcher::new(Arc::clone(&hot_svc), launcher.clone()));
+        core.kanban_service = Some(Arc::clone(&hot_svc));
+        core.kanban_dispatcher = Some(hot_disp);
+        core.handle_hud_actions(vec![HudAction::KanbanSetMaxWip(8)]);
+        assert_eq!(hot_svc.max_wip().unwrap(), 8);
+        assert!(
+            core.kanban_snapshot
+                .as_ref()
+                .unwrap()
+                .resource_gate_denial()
+                .is_some(),
+            "snapshot must report active resource gate denial when CPU exceeds cap"
+        );
+
+        // Render full-screen board and wall board menu under active resource cap.
+        core.open_kanban_board(false);
+        let (mut d_hot_board, _) = core.run_egui_frame(1280, 720, 1.0);
+        d_hot_board.clear();
+        core.close_kanban_board();
+        core.selected_kanban_board = true;
+        let (mut d_hot_menu, _) = core.run_egui_frame(1280, 720, 1.0);
+        d_hot_menu.clear();
+
+        // Tick well past refresh cadence -> Card 3 must NOT dispatch despite WIP 2/8.
+        for _ in 0..35 {
+            core.update(0.1);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        core.update(0.05);
+        assert_eq!(
+            hot_svc.get_card(&cid3).unwrap().status,
+            CardStatus::Todo,
+            "raising user WIP limit to 8 must NOT override CPU resource gate"
+        );
+
+        // Clean up background processes and monitors.
+        let sid1 = hot_svc.get_card(&cid1).unwrap().herdr_session_id.clone();
+        let sid2 = hot_svc.get_card(&cid2).unwrap().herdr_session_id.clone();
+        core.kanban_monitors.clear();
+        if let Some(s) = sid1 {
+            let _ = launcher.terminate(&s);
+        }
+        if let Some(s) = sid2 {
+            let _ = launcher.terminate(&s);
+        }
     }
 }

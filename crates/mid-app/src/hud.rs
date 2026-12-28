@@ -62,6 +62,7 @@ pub enum HudAction {
     KanbanDispatchNext,
     KanbanDispatchCard(String),
     KanbanSetAutoDispatch(bool),
+    KanbanSetMaxWip(usize),
     KanbanClaimCard(String),
     KanbanApproveCard {
         card_id: String,
@@ -1512,6 +1513,74 @@ fn draw_top_right_action_menu(
                             actions.push(HudAction::KanbanDispatchNext);
                         }
                         if let Some(snap) = state.kanban_snapshot {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("WIP LIMIT:")
+                                        .font(FontId::monospace(10.5))
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        snap.max_wip > 1,
+                                        egui::Button::new(
+                                            RichText::new("-")
+                                                .font(FontId::monospace(10.5))
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(Color32::from_rgb(20, 29, 36))
+                                        .stroke(Stroke::new(1.0, BORDER_SLATE))
+                                        .min_size(Vec2::new(20.0, 18.0)),
+                                    )
+                                    .on_hover_text(
+                                        "Decrease WIP limit (CPU/RAM/VRAM resource gates still apply)",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(HudAction::KanbanSetMaxWip(
+                                        snap.max_wip.saturating_sub(1).max(1),
+                                    ));
+                                }
+                                ui.label(
+                                    RichText::new(format!("{}", snap.max_wip))
+                                        .font(FontId::monospace(11.0))
+                                        .strong()
+                                        .color(COL_PHOSPHOR),
+                                )
+                                .on_hover_text(
+                                    "User WIP limit; never overrides live host CPU/RAM/VRAM safety limits",
+                                );
+                                if ui
+                                    .add_enabled(
+                                        snap.max_wip < crate::kanban_view::MAX_UI_WIP_LIMIT,
+                                        egui::Button::new(
+                                            RichText::new("+")
+                                                .font(FontId::monospace(10.5))
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(Color32::from_rgb(20, 29, 36))
+                                        .stroke(Stroke::new(1.0, BORDER_SLATE))
+                                        .min_size(Vec2::new(20.0, 18.0)),
+                                    )
+                                    .on_hover_text(
+                                        "Increase WIP limit (CPU/RAM/VRAM resource gates still apply)",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(HudAction::KanbanSetMaxWip(
+                                        snap.max_wip.saturating_add(1),
+                                    ));
+                                }
+                            });
+                            if let Some(reason) = snap.resource_gate_denial() {
+                                ui.label(
+                                    RichText::new(format!("! RES CAP: {reason}"))
+                                        .font(FontId::monospace(9.5))
+                                        .color(COL_BLOCKED),
+                                );
+                            }
                             let mut auto_dispatch = snap.auto_dispatch;
                             let lbl_col = if auto_dispatch {
                                 COL_PHOSPHOR
