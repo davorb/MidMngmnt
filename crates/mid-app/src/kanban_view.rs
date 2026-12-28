@@ -5,10 +5,11 @@ use egui::{
 };
 use mid_core::AgentSession;
 use mid_kanban::{
-    BoardSnapshot, Card, CardEvent, CardStatus, GuardrailOverrides, GuardrailPolicy,
-    MergeReadiness, NewCardRequest, PreReviewConfig, ResourceProfile, ReviewFileDiff,
-    ReviewPreview, ReviewStage, VerificationCommand, VerificationConfig, VerificationReport,
-    format_guardrail_duration, now_epoch_secs,
+    BoardSnapshot, Card, CardEvent, CardPlanPatch, CardStatus, GuardrailOverrides, GuardrailPolicy,
+    MergeReadiness, NewCardRequest, PlannerConfig, PreReviewConfig, ResourceProfile,
+    ReviewFileDiff, ReviewPreview, ReviewStage, ScheduleReadiness, VerificationCommand,
+    VerificationConfig, VerificationReport, compute_epic_progress, evaluate_card_schedule,
+    find_dependents, format_guardrail_duration, now_epoch_secs,
 };
 
 // Retro corporate-slate palette matching `terminal_view.rs` & `hud.rs`.
@@ -33,6 +34,8 @@ const COL_DONE: Color32 = Color32::from_rgb(82, 224, 134);
 const COL_RED: Color32 = Color32::from_rgb(244, 96, 86);
 const COL_RED_SOFT: Color32 = Color32::from_rgb(252, 178, 172);
 const COL_PHOSPHOR: Color32 = Color32::from_rgb(126, 246, 168);
+const COL_EPIC: Color32 = Color32::from_rgb(56, 212, 232);
+const COL_LOCKED: Color32 = Color32::from_rgb(245, 146, 62);
 const DIFF_ADD_BG: Color32 = Color32::from_rgb(14, 38, 24);
 const DIFF_ADD_FG: Color32 = Color32::from_rgb(138, 244, 168);
 const DIFF_DEL_BG: Color32 = Color32::from_rgb(46, 17, 20);
@@ -72,6 +75,11 @@ pub struct CreateCardForm {
     pub max_runtime_mins_str: String,
     pub max_idle_mins_str: String,
     pub verify_commands_text: String,
+    pub is_epic: bool,
+    pub parent_epic_id: String,
+    pub depends_on_text: String,
+    pub scope_hints_text: String,
+    pub branch_off_dep: bool,
     pub validation_error: Option<String>,
 }
 
@@ -93,6 +101,11 @@ impl Default for CreateCardForm {
             max_runtime_mins_str: String::new(),
             max_idle_mins_str: String::new(),
             verify_commands_text: String::new(),
+            is_epic: false,
+            parent_epic_id: String::new(),
+            depends_on_text: String::new(),
+            scope_hints_text: String::new(),
+            branch_off_dep: false,
             validation_error: None,
         }
     }
@@ -181,6 +194,16 @@ impl CreateCardForm {
             .lines()
             .filter_map(VerificationCommand::parse_spec)
             .collect();
+        let parent_epic_id = {
+            let trimmed = self.parent_epic_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let depends_on = parse_list_field(&self.depends_on_text);
+        let scope_hints = parse_list_field(&self.scope_hints_text);
 
         self.validation_error = None;
         Some(NewCardRequest {
@@ -203,7 +226,58 @@ impl CreateCardForm {
                 max_cost_usd: None,
             },
             verification_commands: (!parsed_verify_cmds.is_empty()).then_some(parsed_verify_cmds),
+            is_epic: self.is_epic,
+            parent_epic_id,
+            depends_on,
+            scope_hints,
+            branch_off_dep: self.branch_off_dep,
+            mark_planned: false,
         })
+    }
+}
+
+fn parse_list_field(raw: &str) -> Vec<String> {
+    raw.split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Form state for the Planner / Decomposer configuration modal.
+#[derive(Debug, Clone, Default)]
+pub struct PlannerConfigForm {
+    pub auto_plan: bool,
+    pub harness: String,
+    pub instructions: String,
+}
+
+impl PlannerConfigForm {
+    pub fn from_config(cfg: &PlannerConfig) -> Self {
+        Self {
+            auto_plan: cfg.auto_plan,
+            harness: cfg
+                .harness
+                .clone()
+                .unwrap_or_else(|| "inherit".to_string()),
+            instructions: cfg.instructions.clone(),
+        }
+    }
+
+    pub fn build_config(&self) -> PlannerConfig {
+        let harness = {
+            let h = self.harness.trim();
+            if h.is_empty() || h.eq_ignore_ascii_case("inherit") {
+                None
+            } else {
+                Some(h.to_string())
+            }
+        };
+        PlannerConfig {
+            auto_plan: self.auto_plan,
+            harness,
+            instructions: self.instructions.trim().to_string(),
+        }
     }
 }
 
@@ -423,6 +497,13 @@ pub struct KanbanUiState {
     pub guardrails_error: Option<String>,
     pub gate_config_modal_open: bool,
     pub gate_config_form: GateConfigForm,
+    pub planner_modal_open: bool,
+    pub planner_config_form: PlannerConfigForm,
+    pub plan_edit_card_id: Option<String>,
+    pub plan_edit_deps_text: String,
+    pub plan_edit_scopes_text: String,
+    pub plan_edit_parent_epic: String,
+    pub plan_edit_branch_off_dep: bool,
     pub confirm_delete_card_id: Option<String>,
     pub review_surface_open: bool,
     pub review_selected_commit: Option<String>,
@@ -570,7 +651,15 @@ pub fn draw_fullscreen_kanban_workspace(
                 return;
             }
 
-            let header_h = if machine_tabs.len() > 1 { 94.0 } else { 66.0 };
+            let has_planner_strip = snapshot.is_some_and(|s| {
+                s.planner_run.active
+                    || s.planner_run.last_error.is_some()
+                    || s.planner_run.last_summary.is_some()
+            });
+            let mut header_h = if machine_tabs.len() > 1 { 94.0 } else { 66.0 };
+            if has_planner_strip {
+                header_h += 24.0;
+            }
             let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), header_h));
             let body_rect = Rect::from_min_max(
                 Pos2::new(inner.left(), header_rect.bottom() + gutter),
@@ -622,6 +711,7 @@ pub fn draw_fullscreen_kanban_workspace(
             if ui_state.create_modal_open
                 || ui_state.guardrails_modal_open
                 || ui_state.gate_config_modal_open
+                || ui_state.planner_modal_open
                 || ui_state.confirm_delete_card_id.is_some()
                 || ui_state.review_surface_open
                 || ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -832,6 +922,7 @@ pub fn draw_fullscreen_kanban_workspace(
                     status,
                     &snap.cards,
                     &snap.guardrails,
+                    snap.planner.auto_plan,
                     now_epoch,
                     scroll_cmd,
                     ui_state,
@@ -866,6 +957,8 @@ pub fn draw_fullscreen_kanban_workspace(
                 &mut insp_ui,
                 inspector_rect,
                 selected_card,
+                &snap.cards,
+                snap.planner.auto_plan,
                 selected_column_order,
                 selected_card_events,
                 selected_card
@@ -908,6 +1001,9 @@ pub fn draw_fullscreen_kanban_workspace(
     }
     if ui_state.gate_config_modal_open {
         draw_gate_config_modal(ctx, ui_state, actions);
+    }
+    if ui_state.planner_modal_open {
+        draw_planner_config_modal(ctx, ui_state, actions);
     }
     if let Some(del_id) = ui_state.confirm_delete_card_id.clone()
         && let Some(snap) = snapshot
@@ -1016,6 +1112,28 @@ fn draw_kanban_header(
                                 GateConfigForm::from_config(&snap.verification);
                             ui_state.gate_config_modal_open = true;
                         }
+                        let planner_cfg_col = if snap.planner.auto_plan {
+                            COL_EPIC
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        let planner_cfg_lbl = if snap.planner.auto_plan {
+                            "[AUTO-PLAN: ON]"
+                        } else {
+                            "[AUTO-PLAN: OFF]"
+                        };
+                        if header_btn(ui, planner_cfg_lbl, planner_cfg_col, planner_cfg_col) {
+                            ui_state.planner_config_form =
+                                PlannerConfigForm::from_config(&snap.planner);
+                            ui_state.planner_modal_open = true;
+                        }
+                        if snap.planner_run.active {
+                            if header_btn(ui, "[CANCEL PLANNER]", COL_RED, COL_RED) {
+                                actions.push(HudAction::KanbanCancelPlanner);
+                            }
+                        } else if header_btn(ui, "[PLAN BOARD]", COL_EPIC, COL_EPIC) {
+                            actions.push(HudAction::KanbanPlanBoard);
+                        }
                         auto_dispatch_toggle(ui, snap.auto_dispatch, actions);
                     }
                     if header_btn(ui, "[DISPATCH NEXT]", COL_PHOSPHOR, COL_PHOSPHOR) {
@@ -1091,6 +1209,51 @@ fn draw_kanban_header(
                     });
                 }
             });
+
+            if let Some(snap) = snapshot
+                && (snap.planner_run.active
+                    || snap.planner_run.last_error.is_some()
+                    || snap.planner_run.last_summary.is_some())
+            {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if snap.planner_run.active {
+                        badge_pill(ui, "PLANNER ACTIVE", COL_EPIC);
+                        ui.label(
+                            RichText::new(format!(
+                                "mode={} | session={}",
+                                snap.planner_run.mode,
+                                snap.planner_run.session_id.as_deref().unwrap_or("launching")
+                            ))
+                            .font(FontId::monospace(10.0))
+                            .color(COL_EPIC),
+                        );
+                        if let Some(sid) = snap
+                            .planner_run
+                            .session_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty() && !s.starts_with("direct:"))
+                            && header_btn(ui, "[ATTACH PLANNER]", COL_EPIC, COL_EPIC)
+                        {
+                            actions.push(HudAction::KanbanAttachTerminal(sid.to_string()));
+                        }
+                    } else if let Some(ref err) = snap.planner_run.last_error {
+                        badge_pill(ui, "PLANNER ERR", COL_RED);
+                        ui.label(
+                            RichText::new(truncate_right(err, 110))
+                                .font(FontId::monospace(10.0))
+                                .color(COL_RED_SOFT),
+                        );
+                    } else if let Some(ref sum) = snap.planner_run.last_summary {
+                        badge_pill(ui, "LAST PLAN", COL_EPIC);
+                        ui.label(
+                            RichText::new(truncate_right(sum, 110))
+                                .font(FontId::monospace(10.0))
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                });
+            }
 
             if machine_tabs.len() > 1 {
                 ui.add_space(5.0);
@@ -1186,6 +1349,7 @@ fn draw_kanban_column(
     status: CardStatus,
     all_cards: &[Card],
     board_guardrails: &GuardrailPolicy,
+    auto_plan_enabled: bool,
     now_epoch: i64,
     scroll_cmd: Option<KanbanScrollCommand>,
     ui_state: &mut KanbanUiState,
@@ -1441,6 +1605,68 @@ fn draw_kanban_column(
                                 }
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
+                                    if card.is_epic {
+                                        let prog = compute_epic_progress(&card.id, all_cards);
+                                        mini_tag(
+                                            ui,
+                                            &format!("EPIC {}/{}", prog.done, prog.total),
+                                            COL_EPIC,
+                                        );
+                                    } else if let Some(ref epic_id) = card.parent_epic_id {
+                                        mini_tag(
+                                            ui,
+                                            &format!("↳ {}", short_card_id(epic_id)),
+                                            COL_EPIC,
+                                        );
+                                    }
+                                    if card.status == CardStatus::Todo {
+                                        match evaluate_card_schedule(
+                                            card,
+                                            all_cards,
+                                            auto_plan_enabled,
+                                            true,
+                                        ) {
+                                            ScheduleReadiness::WaitingOnDependencies {
+                                                unfinished,
+                                            } => {
+                                                mini_tag(
+                                                    ui,
+                                                    &format!("WAIT {} DEP", unfinished.len()),
+                                                    COL_PROG,
+                                                );
+                                            }
+                                            ScheduleReadiness::ScopeLocked { conflicts } => {
+                                                let holder = conflicts
+                                                    .first()
+                                                    .map(|c| short_card_id(&c.other_card_id))
+                                                    .unwrap_or("?");
+                                                mini_tag(
+                                                    ui,
+                                                    &format!("LOCKED:{holder}"),
+                                                    COL_LOCKED,
+                                                );
+                                            }
+                                            ScheduleReadiness::AwaitingPlan => {
+                                                mini_tag(ui, "UNPLANNED", TEXT_MUTED);
+                                            }
+                                            ScheduleReadiness::Ready {
+                                                stacked_base_branch: Some(_),
+                                            } => {
+                                                mini_tag(ui, "STACKED", COL_EPIC);
+                                            }
+                                            _ => {}
+                                        }
+                                    } else if card.branch_off_dep {
+                                        mini_tag(ui, "STACKED", COL_EPIC);
+                                    }
+                                    if !card.scope_hints.is_empty() {
+                                        let scope_lbl = if card.scope_hints.len() == 1 {
+                                            truncate_left(&card.scope_hints[0], 22)
+                                        } else {
+                                            format!("{} SCOPES", card.scope_hints.len())
+                                        };
+                                        mini_tag(ui, &scope_lbl, TEXT_SECONDARY);
+                                    }
                                     mini_tag(ui, &card.harness, COL_TODO);
                                     if card.use_worktree {
                                         mini_tag(ui, "WT", COL_DONE);
@@ -1856,6 +2082,8 @@ fn draw_card_inspector(
     ui: &mut egui::Ui,
     _rect: Rect,
     card: Option<&Card>,
+    all_cards: &[Card],
+    auto_plan_enabled: bool,
     column_order: Option<(usize, usize)>,
     card_events: &[CardEvent],
     review_preview: Option<&ReviewPreview>,
@@ -2089,6 +2317,236 @@ fn draw_card_inspector(
                                     .color(TEXT_PRIMARY_SPEC()),
                             );
                         });
+
+                    ui.add_space(8.0);
+                    section_label(ui, "TASK DAG, EPIC & SCOPE");
+                    if card.status == CardStatus::Todo {
+                        let readiness =
+                            evaluate_card_schedule(card, all_cards, auto_plan_enabled, true);
+                        let r_col = match readiness {
+                            ScheduleReadiness::Ready { .. } => COL_DONE,
+                            ScheduleReadiness::EpicNeedsDecomposition => COL_EPIC,
+                            ScheduleReadiness::WaitingOnDependencies { .. } => COL_PROG,
+                            ScheduleReadiness::ScopeLocked { .. } => COL_LOCKED,
+                            ScheduleReadiness::AwaitingPlan => TEXT_MUTED,
+                            ScheduleReadiness::NeedsHumanAttention => COL_RED,
+                        };
+                        ui.horizontal(|ui| {
+                            badge_pill(ui, readiness.short_label(), r_col);
+                            ui.label(
+                                RichText::new(readiness.reason_summary())
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                        ui.add_space(3.0);
+                    }
+
+                    if card.is_epic {
+                        let prog = compute_epic_progress(&card.id, all_cards);
+                        kv_row(
+                            ui,
+                            "EPIC PROGRESS",
+                            &format!(
+                                "{}/{} DONE (todo={}, prog={}, rev={})",
+                                prog.done, prog.total, prog.todo, prog.in_progress, prog.in_review
+                            ),
+                        );
+                        let children: Vec<&Card> = all_cards
+                            .iter()
+                            .filter(|c| c.parent_epic_id.as_deref() == Some(card.id.as_str()))
+                            .collect();
+                        for child in &children {
+                            ui.horizontal(|ui| {
+                                mini_tag(ui, child.status.as_str(), status_accent(child.status));
+                                if ui
+                                    .link(
+                                        RichText::new(format!(
+                                            "{} — {}",
+                                            short_card_id(&child.id),
+                                            truncate_right(&child.title, 34)
+                                        ))
+                                        .font(FontId::monospace(10.0))
+                                        .color(TEXT_BRIGHT),
+                                    )
+                                    .clicked()
+                                {
+                                    ui_state.selected_card_id = Some(child.id.clone());
+                                    actions.push(HudAction::KanbanSelectCard(child.id.clone()));
+                                }
+                            });
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if card.status != CardStatus::Done
+                                && action_btn(ui, "[DECOMPOSE EPIC]", COL_EPIC)
+                            {
+                                actions.push(HudAction::KanbanDecomposeEpic(card.id.clone()));
+                            }
+                            if card.status != CardStatus::Done
+                                && prog.all_done()
+                                && action_btn(ui, "[COMPLETE EPIC -> DONE]", COL_DONE)
+                            {
+                                actions.push(HudAction::KanbanCompleteEpic(card.id.clone()));
+                            }
+                        });
+                    } else {
+                        if let Some(ref epic_id) = card.parent_epic_id {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("PARENT EPIC:")
+                                        .font(FontId::monospace(10.0))
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui
+                                    .link(
+                                        RichText::new(epic_id)
+                                            .font(FontId::monospace(10.0))
+                                            .color(COL_EPIC),
+                                    )
+                                    .clicked()
+                                {
+                                    ui_state.selected_card_id = Some(epic_id.clone());
+                                    actions.push(HudAction::KanbanSelectCard(epic_id.clone()));
+                                }
+                            });
+                        }
+                        if card.status == CardStatus::Todo
+                            && action_btn(ui, "[PROMOTE & DECOMPOSE AS EPIC]", COL_EPIC)
+                        {
+                            actions.push(HudAction::KanbanDecomposeEpic(card.id.clone()));
+                        }
+                    }
+
+                    if !card.depends_on.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("DEPENDS ON:")
+                                .font(FontId::monospace(9.5))
+                                .color(TEXT_MUTED),
+                        );
+                        for dep_id in &card.depends_on {
+                            let dep_card = all_cards.iter().find(|c| &c.id == dep_id);
+                            ui.horizontal(|ui| {
+                                if let Some(dc) = dep_card {
+                                    mini_tag(ui, dc.status.as_str(), status_accent(dc.status));
+                                    if ui
+                                        .link(
+                                            RichText::new(format!(
+                                                "{} — {}",
+                                                short_card_id(&dc.id),
+                                                truncate_right(&dc.title, 30)
+                                            ))
+                                            .font(FontId::monospace(10.0))
+                                            .color(TEXT_BRIGHT),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui_state.selected_card_id = Some(dc.id.clone());
+                                        actions.push(HudAction::KanbanSelectCard(dc.id.clone()));
+                                    }
+                                } else {
+                                    mini_tag(ui, "MISSING", COL_RED);
+                                    ui.label(
+                                        RichText::new(dep_id)
+                                            .font(FontId::monospace(10.0))
+                                            .color(COL_RED_SOFT),
+                                    );
+                                }
+                            });
+                        }
+                    }
+
+                    let dependents = find_dependents(&card.id, all_cards);
+                    if !dependents.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("BLOCKS:")
+                                .font(FontId::monospace(9.5))
+                                .color(TEXT_MUTED),
+                        );
+                        for child in dependents {
+                            ui.horizontal(|ui| {
+                                mini_tag(ui, child.status.as_str(), status_accent(child.status));
+                                if ui
+                                    .link(
+                                        RichText::new(format!(
+                                            "{} — {}",
+                                            short_card_id(&child.id),
+                                            truncate_right(&child.title, 30)
+                                        ))
+                                        .font(FontId::monospace(10.0))
+                                        .color(TEXT_SECONDARY),
+                                    )
+                                    .clicked()
+                                {
+                                    ui_state.selected_card_id = Some(child.id.clone());
+                                    actions.push(HudAction::KanbanSelectCard(child.id.clone()));
+                                }
+                            });
+                        }
+                    }
+
+                    // Inline editable DAG/Scope controls for non-DONE cards.
+                    if card.status != CardStatus::Done {
+                        if ui_state.plan_edit_card_id.as_deref() != Some(card.id.as_str()) {
+                            ui_state.plan_edit_card_id = Some(card.id.clone());
+                            ui_state.plan_edit_deps_text = card.depends_on.join(", ");
+                            ui_state.plan_edit_scopes_text = card.scope_hints.join(", ");
+                            ui_state.plan_edit_parent_epic =
+                                card.parent_epic_id.clone().unwrap_or_default();
+                            ui_state.plan_edit_branch_off_dep = card.branch_off_dep;
+                        }
+                        ui.add_space(4.0);
+                        field_label(ui, "DEPS (COMMA-SEPARATED CARD IDS):");
+                        ui.add(
+                            TextEdit::singleline(&mut ui_state.plan_edit_deps_text)
+                                .desired_width((ui.available_width() - 4.0).max(120.0))
+                                .font(FontId::monospace(10.0))
+                                .hint_text("card-aaa, card-bbb"),
+                        );
+                        field_label(ui, "SCOPE HINTS (PATHS / GLOBS, COMMA-SEPARATED):");
+                        ui.add(
+                            TextEdit::singleline(&mut ui_state.plan_edit_scopes_text)
+                                .desired_width((ui.available_width() - 4.0).max(120.0))
+                                .font(FontId::monospace(10.0))
+                                .hint_text("crates/mid-kanban/src/db.rs, crates/mid-app/src/"),
+                        );
+                        ui.checkbox(
+                            &mut ui_state.plan_edit_branch_off_dep,
+                            RichText::new("Stacked branch off upstream dependency")
+                                .font(FontId::monospace(10.0))
+                                .color(TEXT_SECONDARY),
+                        );
+                        if action_btn(ui, "[SAVE DAG / SCOPES]", COL_EPIC) {
+                            let parent_opt = {
+                                let t = ui_state.plan_edit_parent_epic.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.to_string())
+                                }
+                            };
+                            actions.push(HudAction::KanbanPatchCardPlan {
+                                card_id: card.id.clone(),
+                                patch: CardPlanPatch {
+                                    is_epic: None,
+                                    parent_epic_id: Some(parent_opt),
+                                    depends_on: Some(parse_list_field(
+                                        &ui_state.plan_edit_deps_text,
+                                    )),
+                                    scope_hints: Some(parse_list_field(
+                                        &ui_state.plan_edit_scopes_text,
+                                    )),
+                                    branch_off_dep: Some(ui_state.plan_edit_branch_off_dep),
+                                    mark_planned: true,
+                                    clear_planned: false,
+                                },
+                            });
+                        }
+                    } else if !card.scope_hints.is_empty() {
+                        kv_row(ui, "SCOPES", &card.scope_hints.join(", "));
+                    }
 
                     ui.add_space(8.0);
                     section_label(ui, "EXECUTION & RESOURCE PROFILE");
@@ -2339,8 +2797,11 @@ fn draw_card_inspector(
                         ui.add_space(4.0);
                     }
 
-                    // TODO card actions: Dispatch or Claim.
-                    if card.status == CardStatus::Todo && !card.needs_human_attention {
+                    // TODO card actions: Dispatch or Claim (non-epic worker cards only).
+                    if card.status == CardStatus::Todo
+                        && !card.needs_human_attention
+                        && !card.is_epic
+                    {
                         ui.horizontal(|ui| {
                             if action_btn(ui, "[DISPATCH CARD]", COL_PHOSPHOR) {
                                 actions.push(HudAction::KanbanDispatchCard(card.id.clone()));
@@ -2730,7 +3191,7 @@ fn draw_create_card_modal(
                     field_label(ui, "SPECIFICATION / ACCEPTANCE CRITERIA:");
                     ui.add(
                         TextEdit::multiline(&mut form.spec)
-                            .desired_rows(4)
+                            .desired_rows(3)
                             .desired_width(440.0)
                             .font(FontId::monospace(11.5))
                             .hint_text("Describe scope, files, tests, and done criteria..."),
@@ -2791,12 +3252,68 @@ fn draw_create_card_modal(
                     });
 
                     ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut form.use_worktree,
-                        RichText::new("Isolate in dedicated git worktree (recommended)")
-                            .font(FontId::monospace(11.0))
-                            .color(TEXT_BRIGHT),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut form.use_worktree,
+                            RichText::new("Dedicated git worktree (recommended)")
+                                .font(FontId::monospace(10.5))
+                                .color(TEXT_BRIGHT),
+                        );
+                        ui.add_space(10.0);
+                        ui.checkbox(
+                            &mut form.is_epic,
+                            RichText::new("Parent Epic / PRD")
+                                .font(FontId::monospace(10.5))
+                                .color(COL_EPIC),
+                        );
+                    });
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("DAG, EPIC & SCOPE HINTS (OPTIONAL)")
+                            .font(FontId::monospace(10.0))
+                            .strong()
+                            .color(COL_EPIC),
+                    )
+                    .id_salt("create_card_dag_scope_section")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                field_label(ui, "PARENT EPIC ID:");
+                                ui.add(
+                                    TextEdit::singleline(&mut form.parent_epic_id)
+                                        .desired_width(200.0)
+                                        .font(FontId::monospace(10.5))
+                                        .hint_text("card-epic..."),
+                                );
+                            });
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                field_label(ui, "DEPENDS ON (COMMA-SEP):");
+                                ui.add(
+                                    TextEdit::singleline(&mut form.depends_on_text)
+                                        .desired_width(210.0)
+                                        .font(FontId::monospace(10.5))
+                                        .hint_text("card-aaa, card-bbb"),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        field_label(ui, "SCOPE HINTS (COMMA-SEP FILE/DIR/GLOBS):");
+                        ui.add(
+                            TextEdit::singleline(&mut form.scope_hints_text)
+                                .desired_width(420.0)
+                                .font(FontId::monospace(10.5))
+                                .hint_text("crates/mid-kanban/src/db.rs, crates/mid-app/src/"),
+                        );
+                        ui.checkbox(
+                            &mut form.branch_off_dep,
+                            RichText::new("Stacked branch off upstream dependency")
+                                .font(FontId::monospace(10.0))
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -2886,6 +3403,116 @@ fn draw_create_card_modal(
                         }
                         if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
                             ui_state.create_modal_open = false;
+                        }
+                    });
+                });
+        });
+}
+
+fn draw_planner_config_modal(
+    ctx: &Context,
+    ui_state: &mut KanbanUiState,
+    actions: &mut Vec<HudAction>,
+) {
+    egui::Area::new(egui::Id::unique("kanban_planner_config_modal"))
+        .fade_in(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(MODAL_BG)
+                .stroke(Stroke::new(1.6, COL_EPIC))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(480.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("PLANNER & DECOMPOSER STAGE CONFIG")
+                                .font(FontId::monospace(13.5))
+                                .strong()
+                                .color(COL_EPIC),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(
+                                    RichText::new("[×]")
+                                        .font(FontId::monospace(11.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .clicked()
+                            {
+                                ui_state.planner_modal_open = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    let form = &mut ui_state.planner_config_form;
+                    ui.checkbox(
+                        &mut form.auto_plan,
+                        RichText::new(
+                            "Auto-Plan new TODO tickets before auto-dispatch (assigns DAG deps, scopes & order)",
+                        )
+                        .font(FontId::monospace(10.5))
+                        .color(TEXT_BRIGHT),
+                    );
+                    ui.add_space(8.0);
+
+                    field_label(ui, "PLANNER HARNESS (INHERIT OR PRESET):");
+                    ui.horizontal(|ui| {
+                        for preset in ["inherit", "agy", "claude", "codex", "mock"] {
+                            let active = form.harness.eq_ignore_ascii_case(preset);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(preset)
+                                            .font(FontId::monospace(10.5))
+                                            .color(if active { COL_EPIC } else { TEXT_MUTED }),
+                                    )
+                                    .fill(if active {
+                                        Color32::from_rgb(18, 40, 48)
+                                    } else {
+                                        Color32::from_rgb(16, 22, 28)
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if active { COL_EPIC } else { BORDER_SUBTLE },
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                form.harness = preset.to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    field_label(ui, "CUSTOM PLANNING / DECOMPOSITION INSTRUCTIONS (OPT):");
+                    ui.add(
+                        TextEdit::multiline(&mut form.instructions)
+                            .desired_rows(4)
+                            .desired_width(450.0)
+                            .font(FontId::monospace(10.5))
+                            .hint_text("e.g. Keep each card under 3 files; always serialize edits to db.rs..."),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if action_btn(ui, "[SAVE PLANNER CONFIG]", COL_EPIC) {
+                            let cfg = form.build_config();
+                            actions.push(HudAction::KanbanSavePlannerConfig(cfg));
+                            ui_state.planner_modal_open = false;
+                        }
+                        if action_btn(ui, "[RUN PLANNER NOW]", COL_DONE) {
+                            let cfg = form.build_config();
+                            actions.push(HudAction::KanbanSavePlannerConfig(cfg));
+                            actions.push(HudAction::KanbanPlanBoard);
+                            ui_state.planner_modal_open = false;
+                        }
+                        if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
+                            ui_state.planner_modal_open = false;
                         }
                     });
                 });

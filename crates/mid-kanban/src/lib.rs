@@ -4,6 +4,7 @@ pub mod db;
 pub mod dispatcher;
 pub mod harness;
 pub mod model;
+pub mod planner;
 pub mod resources;
 pub mod review;
 pub mod service;
@@ -16,8 +17,9 @@ pub use dispatcher::{
     ApproveOutcome, AutoSessionLauncher, DEFAULT_HERDR_SPACE_ID, DEFAULT_IDLE_BLOCK_GRACE,
     DEFAULT_STATUS_CHECK_COOLDOWN, DeleteOutcome, DirectProcessLauncher, DispatchOutcome,
     FactoryDispatcher, HERDR_SPACE_LABEL, HerdrLauncherConfig, HerdrSessionLauncher,
-    LaunchedSession, MID_HERDR_ENROLLED_LABEL, MonitorHandle, PreReviewBounceOutcome,
-    PreReviewDispatchOutcome, ReconcileOutcome, SessionLauncher, SessionState, SubmitReviewOutcome,
+    LaunchedSession, MID_HERDR_ENROLLED_LABEL, MonitorHandle, PlannerDispatchOutcome,
+    PreReviewBounceOutcome, PreReviewDispatchOutcome, ReconcileOutcome, SessionLauncher,
+    SessionState, SubmitReviewOutcome,
     classify_herdr_terminal_get, classify_herdr_terminal_get_for_card, evaluate_guardrails,
     format_blocked_reason, resolve_herdr_space_id_from_snapshot,
 };
@@ -31,6 +33,14 @@ pub use model::{
     GuardrailKind, GuardrailOverrides, GuardrailPolicy, GuardrailTrip, KanbanError, KanbanSummary,
     MAX_CONFLICT_RESOLUTION_ROUNDS, NewCardRequest, PragmaStatus, ResourceProfile, ReviewStage,
     SweepOutcome, TelemetryState, UpdateCardRequest, format_guardrail_duration,
+};
+pub use planner::{
+    ApplyPlanOutcome, CardPlanPatch, EpicProgress, PlanCardUpdate, PlanNewCard, PlanSpec,
+    PlannerConfig, PlannerRunState, ScheduleReadiness, ScheduledCardEntry, ScopeConflict,
+    compute_board_schedule, compute_epic_progress, detect_dependency_cycle, evaluate_card_schedule,
+    find_dependents, find_overlapping_scopes, has_unplanned_todo_cards, normalize_scope,
+    render_decompose_epic_prompt, render_planner_prompt, same_repo_path, sanitize_id_list,
+    sanitize_scopes, single_scope_overlaps,
 };
 pub use resources::{
     GateDecision, ResourceProbe, ResourceSnapshot, StaticResourceProbe, SystemResourceProbe,

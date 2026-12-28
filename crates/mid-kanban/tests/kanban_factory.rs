@@ -745,6 +745,12 @@ fn harness_presets_and_herdr_structured_params() {
         pending_approval_note: None,
         pending_approval_at: None,
         conflict_resolution_rounds: 0,
+        is_epic: false,
+        parent_epic_id: None,
+        depends_on: Vec::new(),
+        scope_hints: Vec::new(),
+        branch_off_dep: false,
+        planned_at: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -5418,4 +5424,591 @@ fn per_machine_boards_are_strictly_isolated_and_target_machine_exclusively() {
         err.to_string().contains("macbookpro") && err.to_string().contains("refusing local fallback"),
         "expected remote machine exclusivity error, got: {err}"
     );
+}
+
+#[test]
+fn dag_dependencies_cycle_detection_and_strict_wait_until_done() {
+    let tmp = TempDir::new("dag-deps");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_s = repo.to_string_lossy().to_string();
+    let mut cfg = FactoryConfig::for_dir(tmp.path().join("state"), "dag-host");
+    cfg.max_wip = 4;
+    cfg.verification.require_clean_worktree = false;
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let human = ActorKind::human("davor");
+    let worker = ActorKind::agent("w1");
+
+    let mut req_a = NewCardRequest::new("Card A Foundation", "Schema changes", &repo_s);
+    req_a.use_worktree = Some(false);
+    let card_a = svc.create_card(req_a, &human).unwrap();
+
+    let mut req_b = NewCardRequest::new("Card B Service", "Builds on A", &repo_s);
+    req_b.use_worktree = Some(false);
+    req_b.depends_on = vec![card_a.id.clone()];
+    let card_b = svc.create_card(req_b, &human).unwrap();
+
+    let mut req_c = NewCardRequest::new("Card C UI", "Builds on B", &repo_s);
+    req_c.use_worktree = Some(false);
+    req_c.depends_on = vec![card_b.id.clone()];
+    let card_c = svc.create_card(req_c, &human).unwrap();
+
+    // Put B and C above A in sort_order to verify DAG ordering overrides flat sort_order!
+    svc.reorder_card(&card_c.id, 0, &human).unwrap();
+    svc.reorder_card(&card_b.id, 0, &human).unwrap();
+
+    // Cycle detection rejects self-dependency, direct cycle, and transitive cycle.
+    let self_err = svc
+        .patch_card_plan(
+            &card_a.id,
+            mid_kanban::CardPlanPatch {
+                depends_on: Some(vec![card_a.id.clone()]),
+                ..Default::default()
+            },
+            &human,
+        )
+        .unwrap_err();
+    assert!(self_err.to_string().contains("cannot depend on itself"));
+
+    let cyc_err = svc
+        .patch_card_plan(
+            &card_a.id,
+            mid_kanban::CardPlanPatch {
+                depends_on: Some(vec![card_c.id.clone()]),
+                ..Default::default()
+            },
+            &human,
+        )
+        .unwrap_err();
+    assert!(cyc_err.to_string().contains("dependency cycle detected"));
+
+    // Direct claim on B is blocked while A is TODO.
+    let blk = svc.claim_card(&card_b.id, "w1", &worker).unwrap_err();
+    assert!(matches!(blk, KanbanError::SchedulingBlocked { .. }));
+
+    // claim_next skips B and C and claims A.
+    let claimed_1 = svc.claim_next("w1", &worker).unwrap();
+    assert_eq!(claimed_1.id, card_a.id);
+
+    // While A is IN_PROGRESS, claim_next defers B and C.
+    let deferred = svc.claim_next("w1", &worker).unwrap_err();
+    assert!(matches!(deferred, KanbanError::SchedulingBlocked { .. }));
+
+    // While A is IN_REVIEW (not yet DONE), B still waits (default branch_off_dep=false).
+    svc.submit_review(&card_a.id, &worker, "A done", None)
+        .unwrap();
+    let still_waiting = svc.claim_next("w1", &worker).unwrap_err();
+    assert!(matches!(
+        still_waiting,
+        KanbanError::SchedulingBlocked { .. }
+    ));
+
+    // Approving A -> DONE immediately unlocks B (while C still waits on B).
+    svc.approve(&card_a.id, &human, None).unwrap();
+    let claimed_2 = svc.claim_next("w1", &worker).unwrap();
+    assert_eq!(claimed_2.id, card_b.id);
+    let c_waiting = svc.claim_next("w1", &worker).unwrap_err();
+    assert!(matches!(c_waiting, KanbanError::SchedulingBlocked { .. }));
+}
+
+#[test]
+fn scope_lock_aware_scheduling_strict_until_done_and_parallel_fallthrough() {
+    // Unit checks on scope overlap engine.
+    assert!(mid_kanban::single_scope_overlaps(
+        "crates/mid-kanban/src/db.rs",
+        "crates/mid-kanban/src/db.rs"
+    ));
+    assert!(mid_kanban::single_scope_overlaps(
+        "crates/mid-kanban/src/",
+        "crates/mid-kanban/src/db.rs"
+    ));
+    assert!(mid_kanban::single_scope_overlaps(
+        "crates/mid-kanban/src/*.rs",
+        "crates/mid-kanban/src/model.rs"
+    ));
+    assert!(mid_kanban::single_scope_overlaps(
+        "crates/mid-app/**",
+        "crates/mid-app/src/renderer/mesh.rs"
+    ));
+    assert!(mid_kanban::single_scope_overlaps("*", "crates/mid-app/src/hud.rs"));
+    assert!(!mid_kanban::single_scope_overlaps(
+        "crates/mid-kanban/src/db.rs",
+        "crates/mid-app/src/hud.rs"
+    ));
+    assert!(!mid_kanban::single_scope_overlaps(
+        "crates/mid-kanban",
+        "crates/mid-kanban-extra/src/lib.rs"
+    ));
+
+    let tmp = TempDir::new("scope-locks");
+    let repo_alpha = tmp.path().join("repo-alpha");
+    let repo_beta = tmp.path().join("repo-beta");
+    std::fs::create_dir_all(&repo_alpha).unwrap();
+    std::fs::create_dir_all(&repo_beta).unwrap();
+    let alpha_s = repo_alpha.to_string_lossy().to_string();
+    let beta_s = repo_beta.to_string_lossy().to_string();
+    let mut cfg = FactoryConfig::for_dir(tmp.path().join("state"), "scope-host");
+    cfg.max_wip = 4;
+    cfg.verification.require_clean_worktree = false;
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let human = ActorKind::human("davor");
+    let worker = ActorKind::agent("w1");
+
+    let mut r1 = NewCardRequest::new("DB migration", "Edit db.rs", &alpha_s);
+    r1.use_worktree = Some(false);
+    r1.scope_hints = vec!["crates/mid-kanban/src/db.rs".into()];
+    let c1 = svc.create_card(r1, &human).unwrap();
+
+    let mut r2 = NewCardRequest::new("Kanban core refactor", "Touches whole src dir", &alpha_s);
+    r2.use_worktree = Some(false);
+    r2.scope_hints = vec!["crates/mid-kanban/src/".into()];
+    let c2 = svc.create_card(r2, &human).unwrap();
+
+    let mut r3 = NewCardRequest::new("HUD layout tweak", "Independent subsystem", &alpha_s);
+    r3.use_worktree = Some(false);
+    r3.scope_hints = vec!["crates/mid-app/src/hud.rs".into()];
+    let c3 = svc.create_card(r3, &human).unwrap();
+
+    let mut r4 = NewCardRequest::new("Other repo db.rs", "Different repo path", &beta_s);
+    r4.use_worktree = Some(false);
+    r4.scope_hints = vec!["crates/mid-kanban/src/db.rs".into()];
+    let c4 = svc.create_card(r4, &human).unwrap();
+
+    // Claim #1 -> c1 (IN_PROGRESS).
+    assert_eq!(svc.claim_next("w1", &worker).unwrap().id, c1.id);
+
+    // Next claim skips scope-locked c2 and dispatches independent c3!
+    assert_eq!(svc.claim_next("w1", &worker).unwrap().id, c3.id);
+
+    // Different repository c4 is NOT blocked by c1's scope lock!
+    assert_eq!(svc.claim_next("w1", &worker).unwrap().id, c4.id);
+
+    // Move c1 to IN_REVIEW (still unmerged): strict-until-DONE keeps c2 scope-locked!
+    svc.submit_review(&c1.id, &worker, "db done", None).unwrap();
+    let sched = svc.schedule_overview().unwrap();
+    let c2_entry = sched.iter().find(|e| e.card_id == c2.id).unwrap();
+    assert!(matches!(
+        c2_entry.readiness,
+        mid_kanban::ScheduleReadiness::ScopeLocked { .. }
+    ));
+    let locked_err = svc.claim_next("w1", &worker).unwrap_err();
+    assert!(matches!(locked_err, KanbanError::SchedulingBlocked { .. }));
+
+    // Once c1 is approved -> DONE, c2 immediately unlocks and is claimed!
+    svc.approve(&c1.id, &human, None).unwrap();
+    assert_eq!(svc.claim_next("w1", &worker).unwrap().id, c2.id);
+}
+
+#[test]
+fn stacked_branch_mode_branches_off_upstream_dependency_branch() {
+    let tmp = TempDir::new("stacked-branch");
+    let repo = init_temp_git_repo(tmp.path());
+    let state_dir = tmp.path().join("state");
+
+    let mut cfg = FactoryConfig::for_dir(&state_dir, "stacked-host");
+    cfg.max_wip = 4;
+    cfg.verification.require_clean_worktree = true;
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let disp = FactoryDispatcher::new(Arc::clone(&svc), Arc::new(DirectProcessLauncher::new()));
+    let human = ActorKind::human("davor");
+    let worker = ActorKind::agent("w1");
+
+    let mut req_a = NewCardRequest::new("Base feature A", "Add a.txt", repo.to_string_lossy());
+    req_a.harness = Some("mock".into());
+    req_a.scope_hints = vec!["a.txt".into()];
+    let card_a = svc.create_card(req_a, &human).unwrap();
+
+    let mut req_b = NewCardRequest::new("Stacked feature B", "Build on a.txt", repo.to_string_lossy());
+    req_b.harness = Some("mock".into());
+    req_b.depends_on = vec![card_a.id.clone()];
+    req_b.scope_hints = vec!["a.txt".into()];
+    req_b.branch_off_dep = true;
+    let card_b = svc.create_card(req_b, &human).unwrap();
+
+    // Before A has a branch, B cannot be claimed even with branch_off_dep=true.
+    assert!(matches!(
+        svc.claim_card(&card_b.id, "w1", &worker),
+        Err(KanbanError::SchedulingBlocked { .. })
+    ));
+
+    // Dispatch A, commit a.txt on factory/<A>, and submit A to IN_REVIEW (still unmerged to main).
+    let out_a = disp.dispatch_card(&card_a.id, "w1").unwrap();
+    std::fs::write(out_a.workdir.join("a.txt"), "from card A\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&out_a.workdir)
+            .args(["add", "a.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&out_a.workdir)
+            .args(["commit", "-m", "Add a.txt on A"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    svc.submit_review(&card_a.id, &worker, "A ready", None)
+        .unwrap();
+
+    // Now B is Ready (stacked on A's branch) and NOT scope-locked by its own stacked dep A!
+    let sched = svc.schedule_overview().unwrap();
+    let b_entry = sched.iter().find(|e| e.card_id == card_b.id).unwrap();
+    assert_eq!(
+        b_entry.readiness.stacked_base_branch(),
+        Some((card_a.id.as_str(), out_a.card.branch_name.as_deref().unwrap()))
+    );
+
+    let out_b = disp.dispatch_card(&card_b.id, "w1").unwrap();
+    // B's worktree must contain a.txt branched from A's branch!
+    assert_eq!(
+        std::fs::read_to_string(out_b.workdir.join("a.txt")).unwrap(),
+        "from card A\n"
+    );
+    let b_events = svc.list_card_events(&card_b.id).unwrap();
+    assert!(b_events.iter().any(|e| e.event_type == "worktree_stacked"));
+    let prompt_b = std::fs::read_to_string(&out_b.prompt_file).unwrap();
+    assert!(prompt_b.contains("## Task DAG, Epic & Scope Hints"));
+    assert!(prompt_b.contains("Stacked Branch"));
+    assert!(prompt_b.contains(&card_a.id));
+}
+
+#[test]
+fn epics_planner_decomposer_apply_plan_and_auto_plan_gate_end_to_end() {
+    let tmp = TempDir::new("planner-e2e");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let state_dir = tmp.path().join("state");
+
+    let mut cfg = FactoryConfig::for_dir(&state_dir, "planner-host");
+    cfg.max_wip = 4;
+    cfg.verification.require_clean_worktree = false;
+    // Use a short-lived sleep harness so planner stays live during checks.
+    cfg.harnesses.insert(
+        "planner-sleep".into(),
+        HarnessConfig {
+            name: "planner-sleep".into(),
+            executable: "sh".into(),
+            args_template: vec!["-c".into(), "sleep 30".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        },
+    );
+    cfg.default_harness = "mock".into();
+
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let disp = FactoryDispatcher::new(Arc::clone(&svc), Arc::new(DirectProcessLauncher::new()));
+    let human = ActorKind::human("davor");
+    let planner_actor = ActorKind::agent("planner");
+    let worker = ActorKind::agent("w1");
+
+    // 1. Create a parent Epic and an unplanned standalone TODO card.
+    let mut epic_req = NewCardRequest::new(
+        "Auth System Overhaul PRD",
+        "Add OAuth2, session store, and login UI",
+        repo.to_string_lossy(),
+    );
+    epic_req.is_epic = true;
+    epic_req.use_worktree = Some(false);
+    let epic = svc.create_card(epic_req, &human).unwrap();
+
+    let mut loose_req = NewCardRequest::new(
+        "Update README badges",
+        "Refresh CI badge links",
+        repo.to_string_lossy(),
+    );
+    loose_req.use_worktree = Some(false);
+    let loose = svc.create_card(loose_req, &human).unwrap();
+
+    // Direct claim on an epic must be rejected.
+    assert!(matches!(
+        svc.claim_card(&epic.id, "w1", &worker),
+        Err(KanbanError::InvalidTransition { .. })
+    ));
+
+    // 2. Enable auto_plan: unplanned TODO cards wait for planner triage.
+    svc.set_auto_plan(true).unwrap();
+    assert!(mid_kanban::has_unplanned_todo_cards(&svc.list_cards(None).unwrap()));
+    let awaiting = svc.claim_next("w1", &worker).unwrap_err();
+    assert!(matches!(
+        awaiting,
+        KanbanError::SchedulingBlocked { ref reason, .. } if reason.contains("planner")
+    ));
+
+    // 3. Dispatch planner agent and verify prompt + active lock.
+    let p_out = disp.dispatch_planner(&[], Some("planner-sleep")).unwrap();
+    assert!(p_out.run_state.active);
+    let prompt_txt = std::fs::read_to_string(&p_out.prompt_file).unwrap();
+    assert!(prompt_txt.contains(&epic.id));
+    assert!(prompt_txt.contains(&loose.id));
+    assert!(prompt_txt.contains("board apply-plan"));
+    // Concurrent planner dispatch is prevented while live.
+    assert!(disp.dispatch_planner(&[], Some("planner-sleep")).is_err());
+
+    // 4. Planner applies an atomic batch PlanSpec decomposing the epic into 2 DAG child cards
+    //    and scoping/marking the standalone card as planned.
+    let plan = mid_kanban::PlanSpec {
+        summary: "Decomposed Auth PRD into 2 sequenced sub-cards and scoped README".into(),
+        create_cards: vec![
+            mid_kanban::PlanNewCard {
+                temp_id: Some("sub-1".into()),
+                title: "Add OAuth2 token store".into(),
+                spec: "SQLite token table + unit tests".into(),
+                parent_epic_id: Some(epic.id.clone()),
+                use_worktree: Some(false),
+                scope_hints: vec!["src/auth/store.rs".into()],
+                ..Default::default()
+            },
+            mid_kanban::PlanNewCard {
+                temp_id: Some("sub-2".into()),
+                title: "Wire OAuth2 login UI".into(),
+                spec: "Login screen calling token store".into(),
+                parent_epic_id: Some(epic.id.clone()),
+                depends_on: vec!["sub-1".into()],
+                use_worktree: Some(false),
+                scope_hints: vec!["src/ui/login.rs".into()],
+                ..Default::default()
+            },
+        ],
+        update_cards: vec![
+            mid_kanban::PlanCardUpdate {
+                card_id: epic.id.clone(),
+                is_epic: Some(true),
+                mark_planned: Some(true),
+                ..Default::default()
+            },
+            mid_kanban::PlanCardUpdate {
+                card_id: loose.id.clone(),
+                scope_hints: Some(vec!["README.md".into()]),
+                mark_planned: Some(true),
+                ..Default::default()
+            },
+        ],
+        todo_order: vec!["sub-1".into(), loose.id.clone(), "sub-2".into()],
+    };
+    let applied = disp.apply_plan(&plan, None, &planner_actor).unwrap();
+    assert_eq!(applied.created_card_ids.len(), 2);
+    let sub1_id = applied.temp_id_map["sub-1"].clone();
+    let sub2_id = applied.temp_id_map["sub-2"].clone();
+    assert!(applied.reordered_todo);
+    assert!(!svc.planner_run_state().unwrap().active);
+    assert_eq!(
+        svc.planner_run_state().unwrap().last_summary.as_deref(),
+        Some("Decomposed Auth PRD into 2 sequenced sub-cards and scoped README")
+    );
+
+    let sub2 = svc.get_card(&sub2_id).unwrap();
+    assert_eq!(sub2.parent_epic_id.as_deref(), Some(epic.id.as_str()));
+    assert_eq!(sub2.depends_on, vec![sub1_id.clone()]);
+    assert!(sub2.planned_at.is_some());
+
+    // 5. Complete children and verify epic progress + human-only complete_epic gate.
+    assert!(svc.complete_epic(&epic.id, &planner_actor, None).is_err()); // non-human rejected
+    assert!(svc.complete_epic(&epic.id, &human, None).is_err()); // children not DONE yet
+
+    // claim_next picks sub-1 first (top of todo_order), then loose in parallel (non-overlapping),
+    // while sub-2 waits on sub-1!
+    assert_eq!(svc.claim_next("w1", &worker).unwrap().id, sub1_id);
+    assert_eq!(svc.claim_next("w1", &worker).unwrap().id, loose.id);
+    assert!(matches!(
+        svc.claim_next("w1", &worker),
+        Err(KanbanError::SchedulingBlocked { .. })
+    ));
+
+    svc.submit_review(&sub1_id, &worker, "sub1 ok", None).unwrap();
+    svc.approve(&sub1_id, &human, None).unwrap();
+    assert_eq!(svc.claim_next("w1", &worker).unwrap().id, sub2_id);
+    svc.submit_review(&sub2_id, &worker, "sub2 ok", None).unwrap();
+    svc.approve(&sub2_id, &human, None).unwrap();
+
+    let prog = mid_kanban::compute_epic_progress(&epic.id, &svc.list_cards(None).unwrap());
+    assert!(prog.all_done());
+    assert_eq!(prog.total, 2);
+
+    let done_epic = svc.complete_epic(&epic.id, &human, Some("Shipped")).unwrap();
+    assert_eq!(done_epic.status, CardStatus::Done);
+
+    // 6. Verify reconcile_planner_session recovers cleanly when a planner exits without applying.
+    let mut exit_req = NewCardRequest::new("New epic", "Spec", repo.to_string_lossy());
+    exit_req.use_worktree = Some(false);
+    let c_exit = svc.create_card(exit_req, &human).unwrap();
+    let dec = disp.dispatch_decompose_epic(&c_exit.id, Some("mock")).unwrap();
+    assert!(dec.run_state.active);
+    // Give `sh -c cat >/dev/null` a moment to exit.
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let still_live = disp.reconcile_planner_session(now_epoch_secs()).unwrap();
+    assert!(!still_live);
+    let st_after = svc.planner_run_state().unwrap();
+    assert!(!st_after.active);
+    assert!(st_after.last_error.is_some());
+}
+
+#[test]
+fn cli_planner_dag_schedule_and_apply_plan_roundtrip() {
+    let tmp = TempDir::new("cli-planner");
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let sd = state_dir.to_string_lossy().to_string();
+    let rp = repo.to_string_lossy().to_string();
+
+    // Create an epic via CLI.
+    let epic_json = mid_kanban::cli::run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &sd,
+        "--host-id",
+        "cli-plan",
+        "--direct",
+        "board",
+        "create",
+        "--title",
+        "CLI Epic PRD",
+        "--spec",
+        "Build pipeline",
+        "--repo",
+        &rp,
+        "--no-worktree",
+        "--epic",
+        "--json",
+    ])
+    .unwrap();
+    let epic: mid_kanban::Card = serde_json::from_str(&epic_json).unwrap();
+    assert!(epic.is_epic);
+
+    // Toggle auto-plan on via CLI.
+    let cfg_json = mid_kanban::cli::run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &sd,
+        "--host-id",
+        "cli-plan",
+        "board",
+        "planner-config",
+        "--auto-plan",
+        "on",
+        "--harness",
+        "mock",
+        "--json",
+    ])
+    .unwrap();
+    let pcfg: mid_kanban::PlannerConfig = serde_json::from_str(&cfg_json).unwrap();
+    assert!(pcfg.auto_plan);
+    assert_eq!(pcfg.harness.as_deref(), Some("mock"));
+
+    // Write a PlanSpec JSON file and apply via `board apply-plan`.
+    let plan_path = tmp.path().join("plan.json");
+    let plan_json = serde_json::json!({
+        "summary": "CLI plan applied",
+        "create_cards": [
+            {
+                "temp_id": "t1",
+                "title": "Step 1",
+                "spec": "Core types",
+                "parent_epic_id": epic.id,
+                "use_worktree": false,
+                "scope_hints": ["src/core.rs"]
+            },
+            {
+                "temp_id": "t2",
+                "title": "Step 2",
+                "spec": "API layer",
+                "parent_epic_id": epic.id,
+                "depends_on": ["t1"],
+                "use_worktree": false,
+                "scope_hints": ["src/api.rs"]
+            }
+        ],
+        "update_cards": [
+            {
+                "card_id": epic.id,
+                "mark_planned": true
+            }
+        ],
+        "todo_order": ["t1", "t2"]
+    });
+    std::fs::write(&plan_path, serde_json::to_string_pretty(&plan_json).unwrap()).unwrap();
+
+    let applied_json = mid_kanban::cli::run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &sd,
+        "--host-id",
+        "cli-plan",
+        "--direct",
+        "board",
+        "apply-plan",
+        "--file",
+        &plan_path.to_string_lossy(),
+        "--actor",
+        "agent:planner",
+        "--json",
+    ])
+    .unwrap();
+    let applied: mid_kanban::ApplyPlanOutcome = serde_json::from_str(&applied_json).unwrap();
+    assert_eq!(applied.created_card_ids.len(), 2);
+
+    // Inspect schedule via CLI `board schedule --json`.
+    let sched_json = mid_kanban::cli::run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &sd,
+        "--host-id",
+        "cli-plan",
+        "board",
+        "schedule",
+        "--json",
+    ])
+    .unwrap();
+    let sched: Vec<mid_kanban::ScheduledCardEntry> = serde_json::from_str(&sched_json).unwrap();
+    let t1_id = &applied.temp_id_map["t1"];
+    let t2_id = &applied.temp_id_map["t2"];
+    assert!(
+        sched
+            .iter()
+            .find(|e| &e.card_id == t1_id)
+            .unwrap()
+            .readiness
+            .is_ready()
+    );
+    assert!(matches!(
+        sched
+            .iter()
+            .find(|e| &e.card_id == t2_id)
+            .unwrap()
+            .readiness,
+        mid_kanban::ScheduleReadiness::WaitingOnDependencies { .. }
+    ));
+
+    // Patch scope on t2 via `board plan-card`.
+    let patched_json = mid_kanban::cli::run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &sd,
+        "--host-id",
+        "cli-plan",
+        "board",
+        "plan-card",
+        t2_id,
+        "--scope",
+        "src/api/",
+        "--branch-off-dep",
+        "on",
+        "--mark-planned",
+        "--json",
+    ])
+    .unwrap();
+    let patched: mid_kanban::Card = serde_json::from_str(&patched_json).unwrap();
+    assert_eq!(patched.scope_hints, vec!["src/api".to_string()]);
+    assert!(patched.branch_off_dep);
 }

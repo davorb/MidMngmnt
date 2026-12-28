@@ -1,5 +1,6 @@
 use crate::harness::{HarnessConfig, default_harnesses};
 use crate::model::{DEFAULT_MAX_RUNTIME_SECS, GuardrailPolicy};
+use crate::planner::PlannerConfig;
 use crate::verify::VerificationConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -33,6 +34,8 @@ pub struct FactoryConfig {
     pub harnesses: BTreeMap<String, HarnessConfig>,
     #[serde(default)]
     pub verification: VerificationConfig,
+    #[serde(default)]
+    pub planner: PlannerConfig,
 }
 
 const fn default_cfg_max_runtime_secs() -> Option<u64> {
@@ -58,6 +61,7 @@ impl Default for FactoryConfig {
             default_harness: "agy".to_string(),
             harnesses: default_harnesses(),
             verification: VerificationConfig::default(),
+            planner: PlannerConfig::default(),
         }
     }
 }

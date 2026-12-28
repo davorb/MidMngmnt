@@ -14,7 +14,8 @@ use mid_core::{
     WorkerBreakPhase, WorkerBreakSim,
 };
 use mid_kanban::{
-    BoardSnapshot, CardEvent, GuardrailPolicy, NewCardRequest, ReviewPreview, VerificationConfig,
+    BoardSnapshot, CardEvent, CardPlanPatch, GuardrailPolicy, NewCardRequest, PlannerConfig,
+    ReviewPreview, VerificationConfig,
 };
 use mid_voice::VoiceState;
 use std::collections::HashMap;
@@ -104,6 +105,16 @@ pub enum HudAction {
     KanbanSaveVerificationConfig(VerificationConfig),
     KanbanDispatchPreReview(String),
     KanbanEscalatePreReview(String),
+    KanbanPlanBoard,
+    KanbanDecomposeEpic(String),
+    KanbanSetAutoPlan(bool),
+    KanbanSavePlannerConfig(PlannerConfig),
+    KanbanCancelPlanner,
+    KanbanPatchCardPlan {
+        card_id: String,
+        patch: CardPlanPatch,
+    },
+    KanbanCompleteEpic(String),
     SelectCfoOffice,
     OpenCfoOffice,
     CloseCfoOffice,
@@ -1719,6 +1730,29 @@ fn draw_top_right_action_menu(
                             if resp.changed() {
                                 actions.push(HudAction::KanbanSetAutoDispatch(auto_dispatch));
                             }
+                            let mut auto_plan = snap.planner.auto_plan;
+                            let plan_col = if auto_plan {
+                                Color32::from_rgb(56, 212, 232)
+                            } else {
+                                TEXT_MUTED
+                            };
+                            let plan_resp = ui
+                                .checkbox(
+                                    &mut auto_plan,
+                                    RichText::new("AUTO-PLAN")
+                                        .font(FontId::monospace(11.0))
+                                        .strong()
+                                        .color(plan_col),
+                                )
+                                .on_hover_text(
+                                    "Automatically run the Planner agent on unplanned TODO cards to assign DAG deps, scope hints & order before dispatch",
+                                );
+                            if plan_resp.changed() {
+                                actions.push(HudAction::KanbanSetAutoPlan(auto_plan));
+                            }
+                        }
+                        if menu_row(ui, "[PLAN BOARD]", Color32::from_rgb(56, 212, 232)) {
+                            actions.push(HudAction::KanbanPlanBoard);
                         }
                         if menu_row(ui, "[SWEEP]", COL_WORKING) {
                             actions.push(HudAction::KanbanSweep);

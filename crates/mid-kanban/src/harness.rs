@@ -336,6 +336,56 @@ pub fn render_card_prompt(
         card.retry_count, card.max_retries
     ));
 
+    let stacked_from: Option<(String, String)> = events.iter().rev().find_map(|ev| {
+        if ev.event_type != "worktree_stacked" {
+            return None;
+        }
+        let val = serde_json::from_str::<serde_json::Value>(&ev.payload_json).ok()?;
+        let dep_id = val.get("stacked_from_card_id")?.as_str()?.to_string();
+        let dep_branch = val.get("stacked_from_branch")?.as_str()?.to_string();
+        Some((dep_id, dep_branch))
+    });
+
+    if card.parent_epic_id.is_some()
+        || !card.depends_on.is_empty()
+        || !card.scope_hints.is_empty()
+        || stacked_from.is_some()
+    {
+        out.push_str("## Task DAG, Epic & Scope Hints\n\n");
+        if let Some(ref epic_id) = card.parent_epic_id {
+            out.push_str(&format!("- **Parent Epic:** `{epic_id}`\n"));
+        }
+        if !card.depends_on.is_empty() {
+            out.push_str(&format!(
+                "- **Depends On:** {}\n",
+                card.depends_on
+                    .iter()
+                    .map(|d| format!("`{d}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if let Some((ref dep_id, ref dep_branch)) = stacked_from {
+            out.push_str(&format!(
+                "- **Stacked Branch:** This worktree was branched off upstream dependency `{dep_id}` (`{dep_branch}`). Keep changes focused on this card's delta.\n"
+            ));
+        }
+        if !card.scope_hints.is_empty() {
+            out.push_str(&format!(
+                "- **Declared Scope Hints:** {}\n",
+                card.scope_hints
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            out.push_str(
+                "  Stay within these files/modules where possible so parallel cards on other subsystems merge cleanly without conflicts.\n",
+            );
+        }
+        out.push('\n');
+    }
+
     out.push_str("## Specification & Acceptance Criteria\n\n");
     if card.spec.trim().is_empty() {
         out.push_str("(No additional specification provided.)\n\n");

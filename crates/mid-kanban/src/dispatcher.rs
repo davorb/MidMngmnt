@@ -8,6 +8,10 @@ use crate::model::{
     MAX_CONFLICT_RESOLUTION_ROUNDS, ReviewStage, SweepOutcome, TelemetryState,
     format_guardrail_duration,
 };
+use crate::planner::{
+    ApplyPlanOutcome, CardPlanPatch, PlanSpec, PlannerRunState, render_decompose_epic_prompt,
+    render_planner_prompt,
+};
 use crate::review::MergeReadiness;
 use crate::service::BoardService;
 use crate::verify::{VerificationReport, VerificationStepResult};
@@ -1294,6 +1298,18 @@ pub struct PreReviewDispatchOutcome {
     pub session: LaunchedSession,
 }
 
+/// Outcome of launching the board Planner / Epic Decomposer agent stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannerDispatchOutcome {
+    pub mode: String,
+    pub harness: String,
+    pub workdir: PathBuf,
+    pub prompt_file: PathBuf,
+    pub plan_file: PathBuf,
+    pub session: LaunchedSession,
+    pub run_state: PlannerRunState,
+}
+
 /// Outcome of an automated pre-human reviewer rejecting work and bouncing findings back
 /// to the primary coding agent (or escalating to human review after `max_rounds`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2128,6 +2144,363 @@ impl FactoryDispatcher {
         })
     }
 
+    /// Launch the Board Backlog Planner / Triage agent to inspect `TODO`, `IN_PROGRESS`, and
+    /// `IN_REVIEW` tickets, assign `depends_on` & `scope_hints`, prioritize `TODO`, and decompose
+    /// any epics/PRDs via `mid-factory board apply-plan`.
+    pub fn dispatch_planner(
+        &self,
+        target_card_ids: &[String],
+        harness_override: Option<&str>,
+    ) -> Result<PlannerDispatchOutcome, KanbanError> {
+        let now = now_epoch_secs();
+        self.ensure_no_live_planner_session(now)?;
+
+        let cards = self.service.list_cards(None)?;
+        let primary_repo = resolve_planner_repo(&cards, target_card_ids)?;
+        let planner_cfg = self.service.planner_config()?;
+        let harness_name = resolve_planner_harness(
+            harness_override,
+            planner_cfg.harness.as_deref(),
+            &self.service.config().default_harness,
+        );
+
+        let prompts_dir = self.service.config().prompts_dir();
+        std::fs::create_dir_all(&prompts_dir)?;
+        let plan_file = prompts_dir.join(format!("plan-{now}.json"));
+        let prompt_text = render_planner_prompt(
+            &self.service.config().host_id,
+            &self.service.config().state_dir,
+            &primary_repo,
+            &cards,
+            &planner_cfg,
+            target_card_ids,
+            &plan_file,
+        );
+        let prompt_file =
+            self.write_named_prompt_file(&format!("planner-{now}.md"), &prompt_text)?;
+
+        let target_ids: Vec<String> = if !target_card_ids.is_empty() {
+            target_card_ids.to_vec()
+        } else {
+            cards
+                .iter()
+                .filter(|c| c.status == CardStatus::Todo && !c.needs_human_attention)
+                .map(|c| c.id.clone())
+                .collect()
+        };
+
+        self.launch_planner_session(
+            "backlog",
+            &harness_name,
+            &primary_repo,
+            &prompt_file,
+            &prompt_text,
+            &plan_file,
+            target_ids,
+            now,
+        )
+    }
+
+    /// Promote `card_id` to a parent Epic (if not already) and dispatch the Epic / PRD Decomposer
+    /// agent to break it into a verifiable DAG of child cards with explicit `scope_hints`.
+    pub fn dispatch_decompose_epic(
+        &self,
+        card_id: &str,
+        harness_override: Option<&str>,
+    ) -> Result<PlannerDispatchOutcome, KanbanError> {
+        let now = now_epoch_secs();
+        self.ensure_no_live_planner_session(now)?;
+
+        let mut epic = self.service.get_card(card_id)?;
+        if !epic.is_epic {
+            epic = self.service.patch_card_plan(
+                card_id,
+                CardPlanPatch {
+                    is_epic: Some(true),
+                    ..CardPlanPatch::default()
+                },
+                &ActorKind::system("planner"),
+            )?;
+        }
+
+        let cards = self.service.list_cards(None)?;
+        let workdir = PathBuf::from(&epic.repo_path);
+        if !workdir.exists() {
+            return Err(KanbanError::Worktree(format!(
+                "epic repository path does not exist: {}",
+                workdir.display()
+            )));
+        }
+
+        let planner_cfg = self.service.planner_config()?;
+        let harness_name = resolve_planner_harness(
+            harness_override,
+            planner_cfg.harness.as_deref(),
+            &self.service.config().default_harness,
+        );
+
+        let prompts_dir = self.service.config().prompts_dir();
+        std::fs::create_dir_all(&prompts_dir)?;
+        let plan_file = prompts_dir.join(format!("plan-{}-{now}.json", epic.id));
+        let prompt_text = render_decompose_epic_prompt(
+            &self.service.config().host_id,
+            &self.service.config().state_dir,
+            &epic,
+            &cards,
+            &planner_cfg,
+            &plan_file,
+        );
+        let prompt_file = self.write_named_prompt_file(
+            &format!("decompose-{}-{now}.md", epic.id),
+            &prompt_text,
+        )?;
+
+        self.launch_planner_session(
+            &format!("decompose:{}", epic.id),
+            &harness_name,
+            &workdir,
+            &prompt_file,
+            &prompt_text,
+            &plan_file,
+            vec![epic.id.clone()],
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_planner_session(
+        &self,
+        mode: &str,
+        harness_name: &str,
+        workdir: &Path,
+        prompt_file: &Path,
+        prompt_text: &str,
+        plan_file: &Path,
+        target_card_ids: Vec<String>,
+        now: i64,
+    ) -> Result<PlannerDispatchOutcome, KanbanError> {
+        let synthetic = synthetic_planner_card(
+            &self.service.config().host_id,
+            workdir,
+            harness_name,
+            now,
+        );
+        let harness = self.resolve_harness(harness_name)?;
+        let mut cmd =
+            harness.build_start_command(&synthetic, workdir, prompt_file, prompt_text)?;
+        cmd.env.insert("MID_PLANNER_MODE".to_string(), mode.to_string());
+        cmd.env.insert(
+            "MID_PLAN_FILE".to_string(),
+            plan_file.to_string_lossy().to_string(),
+        );
+
+        let log_path = self
+            .service
+            .config()
+            .logs_dir()
+            .join(format!("planner-{now}.log"));
+        let session_name = format!("mid-planner-{}", self.service.config().host_id);
+        let launched = self
+            .launcher
+            .launch(&session_name, "planner", &cmd, &log_path)?;
+
+        let prev = self.service.planner_run_state().unwrap_or_default();
+        let run_state = PlannerRunState {
+            active: true,
+            session_id: launched.herdr_session_id.clone(),
+            mode: mode.to_string(),
+            target_card_ids,
+            started_at: Some(now),
+            last_completed_at: prev.last_completed_at,
+            last_summary: prev.last_summary,
+            last_error: None,
+        };
+        let saved = self.service.set_planner_run_state(&run_state)?;
+
+        Ok(PlannerDispatchOutcome {
+            mode: mode.to_string(),
+            harness: harness_name.to_string(),
+            workdir: workdir.to_path_buf(),
+            prompt_file: prompt_file.to_path_buf(),
+            plan_file: plan_file.to_path_buf(),
+            session: launched,
+            run_state: saved,
+        })
+    }
+
+    fn ensure_no_live_planner_session(&self, now: i64) -> Result<(), KanbanError> {
+        let mut state = self.service.planner_run_state()?;
+        if !state.active {
+            return Ok(());
+        }
+        if let Some(sid) = state
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && self
+                .launcher
+                .session_state_for_card(sid, "planner")
+                .is_ok_and(|st| st.is_live())
+        {
+            return Err(KanbanError::Validation(format!(
+                "planner agent is already running (mode={}, session={sid})",
+                state.mode
+            )));
+        }
+        state.active = false;
+        state.session_id = None;
+        state.last_error = Some("Previous planner session ended before completion".to_string());
+        let _ = self.service.store().set_planner_run_state(&state, now);
+        Ok(())
+    }
+
+    /// Atomically apply a `PlanSpec` (creating child cards, updating DAG/scopes/order) and close
+    /// the active planner session if we are not executing inside it.
+    pub fn apply_plan(
+        &self,
+        plan: &PlanSpec,
+        fallback_repo: Option<&str>,
+        actor: &ActorKind,
+    ) -> Result<ApplyPlanOutcome, KanbanError> {
+        let prev_sid = self
+            .service
+            .planner_run_state()
+            .ok()
+            .and_then(|st| st.session_id);
+        let outcome = self.service.apply_plan(plan, fallback_repo, actor)?;
+        if let Some(sid) = prev_sid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_current_process_inside_session(sid)
+        {
+            let _ = self.launcher.terminate_for_card(sid, "planner", false);
+        }
+        Ok(outcome)
+    }
+
+    /// Mark an active planner run completed without applying additional mutations (e.g. when the
+    /// planner used individual commands or found the backlog already well-organized).
+    pub fn complete_planner_run(
+        &self,
+        actor: &ActorKind,
+        summary: &str,
+    ) -> Result<PlannerRunState, KanbanError> {
+        let now = now_epoch_secs();
+        let mut state = self.service.planner_run_state()?;
+        let prev_sid = state.session_id.clone();
+        let clean_summary = {
+            let trimmed = summary.trim();
+            if trimmed.is_empty() {
+                format!("Planner run completed by {}", actor.as_db_string())
+            } else {
+                trimmed.to_string()
+            }
+        };
+        state.active = false;
+        state.session_id = None;
+        state.last_completed_at = Some(now);
+        state.last_summary = Some(clean_summary);
+        state.last_error = None;
+        let saved = self.service.store().set_planner_run_state(&state, now)?;
+        if let Some(sid) = prev_sid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_current_process_inside_session(sid)
+        {
+            let _ = self.launcher.terminate_for_card(sid, "planner", false);
+        }
+        Ok(saved)
+    }
+
+    /// Cancel an active planner run, terminating its session if still live.
+    pub fn cancel_planner_run(
+        &self,
+        actor: &ActorKind,
+        reason: &str,
+    ) -> Result<PlannerRunState, KanbanError> {
+        let now = now_epoch_secs();
+        let mut state = self.service.planner_run_state()?;
+        if let Some(sid) = state
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = self.launcher.terminate_for_card(sid, "planner", false);
+        }
+        let msg = {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() {
+                format!("Planner run cancelled by {}", actor.as_db_string())
+            } else {
+                trimmed.to_string()
+            }
+        };
+        state.active = false;
+        state.session_id = None;
+        state.last_error = Some(msg);
+        self.service.store().set_planner_run_state(&state, now)
+    }
+
+    /// Reconcile the live state of any active planner agent session.
+    /// Returns `Ok(true)` if the planner is currently alive and running, `Ok(false)` otherwise.
+    pub fn reconcile_planner_session(&self, now: i64) -> Result<bool, KanbanError> {
+        let mut state = self.service.planner_run_state()?;
+        if !state.active {
+            return Ok(false);
+        }
+        let Some(sid) = state
+            .session_id
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            state.active = false;
+            state.last_error = Some("Planner run had no session ID".to_string());
+            let _ = self.service.store().set_planner_run_state(&state, now);
+            return Ok(false);
+        };
+
+        match self.launcher.session_state_for_card(&sid, "planner") {
+            Ok(st) if st.is_live() => {
+                if !sid.starts_with("direct:") {
+                    let _ = self.launcher.ensure_visible_in_herdr_app(&sid, &[]);
+                }
+                Ok(true)
+            }
+            Ok(SessionState::Exited { code }) => {
+                state.active = false;
+                state.session_id = None;
+                state.last_error = Some(match code {
+                    Some(0) => {
+                        "Planner session exited (code 0) without calling apply-plan or planner-complete"
+                            .to_string()
+                    }
+                    Some(c) => format!("Planner session crashed with exit code {c}"),
+                    None => "Planner session terminated by signal before completing".to_string(),
+                });
+                let _ = self.service.store().set_planner_run_state(&state, now);
+                Ok(false)
+            }
+            Ok(SessionState::NotFound) => {
+                state.active = false;
+                state.session_id = None;
+                state.last_error =
+                    Some(format!("Planner session '{sid}' vanished before completing"));
+                let _ = self.service.store().set_planner_run_state(&state, now);
+                Ok(false)
+            }
+            Err(e) => {
+                tracing::debug!("reconcile_planner_session skipped '{sid}': {e}");
+                Ok(true)
+            }
+            Ok(_) => Ok(true),
+        }
+    }
+
     /// Record an automated pre-human reviewer PASS verdict, escalate the card to `IN_REVIEW`
     /// (`READY_FOR_HUMAN`), and close the reviewer's console session (leaving the primary
     /// agent's session intact).
@@ -2875,6 +3248,9 @@ impl FactoryDispatcher {
         let mut in_progress = self.service.list_cards(Some(CardStatus::InProgress))?;
         let sys = ActorKind::system("dispatcher");
 
+        // Reconcile any active planner/decomposer agent session so dead sessions never stall auto-plan.
+        let _ = self.reconcile_planner_session(now);
+
         // Auto-complete any IN_REVIEW card with a pending human approval (safety net if
         // `BoardService::submit_review` was called directly without `FactoryDispatcher`).
         if let Ok(in_review_cards) = self.service.list_cards(Some(CardStatus::InReview)) {
@@ -3508,6 +3884,106 @@ impl FactoryDispatcher {
         let path = dir.join(file_name);
         std::fs::write(&path, text)?;
         Ok(path)
+    }
+}
+
+fn resolve_planner_harness(
+    explicit_override: Option<&str>,
+    cfg_harness: Option<&str>,
+    default_harness: &str,
+) -> String {
+    explicit_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+        .or_else(|| {
+            cfg_harness
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+        })
+        .unwrap_or(default_harness)
+        .to_string()
+}
+
+fn resolve_planner_repo(
+    cards: &[Card],
+    target_card_ids: &[String],
+) -> Result<PathBuf, KanbanError> {
+    if !target_card_ids.is_empty() {
+        for tid in target_card_ids {
+            if let Some(c) = cards.iter().find(|c| &c.id == tid) {
+                let p = PathBuf::from(&c.repo_path);
+                if p.exists() {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    for c in cards.iter().filter(|c| c.status == CardStatus::Todo) {
+        let p = PathBuf::from(&c.repo_path);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    for c in cards {
+        let p = PathBuf::from(&c.repo_path);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    std::env::current_dir()
+        .map_err(|e| KanbanError::Worktree(format!("could not determine planner workdir: {e}")))
+}
+
+fn synthetic_planner_card(host_id: &str, workdir: &Path, harness: &str, now: i64) -> Card {
+    Card {
+        id: "planner".to_string(),
+        host_id: host_id.to_string(),
+        title: "Factory Backlog Planner".to_string(),
+        spec: String::new(),
+        repo_path: workdir.to_string_lossy().to_string(),
+        base_branch: "main".to_string(),
+        status: CardStatus::InProgress,
+        harness: harness.to_string(),
+        use_worktree: false,
+        worktree_path: None,
+        branch_name: None,
+        resource_profile: crate::model::ResourceProfile::default(),
+        herdr_session_id: None,
+        harness_session_id: None,
+        lease_owner: Some("planner".to_string()),
+        lease_expires_at: None,
+        heartbeat_at: None,
+        retry_count: 0,
+        max_retries: 0,
+        needs_human_attention: false,
+        is_blocked: false,
+        blocked_reason: None,
+        blocked_kind: None,
+        blocked_at: None,
+        guardrails: crate::model::GuardrailOverrides::default(),
+        telemetry: crate::model::CardTelemetry::default(),
+        guardrail_kind: None,
+        guardrail_reason: None,
+        sort_order: 0,
+        review_stage: ReviewStage::None,
+        reviewer_session_id: None,
+        pre_review_rounds: 0,
+        pre_review_summary: None,
+        pending_review_summary: None,
+        pending_review_diff_ref: None,
+        verification_commands: None,
+        pending_approval_actor: None,
+        pending_approval_note: None,
+        pending_approval_at: None,
+        conflict_resolution_rounds: 0,
+        is_epic: false,
+        parent_epic_id: None,
+        depends_on: Vec::new(),
+        scope_hints: Vec::new(),
+        branch_off_dep: false,
+        planned_at: None,
+        created_at: now,
+        updated_at: now,
     }
 }
 

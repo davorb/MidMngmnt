@@ -1203,6 +1203,12 @@ mod tests {
             pending_approval_note: None,
             pending_approval_at: None,
             conflict_resolution_rounds: 0,
+            is_epic: false,
+            parent_epic_id: None,
+            depends_on: Vec::new(),
+            scope_hints: Vec::new(),
+            branch_off_dep: false,
+            planned_at: None,
             created_at,
             updated_at,
         }

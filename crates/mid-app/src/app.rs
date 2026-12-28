@@ -23,10 +23,11 @@ use mid_core::{
     WorkerSimEventKind,
 };
 use mid_kanban::{
-    ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent, CardStatus,
-    DEFAULT_IDLE_BLOCK_GRACE, DispatchOutcome, FactoryConfig, FactoryDispatcher,
-    HerdrLauncherConfig, KanbanError, NewCardRequest, ReviewPreview, SessionLauncher,
-    VerificationConfig, VerificationReport, format_blocked_reason, now_epoch_secs,
+    ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent, CardPlanPatch,
+    CardStatus, DEFAULT_IDLE_BLOCK_GRACE, DispatchOutcome, FactoryConfig, FactoryDispatcher,
+    HerdrLauncherConfig, KanbanError, NewCardRequest, PlannerConfig, PlannerDispatchOutcome,
+    ReviewPreview, SessionLauncher, VerificationConfig, VerificationReport, format_blocked_reason,
+    has_unplanned_todo_cards, now_epoch_secs,
 };
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
@@ -319,6 +320,8 @@ struct KanbanBgMessage {
     auto_dispatched: Option<DispatchOutcome>,
     auto_dispatch_deferred: Option<String>,
     auto_dispatch_error: Option<String>,
+    auto_planned: Option<PlannerDispatchOutcome>,
+    auto_plan_error: Option<String>,
 }
 
 struct ReviewBgMessage {
@@ -1095,16 +1098,46 @@ impl MidMngmntCore {
             let mut auto_dispatched = None;
             let mut auto_dispatch_deferred = None;
             let mut auto_dispatch_error = None;
-            if try_auto_dispatch && host_connected && svc.auto_dispatch().unwrap_or(false) {
+            let mut auto_planned = None;
+            let mut auto_plan_error = None;
+
+            // Optional Auto-Plan gate: when enabled, automatically triage unplanned TODO cards
+            // before worker auto-dispatch claims them.
+            if try_auto_dispatch
+                && host_connected
+                && svc.planner_config().is_ok_and(|p| p.auto_plan)
+            {
+                let run_active = svc.planner_run_state().is_ok_and(|st| st.active);
+                let has_unplanned = svc
+                    .list_cards(None)
+                    .ok()
+                    .is_some_and(|cards| has_unplanned_todo_cards(&cards));
+                if !run_active && has_unplanned {
+                    match disp.dispatch_planner(&[], None) {
+                        Ok(outcome) => {
+                            auto_planned = Some(outcome);
+                        }
+                        Err(e) => {
+                            auto_plan_error = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+
+            if try_auto_dispatch
+                && host_connected
+                && auto_planned.is_none()
+                && svc.auto_dispatch().unwrap_or(false)
+            {
                 let max_wip = svc.max_wip().unwrap_or(svc.config().max_wip);
                 let should_attempt = svc.list_cards(None).ok().is_some_and(|cards| {
                     let active_wip = cards
                         .iter()
                         .filter(|c| c.status == CardStatus::InProgress)
                         .count();
-                    let has_eligible_todo = cards
-                        .iter()
-                        .any(|c| c.status == CardStatus::Todo && !c.needs_human_attention);
+                    let has_eligible_todo = cards.iter().any(|c| {
+                        c.status == CardStatus::Todo && !c.needs_human_attention && !c.is_epic
+                    });
                     active_wip < max_wip && has_eligible_todo
                 });
                 if should_attempt {
@@ -1114,7 +1147,8 @@ impl MidMngmntCore {
                             auto_dispatched = Some(outcome);
                         }
                         Err(KanbanError::NothingToClaim | KanbanError::WipLimitReached { .. }) => {}
-                        Err(KanbanError::ResourceGateDenied(reason)) => {
+                        Err(KanbanError::ResourceGateDenied(reason))
+                        | Err(KanbanError::SchedulingBlocked { reason, .. }) => {
                             auto_dispatch_deferred = Some(reason);
                         }
                         Err(e) => {
@@ -1143,6 +1177,8 @@ impl MidMngmntCore {
                 auto_dispatched,
                 auto_dispatch_deferred,
                 auto_dispatch_error,
+                auto_planned,
+                auto_plan_error,
             });
             flag.store(false, Ordering::Release);
         });
@@ -1210,6 +1246,8 @@ impl MidMngmntCore {
             self.kanban_ui.confirm_delete_card_id = None;
             self.kanban_ui.guardrails_modal_open = false;
             self.kanban_ui.gate_config_modal_open = false;
+            self.kanban_ui.planner_modal_open = false;
+            self.kanban_ui.plan_edit_card_id = None;
             self.kanban_ui.wip_edit_active = false;
             self.kanban_ui.wip_edit_just_opened = false;
             self.kanban_ui.active_drag = None;
@@ -1255,6 +1293,7 @@ impl MidMngmntCore {
         self.kanban_ui.create_modal_open = false;
         self.kanban_ui.guardrails_modal_open = false;
         self.kanban_ui.gate_config_modal_open = false;
+        self.kanban_ui.planner_modal_open = false;
         self.kanban_ui.confirm_delete_card_id = None;
         self.kanban_ui.review_surface_open = false;
         self.kanban_ui.wip_edit_active = false;
@@ -1500,6 +1539,27 @@ impl MidMngmntCore {
         while let Ok(msg) = self.kanban_bg_rx.try_recv() {
             let host_tag = msg.host_name.to_ascii_uppercase();
             let is_active = self.active_kanban_host().as_deref() == Some(msg.host_name.as_str());
+            if let Some(outcome) = msg.auto_planned {
+                if let Some(board) = self.kanban_boards.get_mut(&msg.host_name) {
+                    board.auto_dispatch_cooldown = 4.0;
+                }
+                self.kanban_status_feedback(
+                    format!(
+                        "[{host_tag}] AUTO-PLANNER DISPATCHED ({}) -> {:?}",
+                        outcome.harness, outcome.session.herdr_session_id
+                    ),
+                    false,
+                );
+            }
+            if let Some(err) = msg.auto_plan_error {
+                if let Some(board) = self.kanban_boards.get_mut(&msg.host_name) {
+                    board.auto_dispatch_cooldown = 10.0;
+                }
+                self.kanban_status_feedback(
+                    format!("[{host_tag}] Auto-planner failed: {err}"),
+                    true,
+                );
+            }
             if let Some(outcome) = msg.auto_dispatched {
                 if let Some(board) = self.kanban_boards.get_mut(&msg.host_name) {
                     board.auto_dispatch_cooldown = 0.0;
@@ -2106,6 +2166,27 @@ impl MidMngmntCore {
                 HudAction::KanbanEscalatePreReview(card_id) => {
                     self.kanban_escalate_pre_review(&card_id);
                 }
+                HudAction::KanbanPlanBoard => {
+                    self.kanban_plan_board();
+                }
+                HudAction::KanbanDecomposeEpic(card_id) => {
+                    self.kanban_decompose_epic(&card_id);
+                }
+                HudAction::KanbanSetAutoPlan(enabled) => {
+                    self.kanban_set_auto_plan(enabled);
+                }
+                HudAction::KanbanSavePlannerConfig(cfg) => {
+                    self.kanban_save_planner_config(cfg);
+                }
+                HudAction::KanbanCancelPlanner => {
+                    self.kanban_cancel_planner();
+                }
+                HudAction::KanbanPatchCardPlan { card_id, patch } => {
+                    self.kanban_patch_card_plan(&card_id, patch);
+                }
+                HudAction::KanbanCompleteEpic(card_id) => {
+                    self.kanban_complete_epic(&card_id);
+                }
                 HudAction::KanbanCreateCard(req) => {
                     self.kanban_create_card(req);
                 }
@@ -2480,6 +2561,148 @@ impl MidMngmntCore {
                 self.kanban_status_feedback(format!("CLAIMED {} -> IN_PROGRESS", card.id), false);
             }
             Err(e) => self.kanban_status_feedback(format!("Claim refused: {e}"), true),
+        }
+    }
+
+    fn kanban_plan_board(&mut self) {
+        let Some(disp) = self.active_kanban_dispatcher() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        match disp.dispatch_planner(&[], None) {
+            Ok(outcome) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "DISPATCHED PLANNER ({}) -> {:?}",
+                        outcome.harness, outcome.session.herdr_session_id
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Plan board failed: {e}"), true),
+        }
+    }
+
+    fn kanban_decompose_epic(&mut self, card_id: &str) {
+        let Some(disp) = self.active_kanban_dispatcher() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        match disp.dispatch_decompose_epic(card_id, None) {
+            Ok(outcome) => {
+                self.kanban_ui.plan_edit_card_id = None;
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "DECOMPOSING EPIC {} ({}) -> {:?}",
+                        card_id, outcome.harness, outcome.session.herdr_session_id
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Decompose epic failed: {e}"), true),
+        }
+    }
+
+    fn kanban_set_auto_plan(&mut self, enabled: bool) {
+        let Some(svc) = self.active_kanban_service() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        match svc.set_auto_plan(enabled) {
+            Ok(cfg) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "AUTO-PLAN {}",
+                        if cfg.auto_plan { "ENABLED" } else { "DISABLED" }
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Auto-plan update failed: {e}"), true),
+        }
+    }
+
+    fn kanban_save_planner_config(&mut self, cfg: PlannerConfig) {
+        let Some(svc) = self.active_kanban_service() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        match svc.set_planner_config(&cfg) {
+            Ok(saved) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "SAVED PLANNER CONFIG (auto_plan={}, harness={})",
+                        if saved.auto_plan { "ON" } else { "OFF" },
+                        saved.harness.as_deref().unwrap_or("inherit")
+                    ),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.kanban_status_feedback(format!("Save planner config failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_cancel_planner(&mut self) {
+        let Some(disp) = self.active_kanban_dispatcher() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match disp.cancel_planner_run(&actor, "Cancelled in Kanban UI") {
+            Ok(_) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback("CANCELLED ACTIVE PLANNER RUN", false);
+            }
+            Err(e) => self.kanban_status_feedback(format!("Cancel planner failed: {e}"), true),
+        }
+    }
+
+    fn kanban_patch_card_plan(&mut self, card_id: &str, patch: CardPlanPatch) {
+        let Some(svc) = self.active_kanban_service() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.patch_card_plan(card_id, patch, &actor) {
+            Ok(card) => {
+                self.kanban_ui.plan_edit_card_id = None;
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "UPDATED DAG/SCOPES FOR {} (deps={}, scopes={})",
+                        card.id,
+                        card.depends_on.len(),
+                        card.scope_hints.len()
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Update DAG/scopes failed: {e}"), true),
+        }
+    }
+
+    fn kanban_complete_epic(&mut self, card_id: &str) {
+        let Some(svc) = self.active_kanban_service() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.complete_epic(card_id, &actor, None) {
+            Ok(card) => {
+                self.kanban_ui.plan_edit_card_id = None;
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!("COMPLETED EPIC {} -> DONE (by {})", card.id, actor),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Complete epic failed: {e}"), true),
         }
     }
 
@@ -6727,6 +6950,12 @@ mod tests {
                         max_retries: Some(2),
                         guardrails: Default::default(),
                         verification_commands: None,
+                        is_epic: false,
+                        parent_epic_id: None,
+                        depends_on: Vec::new(),
+                        scope_hints: Vec::new(),
+                        branch_off_dep: false,
+                        mark_planned: false,
                     },
                     &ActorKind::human("tester"),
                 )
@@ -6750,6 +6979,12 @@ mod tests {
                         max_retries: Some(1),
                         guardrails: Default::default(),
                         verification_commands: None,
+                        is_epic: false,
+                        parent_epic_id: None,
+                        depends_on: Vec::new(),
+                        scope_hints: Vec::new(),
+                        branch_off_dep: false,
+                        mark_planned: false,
                     },
                     &ActorKind::human("tester"),
                 )
@@ -8129,5 +8364,141 @@ mod tests {
         core.close_kanban_board();
         let (mut d_3d, _) = core.run_egui_frame(1280, 720, 1.0);
         d_3d.clear();
+    }
+
+    #[test]
+    fn kanban_planner_dag_epics_and_auto_plan_ui_end_to_end() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("mid-app-kanban-planner-{nanos}"));
+        let repo = tmp_root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let state_dir = tmp_root.join("state");
+
+        let mut fcfg = FactoryConfig::for_dir(&state_dir, "ui-planner-host");
+        fcfg.max_wip = 3;
+        fcfg.verification.require_clean_worktree = false;
+        fcfg.default_harness = "mock".into();
+        let svc = Arc::new(
+            BoardService::with_probe(fcfg, Arc::new(mid_kanban::StaticResourceProbe::healthy()))
+                .unwrap(),
+        );
+        let disp = Arc::new(FactoryDispatcher::new(
+            Arc::clone(&svc),
+            Arc::new(mid_kanban::DirectProcessLauncher::new()),
+        ));
+
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(state_dir.clone());
+        let mut core = MidMngmntCore::new(cfg);
+        core.allow_kanban_auto_dispatch = false;
+        let active_host = core.active_kanban_host().unwrap();
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), Arc::clone(&disp));
+        core.open_kanban_board(false);
+
+        // 1. Toggle AUTO-PLAN via HudAction & save custom planner config.
+        core.handle_hud_actions(vec![HudAction::KanbanSavePlannerConfig(PlannerConfig {
+            auto_plan: true,
+            harness: Some("mock".into()),
+            instructions: "Keep tasks small".into(),
+        })]);
+        assert!(core.active_kanban_snapshot().unwrap().planner.auto_plan);
+
+        // 2. Create an Epic and two scoped child cards with a dependency edge.
+        let mut epic_req = NewCardRequest::new(
+            "UI Epic PRD",
+            "Ship planner workspace",
+            repo.to_string_lossy(),
+        );
+        epic_req.is_epic = true;
+        epic_req.use_worktree = Some(false);
+        core.handle_hud_actions(vec![HudAction::KanbanCreateCard(epic_req)]);
+        let epic_id = svc.list_cards(None).unwrap()[0].id.clone();
+
+        let mut c1_req = NewCardRequest::new("Subtask 1", "Core", repo.to_string_lossy());
+        c1_req.parent_epic_id = Some(epic_id.clone());
+        c1_req.scope_hints = vec!["crates/mid-kanban/src/planner.rs".into()];
+        c1_req.use_worktree = Some(false);
+        c1_req.mark_planned = true;
+        core.handle_hud_actions(vec![HudAction::KanbanCreateCard(c1_req)]);
+        let c1_id = svc
+            .list_cards(None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.title == "Subtask 1")
+            .unwrap()
+            .id;
+
+        let mut c2_req = NewCardRequest::new("Subtask 2", "UI", repo.to_string_lossy());
+        c2_req.parent_epic_id = Some(epic_id.clone());
+        c2_req.depends_on = vec![c1_id.clone()];
+        c2_req.scope_hints = vec!["crates/mid-app/src/kanban_view.rs".into()];
+        c2_req.use_worktree = Some(false);
+        c2_req.mark_planned = true;
+        core.handle_hud_actions(vec![HudAction::KanbanCreateCard(c2_req)]);
+        let c2_id = svc
+            .list_cards(None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.title == "Subtask 2")
+            .unwrap()
+            .id;
+
+        // 3. Patch DAG/scope via HudAction and render the Kanban workspace with epic + child selected
+        //    and planner modal open to ensure zero egui layout panics.
+        core.handle_hud_actions(vec![HudAction::KanbanPatchCardPlan {
+            card_id: c2_id.clone(),
+            patch: CardPlanPatch {
+                scope_hints: Some(vec!["crates/mid-app/src/".into()]),
+                branch_off_dep: Some(true),
+                mark_planned: true,
+                ..Default::default()
+            },
+        }]);
+        assert!(svc.get_card(&c2_id).unwrap().branch_off_dep);
+
+        core.kanban_ui.selected_card_id = Some(epic_id.clone());
+        let (mut d1, _) = core.run_egui_frame(1440, 900, 1.0);
+        d1.clear();
+
+        core.kanban_ui.selected_card_id = Some(c2_id.clone());
+        core.kanban_ui.planner_modal_open = true;
+        let (mut d2, _) = core.run_egui_frame(1440, 900, 1.0);
+        d2.clear();
+        core.kanban_ui.planner_modal_open = false;
+
+        // 4. Dispatch planner via HudAction and verify active run state + cancel.
+        core.handle_hud_actions(vec![HudAction::KanbanPlanBoard]);
+        assert!(
+            core.active_kanban_snapshot()
+                .unwrap()
+                .planner_run
+                .started_at
+                .is_some()
+        );
+        core.handle_hud_actions(vec![HudAction::KanbanCancelPlanner]);
+        assert!(
+            !core
+                .active_kanban_snapshot()
+                .unwrap()
+                .planner_run
+                .active
+        );
+
+        // 5. Complete children and close epic via HudAction::KanbanCompleteEpic.
+        let worker = ActorKind::agent("w1");
+        let human = ActorKind::human("davor");
+        svc.claim_card(&c1_id, "w1", &worker).unwrap();
+        svc.submit_review(&c1_id, &worker, "ok", None).unwrap();
+        svc.approve(&c1_id, &human, None).unwrap();
+        svc.claim_card(&c2_id, "w1", &worker).unwrap();
+        svc.submit_review(&c2_id, &worker, "ok", None).unwrap();
+        svc.approve(&c2_id, &human, None).unwrap();
+
+        core.handle_hud_actions(vec![HudAction::KanbanCompleteEpic(epic_id.clone())]);
+        assert_eq!(svc.get_card(&epic_id).unwrap().status, CardStatus::Done);
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
