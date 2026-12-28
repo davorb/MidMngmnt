@@ -70,6 +70,7 @@ pub enum HudAction {
         card_id: String,
         target_index: usize,
     },
+    KanbanDeleteCard(String),
     KanbanClaimCard(String),
     KanbanApproveCard {
         card_id: String,

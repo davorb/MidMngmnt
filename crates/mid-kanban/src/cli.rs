@@ -52,7 +52,7 @@ pub struct FactoryArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum FactoryCommand {
-    /// Kanban board operations (create, list, claim, heartbeat, block, unblock, review, fail, approve, reject, dispatch, sweep, watch, status, events, cleanup-worktree).
+    /// Kanban board operations (create, delete, list, claim, heartbeat, block, unblock, review, fail, approve, reject, dispatch, sweep, watch, status, events, cleanup-worktree).
     Board {
         #[command(subcommand)]
         command: BoardCommand,
@@ -327,6 +327,15 @@ pub enum BoardCommand {
         /// 0-based target position within the card's status column (0 = top / highest priority).
         #[arg(long)]
         index: usize,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Permanently delete a card from TODO (human-only).
+    Delete {
+        card_id: String,
         #[arg(long)]
         actor: Option<String>,
         #[arg(long)]
@@ -1101,6 +1110,23 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     card.id,
                     card.status,
                     card.sort_order + 1
+                ))
+            }
+        }
+
+        BoardCommand::Delete {
+            card_id,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let deleted = service.delete_card(&card_id, &actor)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&deleted)?)
+            } else {
+                Ok(format!(
+                    "Deleted {} [{}] \"{}\" by {}",
+                    deleted.id, deleted.status, deleted.title, actor
                 ))
             }
         }
