@@ -48,6 +48,9 @@ pub struct HarnessPerformance {
     pub avg_retries: f64,
     pub first_pass_pct: Option<f64>,
     pub block_incidents: usize,
+    pub active_secs: u64,
+    pub idle_secs: u64,
+    pub guardrail_trips: usize,
 }
 
 /// Compact row for recently completed Kanban deliverables.
@@ -58,6 +61,9 @@ pub struct CompletedCardRow {
     pub harness: String,
     pub cycle_secs: Option<f64>,
     pub lead_secs: Option<f64>,
+    pub active_secs: u64,
+    pub idle_secs: u64,
+    pub cost_usd: Option<f64>,
     pub retries: u32,
     pub completed_at: i64,
     pub first_pass: bool,
@@ -97,6 +103,14 @@ pub struct TicketAnalytics {
     pub total_failures: usize,
     pub total_lease_expirations: usize,
     pub total_block_incidents: usize,
+    pub total_guardrail_trips: usize,
+    pub guardrail_trips_by_kind: Vec<(String, usize)>,
+    pub total_active_secs: u64,
+    pub total_idle_secs: u64,
+    pub total_blocked_secs: u64,
+    pub active_ratio_pct: Option<f64>,
+    pub total_tokens: Option<u64>,
+    pub total_cost_usd: Option<f64>,
     pub total_retries: u32,
     pub avg_retries_per_done: f64,
     pub factory_merges_today: usize,
@@ -282,7 +296,12 @@ pub fn compute_cfo_report(
     let mut decomp_exec_samples: Vec<f64> = Vec::new();
     let mut decomp_review_samples: Vec<f64> = Vec::new();
     let mut block_kind_counts: HashMap<String, usize> = HashMap::new();
+    let mut guardrail_kind_counts: HashMap<String, usize> = HashMap::new();
     let mut factory_target_commits: HashSet<String> = HashSet::new();
+    let mut sum_tokens: u64 = 0;
+    let mut any_tokens = false;
+    let mut sum_cost_usd: f64 = 0.0;
+    let mut any_cost = false;
 
     #[derive(Default)]
     struct HarnessAccum {
@@ -295,6 +314,9 @@ pub fn compute_cfo_report(
         approved_count: usize,
         first_pass_count: usize,
         block_incidents: usize,
+        active_secs: u64,
+        idle_secs: u64,
+        guardrail_trips: usize,
     }
     let mut harness_map: BTreeMap<String, HarnessAccum> = BTreeMap::new();
     let mut approved_total = 0usize;
@@ -318,6 +340,25 @@ pub fn compute_cfo_report(
             tickets.needs_attention += 1;
         }
         tickets.total_retries = tickets.total_retries.saturating_add(card.retry_count);
+        tickets.total_active_secs = tickets
+            .total_active_secs
+            .saturating_add(card.telemetry.active_secs);
+        tickets.total_idle_secs = tickets
+            .total_idle_secs
+            .saturating_add(card.telemetry.idle_secs);
+        tickets.total_blocked_secs = tickets
+            .total_blocked_secs
+            .saturating_add(card.telemetry.blocked_secs);
+        if let Some(tok) = card.telemetry.total_tokens() {
+            sum_tokens = sum_tokens.saturating_add(tok);
+            any_tokens = true;
+        }
+        if let Some(cost) = card.telemetry.cost_usd
+            && cost.is_finite()
+        {
+            sum_cost_usd += cost;
+            any_cost = true;
+        }
 
         if card.created_at >= start_of_today {
             tickets.created_today += 1;
@@ -332,6 +373,11 @@ pub fn compute_cfo_report(
 
         let h_entry = harness_map.entry(card.harness.clone()).or_default();
         h_entry.total += 1;
+        h_entry.active_secs = h_entry.active_secs.saturating_add(card.telemetry.active_secs);
+        h_entry.idle_secs = h_entry
+            .idle_secs
+            .saturating_add(card.telemetry.idle_secs)
+            .saturating_add(card.telemetry.blocked_secs);
         match card.status {
             CardStatus::Done => {
                 h_entry.done += 1;
@@ -382,6 +428,13 @@ pub fn compute_cfo_report(
                     let kind = parse_event_field(&ev.payload_json, "kind")
                         .unwrap_or_else(|| "blocked".to_string());
                     *block_kind_counts.entry(kind).or_insert(0) += 1;
+                }
+                "guardrail_tripped" => {
+                    tickets.total_guardrail_trips += 1;
+                    h_entry.guardrail_trips += 1;
+                    let kind = parse_event_field(&ev.payload_json, "guardrail")
+                        .unwrap_or_else(|| "guardrail".to_string());
+                    *guardrail_kind_counts.entry(kind).or_insert(0) += 1;
                 }
                 "branch_merged" => {
                     tickets.factory_merges_total += 1;
@@ -478,6 +531,12 @@ pub fn compute_cfo_report(
                 harness: card.harness.clone(),
                 cycle_secs,
                 lead_secs,
+                active_secs: card.telemetry.active_secs,
+                idle_secs: card
+                    .telemetry
+                    .idle_secs
+                    .saturating_add(card.telemetry.blocked_secs),
+                cost_usd: card.telemetry.cost_usd,
                 retries: card.retry_count,
                 completed_at: done_ts,
                 first_pass,
@@ -523,6 +582,23 @@ pub fn compute_cfo_report(
     blocked_by_kind.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     tickets.blocked_by_kind = blocked_by_kind;
 
+    let mut guardrail_trips_by_kind: Vec<(String, usize)> =
+        guardrail_kind_counts.into_iter().collect();
+    guardrail_trips_by_kind.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    tickets.guardrail_trips_by_kind = guardrail_trips_by_kind;
+
+    let tracked_total = tickets
+        .total_active_secs
+        .saturating_add(tickets.total_idle_secs)
+        .saturating_add(tickets.total_blocked_secs);
+    tickets.active_ratio_pct = if tracked_total > 0 {
+        Some((tickets.total_active_secs as f64 / tracked_total as f64) * 100.0)
+    } else {
+        None
+    };
+    tickets.total_tokens = any_tokens.then_some(sum_tokens);
+    tickets.total_cost_usd = any_cost.then_some(sum_cost_usd);
+
     let mut harness_stats: Vec<HarnessPerformance> = harness_map
         .into_iter()
         .map(|(harness, acc)| HarnessPerformance {
@@ -543,6 +619,9 @@ pub fn compute_cfo_report(
                 None
             },
             block_incidents: acc.block_incidents,
+            active_secs: acc.active_secs,
+            idle_secs: acc.idle_secs,
+            guardrail_trips: acc.guardrail_trips,
         })
         .collect();
     harness_stats.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.harness.cmp(&b.harness)));
@@ -705,8 +784,23 @@ fn generate_executive_insights(
         });
     }
 
-    // 2. Bottleneck detection: Human Review Queue vs Active Blocks vs Attention Flags
-    if tickets.blocked > 0 || tickets.needs_attention > 0 {
+    // 2. Guardrail trips & bottleneck detection
+    if tickets.total_guardrail_trips > 0 {
+        let top_guard = tickets
+            .guardrail_trips_by_kind
+            .first()
+            .map(|(k, _)| format!(" (top: {k})"))
+            .unwrap_or_default();
+        out.push(ExecutiveInsight {
+            tone: InsightTone::Alert,
+            tag: "GUARDRAIL".to_string(),
+            message: format!(
+                "{} guardrail trip{} paused runaway/capped work{top_guard} with zero auto-retry. Inspect flagged cards before requeuing.",
+                tickets.total_guardrail_trips,
+                plural_s(tickets.total_guardrail_trips),
+            ),
+        });
+    } else if tickets.blocked > 0 || tickets.needs_attention > 0 {
         out.push(ExecutiveInsight {
             tone: InsightTone::Alert,
             tag: "BOTTLENECK".to_string(),
@@ -1093,6 +1187,10 @@ mod tests {
             blocked_reason: None,
             blocked_kind: None,
             blocked_at: None,
+            guardrails: mid_kanban::GuardrailOverrides::default(),
+            telemetry: mid_kanban::CardTelemetry::default(),
+            guardrail_kind: None,
+            guardrail_reason: None,
             created_at,
             updated_at,
         }
@@ -1216,5 +1314,57 @@ mod tests {
         assert_eq!(report.daily_series.last().unwrap().tickets_done, 1);
         assert_eq!(report.daily_series.last().unwrap().commits_merged, 1);
         assert!(!report.executive_insights.is_empty());
+    }
+
+    #[test]
+    fn compute_cfo_report_aggregates_guardrail_trips_and_duration_cost_telemetry() {
+        let now = 1_798_464_000i64;
+        let mut c1 = make_card("c1", CardStatus::Done, "agy", now - 2_000, now - 200, 0);
+        c1.telemetry.active_secs = 420;
+        c1.telemetry.idle_secs = 180;
+        c1.telemetry.input_tokens = Some(10_000);
+        c1.telemetry.output_tokens = Some(2_500);
+        c1.telemetry.cost_usd = Some(0.42);
+
+        let mut c2 = make_card("c2", CardStatus::Todo, "agy", now - 3_000, now - 100, 0);
+        c2.needs_human_attention = true;
+        c2.guardrail_kind = Some("max_runtime".into());
+        c2.telemetry.active_secs = 3_600;
+        c2.telemetry.blocked_secs = 120;
+
+        let events = vec![
+            make_event(1, "c1", "card_claimed", "{}", now - 1_500),
+            make_event(2, "c1", "approved", "{}", now - 200),
+            make_event(
+                3,
+                "c2",
+                "guardrail_tripped",
+                r#"{"guardrail":"max_runtime","auto_retry":false}"#,
+                now - 100,
+            ),
+        ];
+
+        let report = compute_cfo_report("alkonost", &[c1, c2], &events, &[], &[], now);
+        assert_eq!(report.tickets.total_guardrail_trips, 1);
+        assert_eq!(
+            report.tickets.guardrail_trips_by_kind,
+            vec![("max_runtime".to_string(), 1)]
+        );
+        assert_eq!(report.tickets.total_active_secs, 4_020);
+        assert_eq!(report.tickets.total_idle_secs, 180);
+        assert_eq!(report.tickets.total_blocked_secs, 120);
+        assert_eq!(report.tickets.total_tokens, Some(12_500));
+        assert!((report.tickets.total_cost_usd.unwrap() - 0.42).abs() < 1e-6);
+        assert_eq!(report.tickets.harness_stats[0].guardrail_trips, 1);
+        assert_eq!(report.tickets.harness_stats[0].active_secs, 4_020);
+        assert_eq!(report.tickets.recent_completed[0].active_secs, 420);
+        assert_eq!(report.tickets.recent_completed[0].idle_secs, 180);
+        assert_eq!(report.tickets.recent_completed[0].cost_usd, Some(0.42));
+        assert!(
+            report
+                .executive_insights
+                .iter()
+                .any(|i| i.tag == "GUARDRAIL" && i.tone == InsightTone::Alert)
+        );
     }
 }

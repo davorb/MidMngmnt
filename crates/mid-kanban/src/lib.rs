@@ -15,7 +15,7 @@ pub use dispatcher::{
     DirectProcessLauncher, DispatchOutcome, FactoryDispatcher, HERDR_SPACE_LABEL,
     HerdrLauncherConfig, HerdrSessionLauncher, LaunchedSession, MID_HERDR_ENROLLED_LABEL,
     MonitorHandle, ReconcileOutcome, SessionLauncher, SessionState, classify_herdr_terminal_get,
-    classify_herdr_terminal_get_for_card, format_blocked_reason,
+    classify_herdr_terminal_get_for_card, evaluate_guardrails, format_blocked_reason,
     resolve_herdr_space_id_from_snapshot,
 };
 pub use harness::{
@@ -23,8 +23,10 @@ pub use harness::{
     agy_trust_settings_json, default_harnesses, render_card_prompt,
 };
 pub use model::{
-    ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, KanbanError, KanbanSummary,
-    NewCardRequest, PragmaStatus, ResourceProfile, SweepOutcome, UpdateCardRequest,
+    ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, CardTelemetry, DEFAULT_MAX_RUNTIME_SECS,
+    GuardrailKind, GuardrailOverrides, GuardrailPolicy, GuardrailTrip, KanbanError, KanbanSummary,
+    NewCardRequest, PragmaStatus, ResourceProfile, SweepOutcome, TelemetryState, UpdateCardRequest,
+    format_guardrail_duration,
 };
 pub use resources::{
     GateDecision, ResourceProbe, ResourceSnapshot, StaticResourceProbe, SystemResourceProbe,

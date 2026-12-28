@@ -725,6 +725,10 @@ fn harness_presets_and_herdr_structured_params() {
         blocked_reason: None,
         blocked_kind: None,
         blocked_at: None,
+        guardrails: mid_kanban::GuardrailOverrides::default(),
+        telemetry: mid_kanban::CardTelemetry::default(),
+        guardrail_kind: None,
+        guardrail_reason: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -3012,5 +3016,424 @@ fn cli_board_watch_once_reports_reconcile_and_sweep_json() {
     let val: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert!(val["reconciled"]["heartbeated"].is_array());
     assert!(val["reconciled"]["leases_recovered"].is_array());
+    assert!(val["reconciled"]["guardrail_tripped"].is_array());
     assert!(val["swept"].is_array());
+}
+
+#[test]
+fn guardrails_active_runtime_stops_runaway_with_zero_auto_retry_while_idle_stays_safe() {
+    let tmp = TempDir::new("guardrail-runtime-vs-idle");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.max_runtime_secs = Some(60);
+    cfg.max_idle_secs = None; // Default: idle/blocked agents stay alive indefinitely!
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new(
+        "Long Waiting Then Runaway",
+        "Tests active vs idle guardrail separation",
+        repo.to_string_lossy(),
+    );
+    req.use_worktree = Some(false);
+    req.harness = Some("mock".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "worker-g1").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+    let t0 = out.card.telemetry.last_state_at.unwrap();
+
+    // 1. Run actively for 30s -> below 60s cap, stays IN_PROGRESS.
+    let rec1 = dispatcher
+        .reconcile_active_sessions_at(t0 + 30, Duration::from_millis(5))
+        .unwrap();
+    assert!(rec1.guardrail_tripped.is_empty());
+    let c1 = svc.get_card(&card.id).unwrap();
+    assert_eq!(c1.status, CardStatus::InProgress);
+    assert_eq!(c1.telemetry.active_secs, 30);
+    assert_eq!(c1.telemetry.run_active_secs, 30);
+
+    // 2. Session goes Idle and sits idle for 600s (10x the active runtime cap!).
+    //    Because max_idle_secs is None and idle time does NOT count toward max_runtime_secs,
+    //    the idle agent MUST stay alive and NOT trip or auto-retry.
+    launcher.set_state(
+        &sid,
+        SessionState::Idle {
+            turn: 2,
+            reason: Some("Waiting on user".into()),
+        },
+    );
+    let rec_idle_enter = dispatcher
+        .reconcile_active_sessions_at(t0 + 30, Duration::from_millis(5))
+        .unwrap();
+    assert!(rec_idle_enter.guardrail_tripped.is_empty());
+    let rec_idle_long = dispatcher
+        .reconcile_active_sessions_at(t0 + 630, Duration::from_millis(5))
+        .unwrap();
+    assert!(rec_idle_long.guardrail_tripped.is_empty());
+    let c_idle = svc.get_card(&card.id).unwrap();
+    assert_eq!(c_idle.status, CardStatus::InProgress);
+    assert_eq!(c_idle.telemetry.active_secs, 30);
+    assert_eq!(c_idle.telemetry.idle_secs, 600);
+    assert_eq!(c_idle.telemetry.run_idle_secs, 600);
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Idle {
+        turn: 2,
+        reason: Some("Waiting on user".into()),
+    });
+
+    // 3. Session transitions to Blocked for 200s -> still never trips max_runtime_secs.
+    launcher.set_state(
+        &sid,
+        SessionState::Blocked {
+            kind: Some("permission".into()),
+            reason: Some("Need approval".into()),
+        },
+    );
+    let _ = dispatcher
+        .reconcile_active_sessions_at(t0 + 630, Duration::from_millis(5))
+        .unwrap();
+    let rec_blk = dispatcher
+        .reconcile_active_sessions_at(t0 + 830, Duration::from_millis(5))
+        .unwrap();
+    assert!(rec_blk.guardrail_tripped.is_empty());
+    let c_blk = svc.get_card(&card.id).unwrap();
+    assert_eq!(c_blk.telemetry.blocked_secs, 200);
+    assert_eq!(c_blk.telemetry.run_idle_secs, 800);
+
+    // 4. Session resumes Running -> run_idle_secs resets to 0; 30s later total active = 60s -> TRIPS!
+    launcher.set_state(&sid, SessionState::Running);
+    let _ = dispatcher
+        .reconcile_active_sessions_at(t0 + 830, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(svc.get_card(&card.id).unwrap().telemetry.run_idle_secs, 0);
+
+    let rec_trip = dispatcher
+        .reconcile_active_sessions_at(t0 + 860, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(rec_trip.guardrail_tripped, vec![card.id.clone()]);
+    assert!(rec_trip.heartbeated.is_empty());
+
+    // Verify zero auto-retry, session terminated, human attention required, WIP freed!
+    let tripped = svc.get_card(&card.id).unwrap();
+    assert_eq!(tripped.status, CardStatus::Todo);
+    assert!(tripped.needs_human_attention);
+    assert_eq!(tripped.retry_count, 0, "guardrail trip must NEVER auto-retry");
+    assert_eq!(tripped.lease_owner, None);
+    assert_eq!(tripped.herdr_session_id, None);
+    assert_eq!(tripped.guardrail_kind.as_deref(), Some("max_runtime"));
+    assert!(tripped.guardrail_reason.is_some());
+    assert_eq!(tripped.telemetry.active_secs, 60);
+    assert_eq!(tripped.telemetry.idle_secs, 600);
+    assert_eq!(tripped.telemetry.blocked_secs, 200);
+    assert!(!launcher.session_state(&sid).unwrap().is_live());
+
+    // Auto-claim must refuse the guardrail-paused card.
+    assert!(matches!(
+        svc.claim_next("worker-2", &ActorKind::agent("worker-2")),
+        Err(KanbanError::NothingToClaim)
+    ));
+
+    // Verify typed audit event.
+    let evs = svc.list_card_events(&card.id).unwrap();
+    let g_ev = evs
+        .iter()
+        .find(|e| e.event_type == "guardrail_tripped")
+        .expect("guardrail_tripped event must be recorded");
+    let payload: serde_json::Value = serde_json::from_str(&g_ev.payload_json).unwrap();
+    assert_eq!(payload["guardrail"], "max_runtime");
+    assert_eq!(payload["auto_retry"], false);
+    assert_eq!(payload["active_secs"], 60);
+    assert_eq!(payload["idle_secs"], 600);
+    assert_eq!(payload["blocked_secs"], 200);
+
+    // Human clears attention & requeues: current-run counters reset, cumulative telemetry preserved!
+    let requeued = svc
+        .clear_attention_and_requeue(&card.id, &ActorKind::human("davor"), Some("Increased scope"))
+        .unwrap();
+    assert!(!requeued.needs_human_attention);
+    assert_eq!(requeued.guardrail_kind, None);
+    assert_eq!(requeued.telemetry.run_active_secs, 0);
+    assert_eq!(requeued.telemetry.active_secs, 60);
+    assert_eq!(requeued.telemetry.idle_secs, 600);
+    assert_eq!(requeued.telemetry.blocked_secs, 200);
+}
+
+#[test]
+fn guardrails_optional_max_idle_per_card_overrides_and_usage_budget_hooks() {
+    let tmp = TempDir::new("guardrail-overrides-usage");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.max_wip = 4;
+    cfg.max_runtime_secs = Some(60);
+    cfg.max_idle_secs = None;
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    // Card A: explicit max_runtime_secs = Some(0) disables the board's 60s active runtime cap.
+    let mut req_a = NewCardRequest::new("Unlimited Runtime Card", "Override to 0", repo.to_string_lossy());
+    req_a.use_worktree = Some(false);
+    req_a.harness = Some("mock".into());
+    req_a.guardrails.max_runtime_secs = Some(0);
+    let card_a = svc.create_card(req_a, &ActorKind::human("davor")).unwrap();
+    let out_a = dispatcher.dispatch_card(&card_a.id, "w-a").unwrap();
+
+    // Card B: per-card opt-in max_idle_secs = Some(120).
+    let mut req_b = NewCardRequest::new("Idle Capped Card", "Opt-in idle cap", repo.to_string_lossy());
+    req_b.use_worktree = Some(false);
+    req_b.harness = Some("mock".into());
+    req_b.guardrails.max_idle_secs = Some(120);
+    let card_b = svc.create_card(req_b, &ActorKind::human("davor")).unwrap();
+    let out_b = dispatcher.dispatch_card(&card_b.id, "w-b").unwrap();
+    let sid_b = out_b.session.herdr_session_id.clone().unwrap();
+    launcher.set_state(
+        &sid_b,
+        SessionState::Idle {
+            turn: 1,
+            reason: None,
+        },
+    );
+
+    // Card C: per-card max_cost_usd = Some(1.50) using future-ready usage hook.
+    let mut req_c = NewCardRequest::new("Budget Capped Card", "Cost cap hook", repo.to_string_lossy());
+    req_c.use_worktree = Some(false);
+    req_c.harness = Some("mock".into());
+    req_c.guardrails.max_cost_usd = Some(1.50);
+    let card_c = svc.create_card(req_c, &ActorKind::human("davor")).unwrap();
+    let out_c = dispatcher.dispatch_card(&card_c.id, "w-c").unwrap();
+    let sid_c = out_c.session.herdr_session_id.clone().unwrap();
+
+    let t0 = out_a
+        .card
+        .telemetry
+        .last_state_at
+        .unwrap()
+        .max(out_b.card.telemetry.last_state_at.unwrap())
+        .max(out_c.card.telemetry.last_state_at.unwrap());
+
+    // Record partial usage below cap ($0.75) then push over cap ($0.85 -> $1.60 total).
+    svc.record_usage(&card_c.id, &ActorKind::agent("telemetry"), Some(5000), Some(1200), Some(0.75))
+        .unwrap();
+    svc.record_usage(&card_c.id, &ActorKind::agent("telemetry"), Some(4000), Some(1800), Some(0.85))
+        .unwrap();
+
+    // First reconcile at t0: Card C ($1.60 >= $1.50) trips `max_cost` IMMEDIATELY!
+    let rec0 = dispatcher
+        .reconcile_active_sessions_at(t0, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(rec0.guardrail_tripped, vec![card_c.id.clone()]);
+
+    // Advance 150s:
+    // - Card A (max_runtime_secs=0 override) must survive!
+    // - Card B (Idle for 150s >= 120s) must trip `max_idle`!
+    let rec = dispatcher
+        .reconcile_active_sessions_at(t0 + 150, Duration::from_millis(5))
+        .unwrap();
+
+    assert!(!rec.guardrail_tripped.contains(&card_a.id));
+    assert_eq!(rec.guardrail_tripped, vec![card_b.id.clone()]);
+
+    let after_a = svc.get_card(&card_a.id).unwrap();
+    assert_eq!(after_a.status, CardStatus::InProgress);
+    assert_eq!(after_a.telemetry.active_secs, 150);
+
+    let after_b = svc.get_card(&card_b.id).unwrap();
+    assert_eq!(after_b.status, CardStatus::Todo);
+    assert!(after_b.needs_human_attention);
+    assert_eq!(after_b.retry_count, 0);
+    assert_eq!(after_b.guardrail_kind.as_deref(), Some("max_idle"));
+    assert!(!launcher.session_state(&sid_b).unwrap().is_live());
+
+    let after_c = svc.get_card(&card_c.id).unwrap();
+    assert_eq!(after_c.status, CardStatus::Todo);
+    assert!(after_c.needs_human_attention);
+    assert_eq!(after_c.retry_count, 0);
+    assert_eq!(after_c.guardrail_kind.as_deref(), Some("max_cost"));
+    assert_eq!(after_c.telemetry.total_tokens(), Some(12_000));
+    assert!((after_c.telemetry.cost_usd.unwrap() - 1.60).abs() < 1e-6);
+    assert!(!launcher.session_state(&sid_c).unwrap().is_live());
+}
+
+#[test]
+fn monitor_loop_enforces_active_runtime_guardrail_and_terminates_direct_process() {
+    let tmp = TempDir::new("monitor-guardrail-direct");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.max_runtime_secs = Some(2);
+    cfg.harnesses.insert(
+        "sleeper".into(),
+        HarnessConfig {
+            name: "sleeper".into(),
+            executable: "sh".into(),
+            args_template: vec!["-c".into(), "sleep 30".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        },
+    );
+
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(DirectProcessLauncher::new());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new("Runaway Direct Job", "Sleeps forever", repo.to_string_lossy());
+    req.use_worktree = Some(false);
+    req.harness = Some("sleeper".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "w-mon").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+
+    let handle = dispatcher.spawn_monitor(
+        card.id.clone(),
+        "w-mon".into(),
+        sid.clone(),
+        Some(Duration::from_millis(250)),
+    );
+    handle.wait().unwrap();
+
+    let final_card = svc.get_card(&card.id).unwrap();
+    assert_eq!(final_card.status, CardStatus::Todo);
+    assert!(final_card.needs_human_attention);
+    assert_eq!(final_card.retry_count, 0);
+    assert_eq!(final_card.guardrail_kind.as_deref(), Some("max_runtime"));
+    assert_eq!(final_card.herdr_session_id, None);
+    assert!(final_card.telemetry.active_secs >= 2);
+    assert!(matches!(
+        launcher.session_state(&sid).unwrap(),
+        SessionState::Exited { .. } | SessionState::NotFound
+    ));
+}
+
+#[test]
+fn submit_review_flushes_pending_active_duration_and_cli_guardrails_usage_roundtrip() {
+    let tmp = TempDir::new("cli-guardrails-roundtrip");
+    let repo = init_temp_git_repo(tmp.path());
+    let state_str = tmp.path().join("state").to_string_lossy().to_string();
+
+    // 1. Default board guardrails via CLI: runtime=3600s, idle=None.
+    let g_default = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "g-host",
+        "board",
+        "guardrails",
+        "--json",
+    ])
+    .unwrap();
+    let g_val: serde_json::Value = serde_json::from_str(&g_default).unwrap();
+    assert_eq!(g_val["max_runtime_secs"], 3600);
+    assert!(g_val["max_idle_secs"].is_null());
+
+    // 2. Update board guardrails via CLI and verify persistence in status output.
+    let g_updated = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "g-host",
+        "board",
+        "guardrails",
+        "--max-runtime-secs",
+        "900",
+        "--max-idle-secs",
+        "0",
+        "--json",
+    ])
+    .unwrap();
+    let g_upd: serde_json::Value = serde_json::from_str(&g_updated).unwrap();
+    assert_eq!(g_upd["max_runtime_secs"], 900);
+    assert!(g_upd["max_idle_secs"].is_null());
+
+    let status_txt = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "g-host",
+        "board",
+        "status",
+    ])
+    .unwrap();
+    assert!(status_txt.contains("Guardrails: runtime=15m | idle=off"));
+
+    // 3. Create card with per-card overrides via CLI + record usage via CLI.
+    let created_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "g-host",
+        "board",
+        "create",
+        "--title",
+        "CLI Guardrail Card",
+        "--spec",
+        "Test CLI flags",
+        "--repo",
+        &repo.to_string_lossy(),
+        "--max-runtime-secs",
+        "1800",
+        "--max-idle-secs",
+        "300",
+        "--json",
+    ])
+    .unwrap();
+    let created: mid_kanban::Card = serde_json::from_str(&created_json).unwrap();
+    assert_eq!(created.guardrails.max_runtime_secs, Some(1800));
+    assert_eq!(created.guardrails.max_idle_secs, Some(300));
+
+    let usage_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "g-host",
+        "board",
+        "usage",
+        &created.id,
+        "--input-tokens",
+        "1000",
+        "--output-tokens",
+        "250",
+        "--cost-usd",
+        "0.05",
+        "--json",
+    ])
+    .unwrap();
+    let used: mid_kanban::Card = serde_json::from_str(&usage_json).unwrap();
+    assert_eq!(used.telemetry.input_tokens, Some(1000));
+    assert_eq!(used.telemetry.output_tokens, Some(250));
+    assert!((used.telemetry.cost_usd.unwrap() - 0.05).abs() < 1e-6);
+
+    // 4. Verify submit_review flushes pending active duration even without intermediate polls.
+    let mut cfg = FactoryConfig::for_dir(tmp.path().join("state"), "g-host");
+    cfg.max_wip = 4;
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let t0 = 1_798_500_000i64;
+    let claimed = svc
+        .claim_card_at(Some(&created.id), "w-flush", &ActorKind::agent("w-flush"), t0)
+        .unwrap();
+    assert_eq!(claimed.telemetry.last_state_at, Some(t0));
+    let reviewed = svc
+        .store()
+        .submit_review(
+            &created.id,
+            &ActorKind::agent("w-flush"),
+            "Completed quickly",
+            None,
+            t0 + 45,
+        )
+        .unwrap();
+    assert_eq!(reviewed.status, CardStatus::InReview);
+    assert_eq!(reviewed.telemetry.active_secs, 45);
+    assert_eq!(reviewed.telemetry.last_state_at, None);
 }

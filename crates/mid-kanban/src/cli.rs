@@ -2,7 +2,10 @@ use crate::config::FactoryConfig;
 use crate::dispatcher::{
     AutoSessionLauncher, DirectProcessLauncher, FactoryDispatcher, SessionLauncher,
 };
-use crate::model::{ActorKind, CardStatus, NewCardRequest, ResourceProfile};
+use crate::model::{
+    ActorKind, CardStatus, GuardrailOverrides, NewCardRequest, ResourceProfile,
+    format_guardrail_duration,
+};
 use crate::service::BoardService;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -80,6 +83,18 @@ pub enum BoardCommand {
         est_vram_gb: Option<f64>,
         #[arg(long, default_value_t = 2)]
         max_retries: u32,
+        /// Optional per-card active-runtime cap in seconds (`0` disables board default).
+        #[arg(long)]
+        max_runtime_secs: Option<u64>,
+        /// Optional per-card continuous idle/blocked cap in seconds (`0` disables board default).
+        #[arg(long)]
+        max_idle_secs: Option<u64>,
+        /// Optional per-card total token budget cap (`0` disables board default).
+        #[arg(long)]
+        max_tokens: Option<u64>,
+        /// Optional per-card estimated USD cost cap (`0` disables board default).
+        #[arg(long)]
+        max_cost_usd: Option<f64>,
         #[arg(long)]
         actor: Option<String>,
         #[arg(long)]
@@ -268,6 +283,39 @@ pub enum BoardCommand {
         #[arg(long)]
         json: bool,
     },
+
+    /// Inspect or update board-wide wall-clock & budget guardrails (pass `0` to disable a cap).
+    Guardrails {
+        /// Max active-running seconds per attempt (`0` = unlimited).
+        #[arg(long)]
+        max_runtime_secs: Option<u64>,
+        /// Max continuous idle/blocked seconds (`0` = unlimited; default is off to protect idle agents).
+        #[arg(long)]
+        max_idle_secs: Option<u64>,
+        /// Optional total token budget cap (`0` = unlimited).
+        #[arg(long)]
+        max_tokens: Option<u64>,
+        /// Optional estimated USD cost budget cap (`0` = unlimited).
+        #[arg(long)]
+        max_cost_usd: Option<f64>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Record optional incremental token and/or USD cost usage telemetry on a card.
+    Usage {
+        card_id: String,
+        #[arg(long)]
+        input_tokens: Option<u64>,
+        #[arg(long)]
+        output_tokens: Option<u64>,
+        #[arg(long)]
+        cost_usd: Option<f64>,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Parse an iterator of CLI args (like `["mid-factory", "board", "status", "--json"]`) and execute.
@@ -319,6 +367,10 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             est_ram_gb,
             est_vram_gb,
             max_retries,
+            max_runtime_secs,
+            max_idle_secs,
+            max_tokens,
+            max_cost_usd,
             actor,
             json,
         } => {
@@ -336,6 +388,12 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     est_vram_gb,
                 },
                 max_retries: Some(max_retries),
+                guardrails: GuardrailOverrides {
+                    max_runtime_secs,
+                    max_idle_secs,
+                    max_tokens,
+                    max_cost_usd,
+                },
             };
             let card = service.create_card(req, &actor)?;
             if json {
@@ -369,6 +427,12 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     } else {
                         String::new()
                     };
+                    let guardrail = match c.guardrail_kind.as_deref() {
+                        Some(k) if !k.trim().is_empty() => {
+                            format!(" [GUARDRAIL:{}]", k.to_ascii_uppercase())
+                        }
+                        _ => String::new(),
+                    };
                     let attn = if c.needs_human_attention {
                         " [NEEDS_ATTENTION]"
                     } else {
@@ -379,8 +443,18 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                         .as_deref()
                         .map(|o| format!(" owner={o}"))
                         .unwrap_or_default();
+                    let dur = if c.telemetry.total_tracked_secs() > 0 {
+                        format!(
+                            " run={} idle={} blk={}",
+                            format_guardrail_duration(c.telemetry.active_secs),
+                            format_guardrail_duration(c.telemetry.idle_secs),
+                            format_guardrail_duration(c.telemetry.blocked_secs),
+                        )
+                    } else {
+                        String::new()
+                    };
                     lines.push(format!(
-                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}{}",
+                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}{}{}{}",
                         c.id,
                         c.status.as_str(),
                         c.title,
@@ -388,7 +462,9 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                         c.retry_count,
                         c.max_retries,
                         owner,
+                        dur,
                         blocked,
+                        guardrail,
                         attn
                     ));
                 }
@@ -715,7 +791,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     _ => "n/a".to_string(),
                 };
                 Ok(format!(
-                    "Host: {} | DB: {}\nWIP: {}/{} | AUTO-DISPATCH={} | TODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
+                    "Host: {} | DB: {}\nWIP: {}/{} | AUTO-DISPATCH={} | TODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nGuardrails: {}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
                     snap.host_id,
                     snap.db_path.display(),
                     snap.summary.in_progress,
@@ -727,6 +803,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     snap.summary.done,
                     snap.summary.blocked,
                     snap.summary.needs_attention,
+                    format_guardrails_line(&snap.guardrails),
                     snap.resources.cpu_pct,
                     snap.max_cpu_pct,
                     snap.resources.free_ram_gb,
@@ -826,7 +903,97 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                 ))
             }
         }
+
+        BoardCommand::Guardrails {
+            max_runtime_secs,
+            max_idle_secs,
+            max_tokens,
+            max_cost_usd,
+            json,
+        } => {
+            let mut policy = service.guardrails()?;
+            let changed = max_runtime_secs.is_some()
+                || max_idle_secs.is_some()
+                || max_tokens.is_some()
+                || max_cost_usd.is_some();
+            if let Some(v) = max_runtime_secs {
+                policy.max_runtime_secs = (v > 0).then_some(v);
+            }
+            if let Some(v) = max_idle_secs {
+                policy.max_idle_secs = (v > 0).then_some(v);
+            }
+            if let Some(v) = max_tokens {
+                policy.max_tokens = (v > 0).then_some(v);
+            }
+            if let Some(v) = max_cost_usd {
+                policy.max_cost_usd = (v.is_finite() && v > 0.0).then_some(v);
+            }
+            let effective = if changed {
+                service.set_guardrails(&policy)?
+            } else {
+                policy
+            };
+            if json {
+                Ok(serde_json::to_string_pretty(&effective)?)
+            } else {
+                Ok(format!("Guardrails: {}", format_guardrails_line(&effective)))
+            }
+        }
+
+        BoardCommand::Usage {
+            card_id,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            actor,
+            json,
+        } => {
+            let actor = match actor.as_deref() {
+                Some(a) => ActorKind::parse_actor(a)?,
+                None => ActorKind::agent("telemetry"),
+            };
+            let card =
+                service.record_usage(&card_id, &actor, input_tokens, output_tokens, cost_usd)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                let tok = card
+                    .telemetry
+                    .total_tokens()
+                    .map(|t| format!("{t} tokens"))
+                    .unwrap_or_else(|| "n/a".to_string());
+                let cost = card
+                    .telemetry
+                    .cost_usd
+                    .map(|c| format!("${c:.4}"))
+                    .unwrap_or_else(|| "n/a".to_string());
+                Ok(format!(
+                    "Recorded usage for {} (total: {tok}, cost: {cost})",
+                    card.id
+                ))
+            }
+        }
     }
+}
+
+fn format_guardrails_line(policy: &crate::model::GuardrailPolicy) -> String {
+    let runtime = policy
+        .max_runtime_secs
+        .map(format_guardrail_duration)
+        .unwrap_or_else(|| "off".to_string());
+    let idle = policy
+        .max_idle_secs
+        .map(format_guardrail_duration)
+        .unwrap_or_else(|| "off".to_string());
+    let tokens = policy
+        .max_tokens
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| "off".to_string());
+    let cost = policy
+        .max_cost_usd
+        .map(|c| format!("${c:.2}"))
+        .unwrap_or_else(|| "off".to_string());
+    format!("runtime={runtime} | idle={idle} | tokens={tokens} | cost={cost}")
 }
 
 fn format_watch_summary(
@@ -854,6 +1021,12 @@ fn format_watch_summary(
     }
     if !reconciled.failed.is_empty() {
         parts.push(format!("failed={}", reconciled.failed.len()));
+    }
+    if !reconciled.guardrail_tripped.is_empty() {
+        parts.push(format!(
+            "guardrail_tripped={}",
+            reconciled.guardrail_tripped.len()
+        ));
     }
     if !swept.is_empty() {
         parts.push(format!("swept={}", swept.len()));

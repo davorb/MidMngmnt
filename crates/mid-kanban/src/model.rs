@@ -64,6 +64,264 @@ impl FromStr for CardStatus {
     }
 }
 
+/// Default active-running wall-clock cap per attempt (60 minutes).
+/// Applies ONLY while the session is actively `Running`; `Idle`/`Blocked` time does not count
+/// against this cap so waiting agents are never prematurely stopped.
+pub const DEFAULT_MAX_RUNTIME_SECS: u64 = 3600;
+
+/// Typed guardrail category recorded when a wall-clock or budget limit trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardrailKind {
+    MaxRuntime,
+    MaxIdle,
+    MaxTokens,
+    MaxCost,
+}
+
+impl GuardrailKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            GuardrailKind::MaxRuntime => "max_runtime",
+            GuardrailKind::MaxIdle => "max_idle",
+            GuardrailKind::MaxTokens => "max_tokens",
+            GuardrailKind::MaxCost => "max_cost",
+        }
+    }
+
+    pub const fn display_label(&self) -> &'static str {
+        match self {
+            GuardrailKind::MaxRuntime => "MAX RUNTIME",
+            GuardrailKind::MaxIdle => "MAX IDLE",
+            GuardrailKind::MaxTokens => "MAX TOKENS",
+            GuardrailKind::MaxCost => "MAX COST",
+        }
+    }
+}
+
+impl fmt::Display for GuardrailKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GuardrailKind {
+    type Err = KanbanError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "max_runtime" | "runtime" => Ok(GuardrailKind::MaxRuntime),
+            "max_idle" | "idle" => Ok(GuardrailKind::MaxIdle),
+            "max_tokens" | "tokens" => Ok(GuardrailKind::MaxTokens),
+            "max_cost" | "cost" => Ok(GuardrailKind::MaxCost),
+            other => Err(KanbanError::Validation(format!(
+                "Invalid guardrail kind '{other}'; expected max_runtime, max_idle, max_tokens, or max_cost"
+            ))),
+        }
+    }
+}
+
+/// Live execution state bucket used to accumulate per-card duration telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryState {
+    Running,
+    Idle,
+    Blocked,
+}
+
+impl TelemetryState {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            TelemetryState::Running => "running",
+            TelemetryState::Idle => "idle",
+            TelemetryState::Blocked => "blocked",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" => Some(TelemetryState::Running),
+            "idle" => Some(TelemetryState::Idle),
+            "blocked" => Some(TelemetryState::Blocked),
+            _ => None,
+        }
+    }
+}
+
+/// Board-wide default guardrail limits.
+///
+/// `max_runtime_secs` caps active `Running` time per attempt (default: 60 minutes).
+/// `max_idle_secs` caps continuous `Idle`/`Blocked` wait time (default: `None` = unlimited so
+/// intentionally idle agents are never interrupted or auto-retried).
+/// `max_tokens` and `max_cost_usd` are optional future-ready budget caps (default: `None`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuardrailPolicy {
+    #[serde(default = "default_max_runtime_secs")]
+    pub max_runtime_secs: Option<u64>,
+    #[serde(default)]
+    pub max_idle_secs: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+}
+
+const fn default_max_runtime_secs() -> Option<u64> {
+    Some(DEFAULT_MAX_RUNTIME_SECS)
+}
+
+impl Default for GuardrailPolicy {
+    fn default() -> Self {
+        Self {
+            max_runtime_secs: Some(DEFAULT_MAX_RUNTIME_SECS),
+            max_idle_secs: None,
+            max_tokens: None,
+            max_cost_usd: None,
+        }
+    }
+}
+
+impl GuardrailPolicy {
+    /// Resolve effective guardrail limits for a card by overlaying per-card overrides on top of
+    /// board defaults. A per-card value of `None` inherits the board default; `Some(0)` (or
+    /// `Some(v <= 0.0)` for cost) explicitly disables that cap on the card.
+    pub fn resolve_for_overrides(&self, overrides: &GuardrailOverrides) -> GuardrailPolicy {
+        GuardrailPolicy {
+            max_runtime_secs: resolve_u64_override(
+                self.max_runtime_secs,
+                overrides.max_runtime_secs,
+            ),
+            max_idle_secs: resolve_u64_override(self.max_idle_secs, overrides.max_idle_secs),
+            max_tokens: resolve_u64_override(self.max_tokens, overrides.max_tokens),
+            max_cost_usd: resolve_f64_override(self.max_cost_usd, overrides.max_cost_usd),
+        }
+    }
+}
+
+fn resolve_u64_override(board: Option<u64>, card: Option<u64>) -> Option<u64> {
+    match card {
+        None => board.filter(|&v| v > 0),
+        Some(0) => None,
+        Some(v) => Some(v),
+    }
+}
+
+fn resolve_f64_override(board: Option<f64>, card: Option<f64>) -> Option<f64> {
+    match card {
+        None => board.filter(|v| v.is_finite() && *v > 0.0),
+        Some(v) if !v.is_finite() || v <= 0.0 => None,
+        Some(v) => Some(v),
+    }
+}
+
+/// Optional per-card guardrail overrides.
+/// `None` inherits the board-wide default; `Some(0)` / `Some(0.0)` disables that cap for this card.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GuardrailOverrides {
+    #[serde(default)]
+    pub max_runtime_secs: Option<u64>,
+    #[serde(default)]
+    pub max_idle_secs: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+}
+
+impl GuardrailOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.max_runtime_secs.is_none()
+            && self.max_idle_secs.is_none()
+            && self.max_tokens.is_none()
+            && self.max_cost_usd.is_none()
+    }
+}
+
+/// Per-card duration and optional future-ready token/cost telemetry persisted in SQLite.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardTelemetry {
+    /// Cumulative seconds the card spent actively `Running` across all attempts.
+    #[serde(default)]
+    pub active_secs: u64,
+    /// Cumulative seconds the card spent `Idle` (post-turn waiting for user) across all attempts.
+    #[serde(default)]
+    pub idle_secs: u64,
+    /// Cumulative seconds the card spent `Blocked` across all attempts.
+    #[serde(default)]
+    pub blocked_secs: u64,
+    /// Active `Running` seconds elapsed in the current execution attempt (reset on claim/reject/requeue).
+    #[serde(default)]
+    pub run_active_secs: u64,
+    /// Continuous `Idle`/`Blocked` streak seconds in the current non-running wait (reset on `Running`).
+    #[serde(default)]
+    pub run_idle_secs: u64,
+    /// Most recently observed telemetry state while `IN_PROGRESS` (`"running"`, `"idle"`, `"blocked"`).
+    #[serde(default)]
+    pub last_state: Option<String>,
+    /// Epoch seconds of the most recent telemetry accumulation tick.
+    #[serde(default)]
+    pub last_state_at: Option<i64>,
+    /// Optional cumulative input tokens reported for this card (future-ready hook).
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    /// Optional cumulative output tokens reported for this card (future-ready hook).
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    /// Optional cumulative estimated USD cost reported for this card (future-ready hook).
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+}
+
+impl CardTelemetry {
+    /// Total tracked wall-clock seconds across active, idle, and blocked states.
+    pub fn total_tracked_secs(&self) -> u64 {
+        self.active_secs
+            .saturating_add(self.idle_secs)
+            .saturating_add(self.blocked_secs)
+    }
+
+    /// Total reported tokens (`input_tokens + output_tokens`), or `None` if neither has been reported.
+    pub fn total_tokens(&self) -> Option<u64> {
+        match (self.input_tokens, self.output_tokens) {
+            (None, None) => None,
+            (i, o) => Some(i.unwrap_or(0).saturating_add(o.unwrap_or(0))),
+        }
+    }
+}
+
+/// Structured result produced when a guardrail limit is breached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardrailTrip {
+    pub kind: GuardrailKind,
+    pub limit: String,
+    pub observed: String,
+    pub reason: String,
+}
+
+/// Format a duration in seconds into a compact human-readable string (e.g. `45s`, `12m`, `1h 5m`).
+pub fn format_guardrail_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    }
+}
+
 /// Optional per-card resource hints used together with host safety floors and `max_wip`.
 ///
 /// When `est_ram_gb` or `est_vram_gb` is `None`, the resource gate relies on host safety
@@ -236,6 +494,18 @@ pub struct Card {
     /// Epoch seconds when the card entered the blocked state.
     #[serde(default)]
     pub blocked_at: Option<i64>,
+    /// Optional per-card guardrail overrides (`None` = inherit board default, `Some(0)` = unlimited).
+    #[serde(default)]
+    pub guardrails: GuardrailOverrides,
+    /// Per-card accumulated duration & optional token/cost telemetry.
+    #[serde(default)]
+    pub telemetry: CardTelemetry,
+    /// Guardrail category that paused this card (`max_runtime`, `max_idle`, `max_tokens`, `max_cost`), if any.
+    #[serde(default)]
+    pub guardrail_kind: Option<String>,
+    /// Human-readable reason recorded when a guardrail tripped on this card.
+    #[serde(default)]
+    pub guardrail_reason: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -278,6 +548,8 @@ pub struct NewCardRequest {
     #[serde(default)]
     pub resource_profile: ResourceProfile,
     pub max_retries: Option<u32>,
+    #[serde(default)]
+    pub guardrails: GuardrailOverrides,
 }
 
 impl NewCardRequest {
@@ -295,6 +567,7 @@ impl NewCardRequest {
             use_worktree: Some(true),
             resource_profile: ResourceProfile::default(),
             max_retries: Some(2),
+            guardrails: GuardrailOverrides::default(),
         }
     }
 }
@@ -310,6 +583,8 @@ pub struct UpdateCardRequest {
     pub use_worktree: Option<bool>,
     pub resource_profile: Option<ResourceProfile>,
     pub max_retries: Option<u32>,
+    #[serde(default)]
+    pub guardrails: Option<GuardrailOverrides>,
 }
 
 /// Aggregate column & health counters for quick HUD / 3D board rendering.
@@ -341,6 +616,8 @@ pub struct BoardSnapshot {
     pub min_free_vram_gb: f64,
     #[serde(default)]
     pub auto_dispatch: bool,
+    #[serde(default)]
+    pub guardrails: GuardrailPolicy,
 }
 
 impl BoardSnapshot {

@@ -256,6 +256,7 @@ struct KanbanBgMessage {
     attention_flagged: usize,
     recovered_leases: usize,
     failed_sessions: usize,
+    guardrail_tripped: usize,
     auto_dispatched: Option<DispatchOutcome>,
     auto_dispatch_deferred: Option<String>,
     auto_dispatch_error: Option<String>,
@@ -701,16 +702,19 @@ impl MidMngmntCore {
             let mut attention_flagged = 0usize;
             let mut recovered_leases = 0usize;
             let mut failed_sessions = 0usize;
+            let mut guardrail_tripped = 0usize;
             if run_sweep {
                 if let Ok((rec, outcomes)) = disp.sweep_and_reconcile_detailed() {
                     recovered_leases = rec.leases_recovered.len();
                     failed_sessions = rec.failed.len();
+                    guardrail_tripped = rec.guardrail_tripped.len();
                     swept_count = outcomes.len();
                     attention_flagged = outcomes.iter().filter(|o| o.needs_human_attention).count();
                 }
             } else if let Ok(rec) = disp.reconcile_active_sessions() {
                 recovered_leases = rec.leases_recovered.len();
                 failed_sessions = rec.failed.len();
+                guardrail_tripped = rec.guardrail_tripped.len();
             }
 
             let mut auto_dispatched = None;
@@ -758,6 +762,7 @@ impl MidMngmntCore {
                 attention_flagged,
                 recovered_leases,
                 failed_sessions,
+                guardrail_tripped,
                 auto_dispatched,
                 auto_dispatch_deferred,
                 auto_dispatch_error,
@@ -813,6 +818,7 @@ impl MidMngmntCore {
     pub fn close_kanban_board(&mut self) {
         self.kanban_open = false;
         self.kanban_ui.create_modal_open = false;
+        self.kanban_ui.guardrails_modal_open = false;
         self.kanban_ui.wip_edit_active = false;
         self.kanban_ui.wip_edit_just_opened = false;
     }
@@ -1082,7 +1088,13 @@ impl MidMngmntCore {
             if msg.selected_card_id == self.kanban_ui.selected_card_id {
                 self.kanban_selected_events = msg.selected_events;
             }
-            if msg.swept_count > 0 {
+            if msg.guardrail_tripped > 0 {
+                let text = format!(
+                    "GUARDRAIL TRIPPED: {} CARD(S) PAUSED FOR HUMAN ATTENTION (NO AUTO-RETRY)",
+                    msg.guardrail_tripped
+                );
+                self.kanban_status_feedback(text, true);
+            } else if msg.swept_count > 0 {
                 let text = if msg.attention_flagged > 0 {
                     format!(
                         "KANBAN SWEEP: {} EXPIRED ({} NEED HUMAN ATTENTION)",
@@ -1557,6 +1569,9 @@ impl MidMngmntCore {
                 HudAction::KanbanSetMaxWip(limit) => {
                     self.kanban_set_max_wip(limit);
                 }
+                HudAction::KanbanSetGuardrails(policy) => {
+                    self.kanban_set_guardrails(policy);
+                }
                 HudAction::KanbanClaimCard(card_id) => {
                     self.kanban_claim_card(&card_id);
                 }
@@ -1693,6 +1708,33 @@ impl MidMngmntCore {
             }
             Err(e) => {
                 self.kanban_status_feedback(format!("WIP limit update failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_set_guardrails(&mut self, policy: mid_kanban::GuardrailPolicy) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        match svc.set_guardrails(&policy) {
+            Ok(saved) => {
+                self.refresh_kanban_now();
+                let rt = saved
+                    .max_runtime_secs
+                    .map(mid_kanban::format_guardrail_duration)
+                    .unwrap_or_else(|| "OFF".to_string());
+                let idl = saved
+                    .max_idle_secs
+                    .map(mid_kanban::format_guardrail_duration)
+                    .unwrap_or_else(|| "OFF".to_string());
+                self.kanban_status_feedback(
+                    format!("GUARDRAILS SAVED: RUN CAP={rt} | IDLE CAP={idl}"),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.kanban_status_feedback(format!("Guardrail update failed: {e}"), true);
             }
         }
     }

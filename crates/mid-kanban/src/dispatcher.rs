@@ -1,6 +1,9 @@
 use crate::db::now_epoch_secs;
 use crate::harness::{ConfigurableHarness, DispatchCommand, HarnessAdapter, render_card_prompt};
-use crate::model::{ActorKind, Card, CardStatus, KanbanError, SweepOutcome};
+use crate::model::{
+    ActorKind, Card, CardStatus, GuardrailKind, GuardrailPolicy, GuardrailTrip, KanbanError,
+    SweepOutcome, TelemetryState, format_guardrail_duration,
+};
 use crate::service::BoardService;
 use crate::worktree::MergeResult;
 use serde::{Deserialize, Serialize};
@@ -1166,6 +1169,9 @@ pub struct ReconcileOutcome {
     pub unblocked: Vec<String>,
     /// Cards recorded as failed because their session exited or vanished while still `IN_PROGRESS`.
     pub failed: Vec<String>,
+    /// Cards paused with `needs_human_attention` (zero auto-retry) because a wall-clock or budget guardrail tripped.
+    #[serde(default)]
+    pub guardrail_tripped: Vec<String>,
 }
 
 impl ReconcileOutcome {
@@ -1175,7 +1181,133 @@ impl ReconcileOutcome {
             && self.blocked.is_empty()
             && self.unblocked.is_empty()
             && self.failed.is_empty()
+            && self.guardrail_tripped.is_empty()
     }
+}
+
+/// Evaluate wall-clock and optional token/cost guardrails for a live `IN_PROGRESS` card.
+///
+/// Key invariants:
+/// - `max_runtime_secs` ONLY evaluates while `state == TelemetryState::Running` (idle/blocked time
+///   never trips the active runtime cap).
+/// - `max_idle_secs` ONLY evaluates while `state` is `Idle` or `Blocked` (and is `None` by default,
+///   protecting intentionally idle agents).
+/// - Optional future-ready `max_tokens` and `max_cost_usd` evaluate whenever reported usage reaches cap.
+pub fn evaluate_guardrails(
+    card: &Card,
+    board_policy: &GuardrailPolicy,
+    state: TelemetryState,
+) -> Option<GuardrailTrip> {
+    let effective = board_policy.resolve_for_overrides(&card.guardrails);
+
+    if state == TelemetryState::Running
+        && let Some(limit) = effective.max_runtime_secs
+        && card.telemetry.run_active_secs >= limit
+    {
+        let obs = format_guardrail_duration(card.telemetry.run_active_secs);
+        let lim = format_guardrail_duration(limit);
+        return Some(GuardrailTrip {
+            kind: GuardrailKind::MaxRuntime,
+            limit: lim.clone(),
+            observed: obs.clone(),
+            reason: format!(
+                "Active runtime {obs} reached guardrail cap {lim} (session terminated, paused for human attention with no auto-retry)"
+            ),
+        });
+    }
+
+    if matches!(state, TelemetryState::Idle | TelemetryState::Blocked)
+        && let Some(limit) = effective.max_idle_secs
+        && card.telemetry.run_idle_secs >= limit
+    {
+        let obs = format_guardrail_duration(card.telemetry.run_idle_secs);
+        let lim = format_guardrail_duration(limit);
+        return Some(GuardrailTrip {
+            kind: GuardrailKind::MaxIdle,
+            limit: lim.clone(),
+            observed: obs.clone(),
+            reason: format!(
+                "Idle/blocked wait {obs} reached guardrail cap {lim} (session terminated, paused for human attention with no auto-retry)"
+            ),
+        });
+    }
+
+    if let Some(limit) = effective.max_tokens
+        && let Some(total) = card.telemetry.total_tokens()
+        && total >= limit
+    {
+        let obs = format!("{total} tokens");
+        let lim = format!("{limit} tokens");
+        return Some(GuardrailTrip {
+            kind: GuardrailKind::MaxTokens,
+            limit: lim.clone(),
+            observed: obs.clone(),
+            reason: format!(
+                "Token usage {obs} reached budget cap {lim} (session terminated, paused for human attention with no auto-retry)"
+            ),
+        });
+    }
+
+    if let Some(limit) = effective.max_cost_usd
+        && let Some(cost) = card.telemetry.cost_usd
+        && cost >= limit
+    {
+        let obs = format!("${cost:.4}");
+        let lim = format!("${limit:.4}");
+        return Some(GuardrailTrip {
+            kind: GuardrailKind::MaxCost,
+            limit: lim.clone(),
+            observed: obs.clone(),
+            reason: format!(
+                "Estimated cost {obs} reached budget cap {lim} (session terminated, paused for human attention with no auto-retry)"
+            ),
+        });
+    }
+
+    None
+}
+
+fn enforce_guardrail_trip(
+    service: &BoardService,
+    launcher: &Arc<dyn SessionLauncher>,
+    card_id: &str,
+    console_session_id: &str,
+    trip: &GuardrailTrip,
+    now: i64,
+) -> Result<bool, KanbanError> {
+    let sys = ActorKind::system("guardrail");
+    match service.trip_guardrail_at(card_id, &sys, trip, now) {
+        Ok(_) => {}
+        Err(KanbanError::InvalidTransition { .. }) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+
+    match launcher.terminate_for_card(console_session_id, card_id, true) {
+        Ok(_) => {
+            let reason = format!("guardrail_tripped:{}", trip.kind.as_str());
+            let _ = service.clear_herdr_session_id(card_id, console_session_id, &reason, &sys);
+        }
+        Err(e) => {
+            tracing::warn!(
+                "guardrail failed closing session '{}' for card {}: {}",
+                console_session_id,
+                card_id,
+                e
+            );
+            let _ = service.append_event(
+                card_id,
+                &sys,
+                "session_close_failed",
+                &json!({
+                    "herdr_session_id": console_session_id,
+                    "reason": format!("guardrail_tripped:{}", trip.kind.as_str()),
+                    "error": e.to_string(),
+                }),
+            );
+        }
+    }
+
+    Ok(true)
 }
 
 /// Handle for a background heartbeat & exit-code monitor thread.
@@ -1816,6 +1948,10 @@ impl FactoryDispatcher {
             .collect();
         let states = self.launcher.session_states_for_cards(&queries);
         let heartbeat_secs = self.service.config().heartbeat_secs.max(1) as i64;
+        let board_policy = self
+            .service
+            .guardrails()
+            .unwrap_or_else(|_| self.service.config().default_guardrails());
         let sys = ActorKind::system("dispatcher");
         let mut outcome = ReconcileOutcome::default();
 
@@ -1838,6 +1974,54 @@ impl FactoryDispatcher {
                 SessionState::Running
                 | SessionState::Blocked { .. }
                 | SessionState::Idle { .. } => {
+                    // 0. Accumulate active/idle/blocked duration telemetry & enforce guardrails
+                    //    BEFORE extending the lease so runaway/capped sessions are never renewed.
+                    let tel_state = match &state {
+                        SessionState::Running => TelemetryState::Running,
+                        SessionState::Idle { .. } => TelemetryState::Idle,
+                        SessionState::Blocked { .. } => TelemetryState::Blocked,
+                        _ => unreachable!(),
+                    };
+                    let card = match self
+                        .service
+                        .tick_card_telemetry_at(&card.id, tel_state, now)
+                    {
+                        Ok(updated) => updated,
+                        Err(e) => {
+                            tracing::warn!(
+                                "reconcile_active_sessions telemetry tick failed for {}: {}",
+                                card.id,
+                                e
+                            );
+                            card.clone()
+                        }
+                    };
+                    if card.status != CardStatus::InProgress {
+                        continue;
+                    }
+                    if let Some(trip) = evaluate_guardrails(&card, &board_policy, tel_state) {
+                        if let Ok(mut idle) = self.idle_since.lock() {
+                            idle.remove(&card.id);
+                        }
+                        if let Ok(mut auto) = self.auto_blocked.lock() {
+                            auto.remove(&card.id);
+                        }
+                        if matches!(
+                            enforce_guardrail_trip(
+                                &self.service,
+                                &self.launcher,
+                                &card.id,
+                                sid,
+                                &trip,
+                                now
+                            ),
+                            Ok(true)
+                        ) {
+                            outcome.guardrail_tripped.push(card.id.clone());
+                        }
+                        continue;
+                    }
+
                     // 1. Renew lease on schedule, or recover an already-expired lease because the
                     //    underlying session is still alive (preserving existing lease_owner).
                     if let Some(owner) = card
@@ -2234,12 +2418,33 @@ fn monitor_loop(
 
         match launcher.session_state_for_card(console_session_id, card_id)? {
             SessionState::Running => {
+                let now = now_epoch_secs();
+                let card = service
+                    .tick_card_telemetry_at(card_id, TelemetryState::Running, now)
+                    .unwrap_or(card);
+                let board_policy = service
+                    .guardrails()
+                    .unwrap_or_else(|_| service.config().default_guardrails());
+                if let Some(trip) =
+                    evaluate_guardrails(&card, &board_policy, TelemetryState::Running)
+                {
+                    let _ = enforce_guardrail_trip(
+                        service,
+                        launcher,
+                        card_id,
+                        console_session_id,
+                        &trip,
+                        now,
+                    );
+                    return Ok(());
+                }
+
                 idle_since = None;
                 let stale_auto_block = card.is_blocked
                     && card.blocked_kind.as_deref() != Some("manual")
                     && card
                         .blocked_at
-                        .is_some_and(|ts| now_epoch_secs().saturating_sub(ts) >= 5);
+                        .is_some_and(|ts| now.saturating_sub(ts) >= 5);
                 if auto_blocked || stale_auto_block {
                     let _ = service.unblock_card(card_id, &sys, Some("Agent resumed working"));
                     auto_blocked = false;
@@ -2250,6 +2455,27 @@ fn monitor_loop(
                 }
             }
             SessionState::Blocked { kind, reason } => {
+                let now = now_epoch_secs();
+                let card = service
+                    .tick_card_telemetry_at(card_id, TelemetryState::Blocked, now)
+                    .unwrap_or(card);
+                let board_policy = service
+                    .guardrails()
+                    .unwrap_or_else(|_| service.config().default_guardrails());
+                if let Some(trip) =
+                    evaluate_guardrails(&card, &board_policy, TelemetryState::Blocked)
+                {
+                    let _ = enforce_guardrail_trip(
+                        service,
+                        launcher,
+                        card_id,
+                        console_session_id,
+                        &trip,
+                        now,
+                    );
+                    return Ok(());
+                }
+
                 idle_since = None;
                 let msg = reason
                     .unwrap_or_else(|| format_blocked_reason(kind.as_deref(), None));
@@ -2261,6 +2487,26 @@ fn monitor_loop(
                 }
             }
             SessionState::Idle { turn, reason } => {
+                let now = now_epoch_secs();
+                let card = service
+                    .tick_card_telemetry_at(card_id, TelemetryState::Idle, now)
+                    .unwrap_or(card);
+                let board_policy = service
+                    .guardrails()
+                    .unwrap_or_else(|_| service.config().default_guardrails());
+                if let Some(trip) = evaluate_guardrails(&card, &board_policy, TelemetryState::Idle)
+                {
+                    let _ = enforce_guardrail_trip(
+                        service,
+                        launcher,
+                        card_id,
+                        console_session_id,
+                        &trip,
+                        now,
+                    );
+                    return Ok(());
+                }
+
                 let started = *idle_since.get_or_insert_with(Instant::now);
                 if started.elapsed() >= idle_block_grace {
                     let msg = reason.unwrap_or_else(|| {

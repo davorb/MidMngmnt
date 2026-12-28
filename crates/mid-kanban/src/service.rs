@@ -1,8 +1,9 @@
 use crate::config::FactoryConfig;
 use crate::db::{KanbanStore, now_epoch_secs};
 use crate::model::{
-    ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, KanbanError, KanbanSummary,
-    NewCardRequest, PragmaStatus, SweepOutcome, UpdateCardRequest,
+    ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, GuardrailPolicy, GuardrailTrip,
+    KanbanError, KanbanSummary, NewCardRequest, PragmaStatus, SweepOutcome, TelemetryState,
+    UpdateCardRequest,
 };
 use crate::resources::{ResourceProbe, ResourceSnapshot, SystemResourceProbe};
 use crate::worktree::{MergeResult, WorktreeManager};
@@ -82,6 +83,7 @@ impl BoardService {
         let resources = self.probe.sample();
         let auto_dispatch = self.store.get_auto_dispatch()?;
         let max_wip = self.max_wip()?;
+        let guardrails = self.guardrails()?;
         Ok(BoardSnapshot {
             host_id: self.config.host_id.clone(),
             db_path: self.store.db_path().to_path_buf(),
@@ -94,7 +96,104 @@ impl BoardService {
             min_free_ram_gb: self.config.min_free_ram_gb,
             min_free_vram_gb: self.config.min_free_vram_gb,
             auto_dispatch,
+            guardrails,
         })
+    }
+
+    /// Return the effective board-wide guardrail policy (persisted `board_settings` over `FactoryConfig` defaults).
+    pub fn guardrails(&self) -> Result<GuardrailPolicy, KanbanError> {
+        self.store.get_guardrails(&self.config.default_guardrails())
+    }
+
+    /// Persist updated board-wide guardrail defaults.
+    pub fn set_guardrails(&self, policy: &GuardrailPolicy) -> Result<GuardrailPolicy, KanbanError> {
+        self.store.set_guardrails(policy, now_epoch_secs())
+    }
+
+    /// Resolve effective guardrail limits for a specific card (card overrides over board defaults).
+    pub fn effective_guardrails_for_card(&self, card: &Card) -> Result<GuardrailPolicy, KanbanError> {
+        Ok(self.guardrails()?.resolve_for_overrides(&card.guardrails))
+    }
+
+    /// Accumulate active/idle/blocked duration telemetry for an `IN_PROGRESS` card.
+    pub fn tick_card_telemetry(
+        &self,
+        card_id: &str,
+        observed: TelemetryState,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .tick_card_telemetry(card_id, observed, now_epoch_secs())
+    }
+
+    /// Deterministic-timestamp variant of `tick_card_telemetry` (for tests and stateless passes).
+    pub fn tick_card_telemetry_at(
+        &self,
+        card_id: &str,
+        observed: TelemetryState,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        self.store.tick_card_telemetry(card_id, observed, now)
+    }
+
+    /// Record optional incremental token and/or USD cost usage on a card (future-ready hook).
+    pub fn record_usage(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        input_tokens_delta: Option<u64>,
+        output_tokens_delta: Option<u64>,
+        cost_usd_delta: Option<f64>,
+    ) -> Result<Card, KanbanError> {
+        self.store.record_usage(
+            card_id,
+            actor,
+            input_tokens_delta,
+            output_tokens_delta,
+            cost_usd_delta,
+            now_epoch_secs(),
+        )
+    }
+
+    /// Deterministic-timestamp variant of `record_usage`.
+    pub fn record_usage_at(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        input_tokens_delta: Option<u64>,
+        output_tokens_delta: Option<u64>,
+        cost_usd_delta: Option<f64>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        self.store.record_usage(
+            card_id,
+            actor,
+            input_tokens_delta,
+            output_tokens_delta,
+            cost_usd_delta,
+            now,
+        )
+    }
+
+    /// Trip a hard guardrail on an `IN_PROGRESS` card (pauses with `needs_human_attention = true`, zero auto-retry).
+    pub fn trip_guardrail(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        trip: &GuardrailTrip,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .trip_guardrail(card_id, actor, trip, now_epoch_secs())
+    }
+
+    /// Deterministic-timestamp variant of `trip_guardrail`.
+    pub fn trip_guardrail_at(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        trip: &GuardrailTrip,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        self.store.trip_guardrail(card_id, actor, trip, now)
     }
 
     /// Return the effective user-configured WIP limit for this board.

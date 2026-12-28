@@ -5,7 +5,8 @@ use egui::{
 };
 use mid_core::AgentSession;
 use mid_kanban::{
-    BoardSnapshot, Card, CardEvent, CardStatus, NewCardRequest, ResourceProfile, now_epoch_secs,
+    BoardSnapshot, Card, CardEvent, CardStatus, GuardrailOverrides, GuardrailPolicy,
+    NewCardRequest, ResourceProfile, format_guardrail_duration, now_epoch_secs,
 };
 
 // Retro corporate-slate palette matching `terminal_view.rs` & `hud.rs`.
@@ -57,6 +58,8 @@ pub struct CreateCardForm {
     pub weight_str: String,
     pub est_ram_gb_str: String,
     pub est_vram_gb_str: String,
+    pub max_runtime_mins_str: String,
+    pub max_idle_mins_str: String,
     pub validation_error: Option<String>,
 }
 
@@ -75,6 +78,8 @@ impl Default for CreateCardForm {
             weight_str: "1".to_string(),
             est_ram_gb_str: String::new(),
             est_vram_gb_str: String::new(),
+            max_runtime_mins_str: String::new(),
+            max_idle_mins_str: String::new(),
             validation_error: None,
         }
     }
@@ -133,6 +138,20 @@ impl CreateCardForm {
                 }
             }
         };
+        let max_runtime_secs = match parse_optional_minutes_override(&self.max_runtime_mins_str) {
+            Ok(v) => v,
+            Err(err) => {
+                self.validation_error = Some(format!("Max runtime (min): {err}"));
+                return None;
+            }
+        };
+        let max_idle_secs = match parse_optional_minutes_override(&self.max_idle_mins_str) {
+            Ok(v) => v,
+            Err(err) => {
+                self.validation_error = Some(format!("Max idle (min): {err}"));
+                return None;
+            }
+        };
         let base_branch = if self.base_branch.trim().is_empty() {
             "main".to_string()
         } else {
@@ -158,7 +177,27 @@ impl CreateCardForm {
                 est_vram_gb,
             },
             max_retries: Some(2),
+            guardrails: GuardrailOverrides {
+                max_runtime_secs,
+                max_idle_secs,
+                max_tokens: None,
+                max_cost_usd: None,
+            },
         })
+    }
+}
+
+/// Parse an optional minutes input (`""` => inherit `None`, `"0"` => explicit unlimited `Some(0)`,
+/// positive integer `N` => `Some(N * 60)`).
+pub fn parse_optional_minutes_override(raw: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(0) => Ok(Some(0)),
+        Ok(mins) => Ok(Some(mins.saturating_mul(60))),
+        Err(_) => Err("enter blank (board default), 0 (unlimited), or minutes".to_string()),
     }
 }
 
@@ -168,6 +207,10 @@ pub struct KanbanUiState {
     pub selected_card_id: Option<String>,
     pub create_modal_open: bool,
     pub create_form: CreateCardForm,
+    pub guardrails_modal_open: bool,
+    pub guardrails_runtime_mins_input: String,
+    pub guardrails_idle_mins_input: String,
+    pub guardrails_error: Option<String>,
     pub wip_edit_active: bool,
     pub wip_edit_just_opened: bool,
     pub wip_limit_input: String,
@@ -312,6 +355,7 @@ pub fn draw_fullscreen_kanban_workspace(
                     col_rect,
                     *status,
                     &snap.cards,
+                    &snap.guardrails,
                     now_epoch,
                     ui_state,
                     actions,
@@ -335,6 +379,7 @@ pub fn draw_fullscreen_kanban_workspace(
                 selected_card,
                 selected_card_events,
                 sessions,
+                &snap.guardrails,
                 now_epoch,
                 ui_state,
                 actions,
@@ -343,6 +388,11 @@ pub fn draw_fullscreen_kanban_workspace(
 
     if ui_state.create_modal_open {
         draw_create_card_modal(ctx, ui_state, actions);
+    }
+    if ui_state.guardrails_modal_open
+        && let Some(snap) = snapshot
+    {
+        draw_guardrails_modal(ctx, &snap.guardrails, ui_state, actions);
     }
 }
 
@@ -384,6 +434,7 @@ fn draw_kanban_header(
                         COL_TODO,
                     );
                     wip_limit_control(ui, snap, ui_state, actions);
+                    guardrails_header_control(ui, &snap.guardrails, ui_state);
                     if let Some(reason) = snap.resource_gate_denial() {
                         badge_pill_with_hover(
                             ui,
@@ -505,6 +556,7 @@ fn draw_kanban_column(
     rect: Rect,
     status: CardStatus,
     all_cards: &[Card],
+    board_guardrails: &GuardrailPolicy,
     now_epoch: i64,
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
@@ -611,6 +663,15 @@ fn draw_kanban_column(
                                                 };
                                                 mini_tag(ui, &blk_tag, COL_RED);
                                             }
+                                            if card.guardrail_kind.is_some() {
+                                                let g_tag = match card.guardrail_kind.as_deref() {
+                                                    Some(k) if !k.trim().is_empty() => {
+                                                        format!("CAP:{}", k.to_ascii_uppercase())
+                                                    }
+                                                    _ => "GUARDRAIL".to_string(),
+                                                };
+                                                mini_tag(ui, &g_tag, COL_RED);
+                                            }
                                             if card.needs_human_attention {
                                                 mini_tag(ui, "! ATTN", COL_RED);
                                             }
@@ -667,6 +728,66 @@ fn draw_kanban_column(
                                         };
                                         mini_tag(ui, &l_txt, l_col);
                                     }
+                                    let eff = board_guardrails.resolve_for_overrides(&card.guardrails);
+                                    if card.status == CardStatus::InProgress {
+                                        if let Some(cap) = eff.max_runtime_secs {
+                                            let run = card.telemetry.run_active_secs;
+                                            let pct = if cap > 0 {
+                                                (run as f64 / cap as f64) * 100.0
+                                            } else {
+                                                0.0
+                                            };
+                                            let col = if pct >= 85.0 {
+                                                COL_RED
+                                            } else if pct >= 60.0 {
+                                                COL_PROG
+                                            } else {
+                                                TEXT_SECONDARY
+                                            };
+                                            mini_tag(
+                                                ui,
+                                                &format!(
+                                                    "RUN {}/{}",
+                                                    format_guardrail_duration(run),
+                                                    format_guardrail_duration(cap)
+                                                ),
+                                                col,
+                                            );
+                                        } else if card.telemetry.active_secs > 0 {
+                                            mini_tag(
+                                                ui,
+                                                &format!(
+                                                    "RUN {}",
+                                                    format_guardrail_duration(
+                                                        card.telemetry.active_secs
+                                                    )
+                                                ),
+                                                TEXT_SECONDARY,
+                                            );
+                                        }
+                                    } else if card.telemetry.total_tracked_secs() > 0 {
+                                        mini_tag(
+                                            ui,
+                                            &format!(
+                                                "ACT {}",
+                                                format_guardrail_duration(
+                                                    card.telemetry.active_secs
+                                                )
+                                            ),
+                                            TEXT_SECONDARY,
+                                        );
+                                    }
+                                    let wait_secs = card
+                                        .telemetry
+                                        .idle_secs
+                                        .saturating_add(card.telemetry.blocked_secs);
+                                    if wait_secs > 0 {
+                                        mini_tag(
+                                            ui,
+                                            &format!("IDL {}", format_guardrail_duration(wait_secs)),
+                                            TEXT_MUTED,
+                                        );
+                                    }
                                 });
                             })
                             .response
@@ -691,6 +812,7 @@ fn draw_card_inspector(
     card: Option<&Card>,
     card_events: &[CardEvent],
     sessions: &[AgentSession],
+    board_guardrails: &GuardrailPolicy,
     now_epoch: i64,
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
@@ -775,6 +897,43 @@ fn draw_card_inspector(
                                 );
                                 if let Some(reason) = card
                                     .blocked_reason
+                                    .as_deref()
+                                    .filter(|r| !r.trim().is_empty())
+                                {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(reason)
+                                            .font(FontId::monospace(10.0))
+                                            .color(COL_RED_SOFT),
+                                    );
+                                }
+                            });
+                    }
+
+                    if let Some(g_kind) = card
+                        .guardrail_kind
+                        .as_deref()
+                        .filter(|k| !k.trim().is_empty())
+                    {
+                        ui.add_space(4.0);
+                        Frame::new()
+                            .fill(Color32::from_rgb(66, 18, 22))
+                            .stroke(Stroke::new(1.4, COL_RED))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 2.0).max(100.0));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "! GUARDRAIL TRIPPED [{}] — NO AUTO-RETRY",
+                                        g_kind.to_ascii_uppercase()
+                                    ))
+                                    .font(FontId::monospace(10.5))
+                                    .strong()
+                                    .color(COL_RED),
+                                );
+                                if let Some(reason) = card
+                                    .guardrail_reason
                                     .as_deref()
                                     .filter(|r| !r.trim().is_empty())
                                 {
@@ -891,6 +1050,59 @@ fn draw_card_inspector(
                         "RETRIES",
                         &format!("{}/{}", card.retry_count, card.max_retries),
                     );
+
+                    ui.add_space(8.0);
+                    section_label(ui, "DURATION TELEMETRY & GUARDRAILS");
+                    let eff_g = board_guardrails.resolve_for_overrides(&card.guardrails);
+                    let run_cap_lbl = eff_g
+                        .max_runtime_secs
+                        .map(format_guardrail_duration)
+                        .unwrap_or_else(|| "unlimited".to_string());
+                    let run_src = if card.guardrails.max_runtime_secs.is_some() {
+                        "card override"
+                    } else {
+                        "board default"
+                    };
+                    kv_row(
+                        ui,
+                        "ACTIVE TIME",
+                        &format!(
+                            "{} total (run: {} / {}, {run_src})",
+                            format_guardrail_duration(card.telemetry.active_secs),
+                            format_guardrail_duration(card.telemetry.run_active_secs),
+                            run_cap_lbl
+                        ),
+                    );
+                    let idle_cap_lbl = eff_g
+                        .max_idle_secs
+                        .map(format_guardrail_duration)
+                        .unwrap_or_else(|| "unlimited".to_string());
+                    let idle_src = if card.guardrails.max_idle_secs.is_some() {
+                        "card override"
+                    } else {
+                        "board default"
+                    };
+                    kv_row(
+                        ui,
+                        "IDLE / BLOCKED",
+                        &format!(
+                            "{} idle, {} blocked (streak: {} / {}, {idle_src})",
+                            format_guardrail_duration(card.telemetry.idle_secs),
+                            format_guardrail_duration(card.telemetry.blocked_secs),
+                            format_guardrail_duration(card.telemetry.run_idle_secs),
+                            idle_cap_lbl
+                        ),
+                    );
+                    let tok_cost_str = match (
+                        card.telemetry.total_tokens(),
+                        card.telemetry.cost_usd,
+                    ) {
+                        (Some(t), Some(c)) => format!("{t} tokens | ${c:.4}"),
+                        (Some(t), None) => format!("{t} tokens"),
+                        (None, Some(c)) => format!("${c:.4}"),
+                        (None, None) => "n/a (telemetry hook ready)".to_string(),
+                    };
+                    kv_row(ui, "TOKENS / COST", &tok_cost_str);
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -1068,6 +1280,7 @@ fn draw_card_inspector(
                                 | "failed"
                                 | "execution_failed"
                                 | "lease_expired"
+                                | "guardrail_tripped"
                                 | "needs_human_attention"
                                 | "resume_attempt_failed"
                                 | "card_blocked"
@@ -1283,6 +1496,29 @@ fn draw_create_card_modal(
                         });
                     });
 
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            field_label(ui, "MAX ACTIVE MIN (OPT):");
+                            ui.add(
+                                TextEdit::singleline(&mut form.max_runtime_mins_str)
+                                    .desired_width(160.0)
+                                    .font(FontId::monospace(11.5))
+                                    .hint_text("default (0=off)"),
+                            );
+                        });
+                        ui.add_space(16.0);
+                        ui.vertical(|ui| {
+                            field_label(ui, "MAX IDLE MIN (OPT):");
+                            ui.add(
+                                TextEdit::singleline(&mut form.max_idle_mins_str)
+                                    .desired_width(160.0)
+                                    .font(FontId::monospace(11.5))
+                                    .hint_text("default (0=off)"),
+                            );
+                        });
+                    });
+
                     if let Some(err) = &form.validation_error {
                         ui.add_space(6.0);
                         ui.label(
@@ -1390,6 +1626,165 @@ fn badge_pill_with_hover(ui: &mut egui::Ui, text: &str, color: Color32, hover: &
                     .color(color),
             )
             .on_hover_text(hover);
+        });
+}
+
+fn guardrails_header_control(
+    ui: &mut egui::Ui,
+    policy: &GuardrailPolicy,
+    ui_state: &mut KanbanUiState,
+) {
+    let run_str = policy
+        .max_runtime_secs
+        .map(format_guardrail_duration)
+        .unwrap_or_else(|| "OFF".to_string());
+    let idle_str = policy
+        .max_idle_secs
+        .map(format_guardrail_duration)
+        .unwrap_or_else(|| "OFF".to_string());
+    let lbl = format!("CAP: RUN {run_str} · IDL {idle_str}");
+    let accent = if policy.max_runtime_secs.is_some() || policy.max_idle_secs.is_some() {
+        COL_PHOSPHOR
+    } else {
+        TEXT_MUTED
+    };
+    if ui
+        .add(
+            egui::Button::new(
+                RichText::new(lbl)
+                    .font(FontId::monospace(9.5))
+                    .strong()
+                    .color(accent),
+            )
+            .fill(Color32::from_rgb(16, 24, 30))
+            .stroke(Stroke::new(0.9, accent))
+            .corner_radius(CornerRadius::same(2)),
+        )
+        .on_hover_text(
+            "Configure board-wide active runtime and idle guardrails (click to edit). Tripped guardrails terminate the session and pause for human review with zero auto-retry.",
+        )
+        .clicked()
+    {
+        ui_state.guardrails_modal_open = true;
+        ui_state.guardrails_error = None;
+        ui_state.guardrails_runtime_mins_input = policy
+            .max_runtime_secs
+            .map(|s| s.div_ceil(60).to_string())
+            .unwrap_or_else(|| "0".to_string());
+        ui_state.guardrails_idle_mins_input = policy
+            .max_idle_secs
+            .map(|s| s.div_ceil(60).to_string())
+            .unwrap_or_else(|| "0".to_string());
+    }
+}
+
+fn draw_guardrails_modal(
+    ctx: &Context,
+    current: &GuardrailPolicy,
+    ui_state: &mut KanbanUiState,
+    actions: &mut Vec<HudAction>,
+) {
+    egui::Area::new(egui::Id::unique("kanban_guardrails_modal"))
+        .fade_in(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(MODAL_BG)
+                .stroke(Stroke::new(1.6, COL_PROG))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(430.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("BOARD GUARDRAILS POLICY")
+                                .font(FontId::monospace(13.0))
+                                .strong()
+                                .color(COL_PROG),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(
+                                    RichText::new("[×]")
+                                        .font(FontId::monospace(11.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .clicked()
+                            {
+                                ui_state.guardrails_modal_open = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Active runtime caps ONLY Running time (idle/blocked time never counts). Tripped caps terminate the session and flag needs_human_attention with zero auto-retry.",
+                        )
+                        .font(FontId::monospace(10.0))
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+
+                    field_label(ui, "MAX ACTIVE RUNTIME (MINUTES, 0 OR BLANK = OFF):");
+                    ui.add(
+                        TextEdit::singleline(&mut ui_state.guardrails_runtime_mins_input)
+                            .desired_width(200.0)
+                            .font(FontId::monospace(11.5))
+                            .hint_text("e.g. 60"),
+                    );
+                    ui.add_space(6.0);
+
+                    field_label(ui, "MAX CONTINUOUS IDLE/BLOCKED (MINUTES, 0 OR BLANK = OFF):");
+                    ui.add(
+                        TextEdit::singleline(&mut ui_state.guardrails_idle_mins_input)
+                            .desired_width(200.0)
+                            .font(FontId::monospace(11.5))
+                            .hint_text("0 (recommended for idle agents)"),
+                    );
+
+                    if let Some(err) = &ui_state.guardrails_error {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(err)
+                                .font(FontId::monospace(10.0))
+                                .color(COL_RED),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if action_btn(ui, "[SAVE GUARDRAILS]", COL_DONE) {
+                            let rt = parse_optional_minutes_override(
+                                &ui_state.guardrails_runtime_mins_input,
+                            );
+                            let idl = parse_optional_minutes_override(
+                                &ui_state.guardrails_idle_mins_input,
+                            );
+                            match (rt, idl) {
+                                (Ok(r), Ok(i)) => {
+                                    let mut next = current.clone();
+                                    next.max_runtime_secs = r.filter(|&v| v > 0);
+                                    next.max_idle_secs = i.filter(|&v| v > 0);
+                                    actions.push(HudAction::KanbanSetGuardrails(next));
+                                    ui_state.guardrails_error = None;
+                                    ui_state.guardrails_modal_open = false;
+                                }
+                                (Err(e), _) => {
+                                    ui_state.guardrails_error =
+                                        Some(format!("Max active runtime: {e}"));
+                                }
+                                (_, Err(e)) => {
+                                    ui_state.guardrails_error = Some(format!("Max idle: {e}"));
+                                }
+                            }
+                        }
+                        if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
+                            ui_state.guardrails_modal_open = false;
+                        }
+                    });
+                });
         });
 }
 
@@ -1711,5 +2106,30 @@ mod tests {
         assert!(parse_wip_limit_input("100").is_err());
         assert!(parse_wip_limit_input("").is_err());
         assert!(parse_wip_limit_input("abc").is_err());
+    }
+
+    #[test]
+    fn parse_optional_minutes_override_and_form_guardrails_work() {
+        assert_eq!(parse_optional_minutes_override(""), Ok(None));
+        assert_eq!(parse_optional_minutes_override("  "), Ok(None));
+        assert_eq!(parse_optional_minutes_override("0"), Ok(Some(0)));
+        assert_eq!(parse_optional_minutes_override("30"), Ok(Some(1800)));
+        assert!(parse_optional_minutes_override("-5").is_err());
+        assert!(parse_optional_minutes_override("abc").is_err());
+
+        let mut form = CreateCardForm {
+            title: "Guarded card".into(),
+            repo_path: "/tmp/repo".into(),
+            max_runtime_mins_str: "45".into(),
+            max_idle_mins_str: "0".into(),
+            ..Default::default()
+        };
+        let req = form.try_build_request().expect("valid guardrail form");
+        assert_eq!(req.guardrails.max_runtime_secs, Some(2700));
+        assert_eq!(req.guardrails.max_idle_secs, Some(0));
+
+        form.max_idle_mins_str = "bad".into();
+        assert!(form.try_build_request().is_none());
+        assert!(form.validation_error.is_some());
     }
 }

@@ -10,7 +10,7 @@ use mid_core::{
     AdapterStatus, AgentCounts, AgentSession, AgentState, HostInfo, WorkerBreakPhase,
     WorkerBreakSim,
 };
-use mid_kanban::{BoardSnapshot, now_epoch_secs};
+use mid_kanban::{BoardSnapshot, format_guardrail_duration, now_epoch_secs};
 
 // Retro corporate-slate & executive gold/emerald palette matching `kanban_view.rs` & `hud.rs`.
 const CHROME_BG: Color32 = Color32::from_rgb(9, 12, 16);
@@ -973,6 +973,30 @@ fn draw_pipeline_and_latency_panel(
                         &format!("FACTORY MERGES: {}", t.factory_merges_7d),
                         COL_GOLD,
                     );
+                    if t.total_guardrail_trips > 0 {
+                        badge_pill(
+                            ui,
+                            &format!("GUARDRAIL TRIPS: {}", t.total_guardrail_trips),
+                            COL_RED,
+                        );
+                    }
+                    let tracked_total = t
+                        .total_active_secs
+                        .saturating_add(t.total_idle_secs)
+                        .saturating_add(t.total_blocked_secs);
+                    if tracked_total > 0 {
+                        badge_pill(
+                            ui,
+                            &format!(
+                                "ACT {} · IDL {}",
+                                format_guardrail_duration(t.total_active_secs),
+                                format_guardrail_duration(
+                                    t.total_idle_secs.saturating_add(t.total_blocked_secs)
+                                )
+                            ),
+                            COL_CYAN,
+                        );
+                    }
                 });
             }
         });
@@ -1080,8 +1104,8 @@ fn draw_delivery_quality_tab(
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Grid::new("harness_perf_grid")
-                            .num_columns(9)
-                            .spacing([14.0, 6.0])
+                            .num_columns(11)
+                            .spacing([11.0, 6.0])
                             .striped(true)
                             .show(ui, |ui| {
                                 for h in [
@@ -1091,9 +1115,11 @@ fn draw_delivery_quality_tab(
                                     "DONE %",
                                     "ACTIVE",
                                     "CYCLE P50",
+                                    "ACT TIME",
                                     "RETRIES/DONE",
                                     "1ST-PASS",
                                     "BLOCKS",
+                                    "TRIPS",
                                 ] {
                                     ui.label(
                                         RichText::new(h)
@@ -1133,6 +1159,11 @@ fn draw_delivery_quality_tab(
                                             .map(format_duration_compact)
                                             .unwrap_or_else(|| "--".into()),
                                     ));
+                                    ui.label(mono_bright(&if row.active_secs > 0 {
+                                        format_guardrail_duration(row.active_secs)
+                                    } else {
+                                        "--".into()
+                                    }));
                                     ui.label(
                                         RichText::new(format!("{:.2}", row.avg_retries))
                                             .font(FontId::monospace(10.5))
@@ -1162,6 +1193,15 @@ fn draw_delivery_quality_tab(
                                         RichText::new(row.block_incidents.to_string())
                                             .font(FontId::monospace(10.5))
                                             .color(if row.block_incidents > 0 {
+                                                COL_RED
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                    );
+                                    ui.label(
+                                        RichText::new(row.guardrail_trips.to_string())
+                                            .font(FontId::monospace(10.5))
+                                            .color(if row.guardrail_trips > 0 {
                                                 COL_RED
                                             } else {
                                                 TEXT_MUTED
@@ -1230,6 +1270,28 @@ fn draw_delivery_quality_tab(
                     &t.total_lease_expirations.to_string(),
                     if t.total_lease_expirations > 0 { COL_AMBER } else { TEXT_SECONDARY },
                 );
+                stat_chip(
+                    ui,
+                    "GUARDRAIL TRIPS",
+                    &t.total_guardrail_trips.to_string(),
+                    if t.total_guardrail_trips > 0 { COL_RED } else { COL_EMERALD },
+                );
+                if t.total_active_secs > 0 || t.total_idle_secs > 0 || t.total_blocked_secs > 0 {
+                    stat_chip(
+                        ui,
+                        "ACTIVE TIME",
+                        &format_guardrail_duration(t.total_active_secs),
+                        COL_CYAN,
+                    );
+                    stat_chip(
+                        ui,
+                        "IDLE/BLK TIME",
+                        &format_guardrail_duration(
+                            t.total_idle_secs.saturating_add(t.total_blocked_secs),
+                        ),
+                        TEXT_SECONDARY,
+                    );
+                }
             });
 
             ui.add_space(8.0);
@@ -1512,6 +1574,30 @@ fn draw_delivery_quality_tab(
                                                     .font(FontId::monospace(9.5))
                                                     .color(COL_GOLD),
                                             );
+                                            if row.active_secs > 0 || row.idle_secs > 0 {
+                                                let mut dur_txt = format!(
+                                                    "ACT {}",
+                                                    format_guardrail_duration(row.active_secs)
+                                                );
+                                                if row.idle_secs > 0 {
+                                                    dur_txt.push_str(&format!(
+                                                        " · IDL {}",
+                                                        format_guardrail_duration(row.idle_secs)
+                                                    ));
+                                                }
+                                                ui.label(
+                                                    RichText::new(dur_txt)
+                                                        .font(FontId::monospace(9.0))
+                                                        .color(COL_CYAN),
+                                                );
+                                            }
+                                            if let Some(cost) = row.cost_usd {
+                                                ui.label(
+                                                    RichText::new(format!("${cost:.2}"))
+                                                        .font(FontId::monospace(9.0))
+                                                        .color(COL_EMERALD),
+                                                );
+                                            }
                                         },
                                     );
                                 });
@@ -1851,6 +1937,30 @@ fn draw_fleet_capacity_tab(
                 } else {
                     draw_labeled_bar(ui, "GPU VRAM", "N/A", 0.0, TEXT_MUTED, None);
                 }
+
+                ui.add_space(8.0);
+                let run_cap = snap
+                    .guardrails
+                    .max_runtime_secs
+                    .map(format_guardrail_duration)
+                    .unwrap_or_else(|| "OFF".to_string());
+                let idle_cap = snap
+                    .guardrails
+                    .max_idle_secs
+                    .map(format_guardrail_duration)
+                    .unwrap_or_else(|| "OFF".to_string());
+                ui.horizontal_wrapped(|ui| {
+                    badge_pill(ui, &format!("RUN CAP: {run_cap}"), COL_CYAN);
+                    badge_pill(
+                        ui,
+                        &format!("IDLE CAP: {idle_cap}"),
+                        if snap.guardrails.max_idle_secs.is_some() {
+                            COL_AMBER
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
+                });
             } else {
                 ui.label(
                     RichText::new("Host Kanban telemetry unavailable.")

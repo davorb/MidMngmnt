@@ -13,7 +13,7 @@ use mid_core::{
     AdapterStatus, AgentCounts, AgentSession, AgentState, HostInfo, OfficeLayout, PlayerState,
     WorkerBreakPhase, WorkerBreakSim,
 };
-use mid_kanban::{BoardSnapshot, CardEvent, NewCardRequest};
+use mid_kanban::{BoardSnapshot, CardEvent, GuardrailPolicy, NewCardRequest};
 use mid_voice::VoiceState;
 use std::collections::HashMap;
 
@@ -63,6 +63,7 @@ pub enum HudAction {
     KanbanDispatchCard(String),
     KanbanSetAutoDispatch(bool),
     KanbanSetMaxWip(usize),
+    KanbanSetGuardrails(GuardrailPolicy),
     KanbanClaimCard(String),
     KanbanApproveCard {
         card_id: String,

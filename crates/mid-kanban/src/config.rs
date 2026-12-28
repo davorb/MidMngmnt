@@ -1,4 +1,5 @@
 use crate::harness::{HarnessConfig, default_harnesses};
+use crate::model::{DEFAULT_MAX_RUNTIME_SECS, GuardrailPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,9 +15,25 @@ pub struct FactoryConfig {
     pub min_free_vram_gb: f64,
     pub lease_secs: u64,
     pub heartbeat_secs: u64,
+    /// Board-wide default active-running wall-clock cap per attempt (`None` = unlimited).
+    #[serde(default = "default_cfg_max_runtime_secs")]
+    pub max_runtime_secs: Option<u64>,
+    /// Optional board-wide continuous idle/blocked cap (`None` = unlimited; safe for idle agents).
+    #[serde(default)]
+    pub max_idle_secs: Option<u64>,
+    /// Optional future-ready total token budget cap per card (`None` = unlimited).
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    /// Optional future-ready USD cost budget cap per card (`None` = unlimited).
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
     pub auto_cleanup_worktree_on_done: bool,
     pub default_harness: String,
     pub harnesses: BTreeMap<String, HarnessConfig>,
+}
+
+const fn default_cfg_max_runtime_secs() -> Option<u64> {
+    Some(DEFAULT_MAX_RUNTIME_SECS)
 }
 
 impl Default for FactoryConfig {
@@ -30,6 +47,10 @@ impl Default for FactoryConfig {
             min_free_vram_gb: 1.0,
             lease_secs: 90,
             heartbeat_secs: 30,
+            max_runtime_secs: Some(DEFAULT_MAX_RUNTIME_SECS),
+            max_idle_secs: None,
+            max_tokens: None,
+            max_cost_usd: None,
             auto_cleanup_worktree_on_done: false,
             default_harness: "agy".to_string(),
             harnesses: default_harnesses(),
@@ -107,6 +128,16 @@ impl FactoryConfig {
     /// Directory where direct-process logs are captured.
     pub fn logs_dir(&self) -> PathBuf {
         self.state_dir.join("logs")
+    }
+
+    /// Return the default board-wide `GuardrailPolicy` derived from this configuration.
+    pub fn default_guardrails(&self) -> GuardrailPolicy {
+        GuardrailPolicy {
+            max_runtime_secs: self.max_runtime_secs.filter(|&v| v > 0),
+            max_idle_secs: self.max_idle_secs.filter(|&v| v > 0),
+            max_tokens: self.max_tokens.filter(|&v| v > 0),
+            max_cost_usd: self.max_cost_usd.filter(|v| v.is_finite() && *v > 0.0),
+        }
     }
 
     /// Look up a configured harness by name, falling back to `default_harness` if `name` is empty.

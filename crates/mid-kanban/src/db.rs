@@ -1,7 +1,8 @@
 use crate::config::FactoryConfig;
 use crate::model::{
-    ActorKind, Card, CardEvent, CardStatus, KanbanError, KanbanSummary, NewCardRequest,
-    PragmaStatus, ResourceProfile, SweepOutcome, UpdateCardRequest,
+    ActorKind, Card, CardEvent, CardStatus, CardTelemetry, GuardrailOverrides, GuardrailPolicy,
+    GuardrailTrip, KanbanError, KanbanSummary, NewCardRequest, PragmaStatus, ResourceProfile,
+    SweepOutcome, TelemetryState, UpdateCardRequest,
 };
 use crate::resources::{GateDecision, ResourceSnapshot, evaluate_resource_gate};
 use chrono::Utc;
@@ -102,6 +103,10 @@ impl KanbanStore {
         let weight = req.resource_profile.weight.max(1);
         let est_ram_gb = sanitize_opt_nonneg(req.resource_profile.est_ram_gb, "est_ram_gb")?;
         let est_vram_gb = sanitize_opt_nonneg(req.resource_profile.est_vram_gb, "est_vram_gb")?;
+        let max_runtime_secs = req.guardrails.max_runtime_secs.map(|v| v as i64);
+        let max_idle_secs = req.guardrails.max_idle_secs.map(|v| v as i64);
+        let max_tokens = req.guardrails.max_tokens.map(|v| v as i64);
+        let max_cost_usd = sanitize_opt_nonneg(req.guardrails.max_cost_usd, "max_cost_usd")?;
 
         let card_id = generate_card_id();
 
@@ -114,6 +119,7 @@ impl KanbanStore {
                 herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
                 heartbeat_at, retry_count, max_retries, needs_human_attention,
                 is_blocked, blocked_reason, blocked_kind, blocked_at,
+                max_runtime_secs, max_idle_secs, max_tokens, max_cost_usd,
                 created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, 'TODO', ?7,
@@ -121,7 +127,8 @@ impl KanbanStore {
                 NULL, NULL, NULL, NULL,
                 NULL, 0, ?12, 0,
                 0, NULL, NULL, NULL,
-                ?13, ?13
+                ?13, ?14, ?15, ?16,
+                ?17, ?17
             )",
             params![
                 card_id,
@@ -136,6 +143,10 @@ impl KanbanStore {
                 est_ram_gb,
                 est_vram_gb,
                 max_retries as i64,
+                max_runtime_secs,
+                max_idle_secs,
+                max_tokens,
+                max_cost_usd,
                 now,
             ],
         )?;
@@ -155,6 +166,10 @@ impl KanbanStore {
                 "est_ram_gb": est_ram_gb,
                 "est_vram_gb": est_vram_gb,
                 "max_retries": max_retries,
+                "max_runtime_secs": req.guardrails.max_runtime_secs,
+                "max_idle_secs": req.guardrails.max_idle_secs,
+                "max_tokens": req.guardrails.max_tokens,
+                "max_cost_usd": max_cost_usd,
             }),
             now,
         )?;
@@ -219,13 +234,23 @@ impl KanbanStore {
         if let Some(max_retries) = req.max_retries {
             card.max_retries = max_retries;
         }
+        if let Some(guardrails) = req.guardrails {
+            card.guardrails = GuardrailOverrides {
+                max_runtime_secs: guardrails.max_runtime_secs,
+                max_idle_secs: guardrails.max_idle_secs,
+                max_tokens: guardrails.max_tokens,
+                max_cost_usd: sanitize_opt_nonneg(guardrails.max_cost_usd, "max_cost_usd")?,
+            };
+        }
 
         tx.execute(
             "UPDATE cards SET
                 title = ?1, spec = ?2, repo_path = ?3, base_branch = ?4,
                 harness = ?5, use_worktree = ?6, weight = ?7, est_ram_gb = ?8,
-                est_vram_gb = ?9, max_retries = ?10, updated_at = ?11
-             WHERE id = ?12",
+                est_vram_gb = ?9, max_retries = ?10,
+                max_runtime_secs = ?11, max_idle_secs = ?12, max_tokens = ?13, max_cost_usd = ?14,
+                updated_at = ?15
+             WHERE id = ?16",
             params![
                 card.title,
                 card.spec,
@@ -237,6 +262,10 @@ impl KanbanStore {
                 card.resource_profile.est_ram_gb,
                 card.resource_profile.est_vram_gb,
                 card.max_retries as i64,
+                card.guardrails.max_runtime_secs.map(|v| v as i64),
+                card.guardrails.max_idle_secs.map(|v| v as i64),
+                card.guardrails.max_tokens.map(|v| v as i64),
+                card.guardrails.max_cost_usd,
                 now,
                 card_id,
             ],
@@ -471,6 +500,12 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                run_active_secs = 0,
+                run_idle_secs = 0,
+                telemetry_state = NULL,
+                telemetry_updated_at = ?3,
+                guardrail_kind = NULL,
+                guardrail_reason = NULL,
                 updated_at = ?3
              WHERE id = ?4 AND status = 'TODO'",
             params![owner, lease_expires_at, now, chosen.id],
@@ -726,6 +761,9 @@ impl KanbanStore {
             });
         }
 
+        let (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs) =
+            flush_telemetry_totals(&card.telemetry, now);
+
         tx.execute(
             "UPDATE cards SET
                 status = 'IN_REVIEW',
@@ -735,9 +773,24 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
-                updated_at = ?1
-             WHERE id = ?2",
-            params![now, card_id],
+                active_secs = ?1,
+                idle_secs = ?2,
+                blocked_secs = ?3,
+                run_active_secs = ?4,
+                run_idle_secs = ?5,
+                telemetry_state = NULL,
+                telemetry_updated_at = NULL,
+                updated_at = ?6
+             WHERE id = ?7",
+            params![
+                active_secs as i64,
+                idle_secs as i64,
+                blocked_secs as i64,
+                run_active_secs as i64,
+                run_idle_secs as i64,
+                now,
+                card_id
+            ],
         )?;
 
         insert_event(
@@ -788,6 +841,8 @@ impl KanbanStore {
 
         let new_retry_count = card.retry_count.saturating_add(1);
         let needs_attention = new_retry_count > card.max_retries;
+        let (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs) =
+            flush_telemetry_totals(&card.telemetry, now);
 
         tx.execute(
             "UPDATE cards SET
@@ -800,11 +855,23 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
-                updated_at = ?3
-             WHERE id = ?4",
+                active_secs = ?3,
+                idle_secs = ?4,
+                blocked_secs = ?5,
+                run_active_secs = ?6,
+                run_idle_secs = ?7,
+                telemetry_state = NULL,
+                telemetry_updated_at = NULL,
+                updated_at = ?8
+             WHERE id = ?9",
             params![
                 new_retry_count as i64,
                 bool_to_int(needs_attention),
+                active_secs as i64,
+                idle_secs as i64,
+                blocked_secs as i64,
+                run_active_secs as i64,
+                run_idle_secs as i64,
                 now,
                 card_id
             ],
@@ -1056,6 +1123,12 @@ impl KanbanStore {
                 lease_owner = ?1,
                 lease_expires_at = ?2,
                 heartbeat_at = ?3,
+                run_active_secs = 0,
+                run_idle_secs = 0,
+                telemetry_state = NULL,
+                telemetry_updated_at = ?4,
+                guardrail_kind = NULL,
+                guardrail_reason = NULL,
                 updated_at = ?4
              WHERE id = ?5",
             params![owner_opt, lease_expires_at, heartbeat_at, now, card_id],
@@ -1119,6 +1192,12 @@ impl KanbanStore {
                 retry_count = 0,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
+                run_active_secs = 0,
+                run_idle_secs = 0,
+                telemetry_state = NULL,
+                telemetry_updated_at = NULL,
+                guardrail_kind = NULL,
+                guardrail_reason = NULL,
                 updated_at = ?1
              WHERE id = ?2",
             params![now, card_id],
@@ -1173,6 +1252,9 @@ impl KanbanStore {
                 "requeued_todo"
             };
 
+            let (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs) =
+                flush_telemetry_totals(&card.telemetry, now);
+
             tx.execute(
                 "UPDATE cards SET
                     status = 'TODO',
@@ -1184,11 +1266,23 @@ impl KanbanStore {
                     blocked_reason = NULL,
                     blocked_kind = NULL,
                     blocked_at = NULL,
-                    updated_at = ?3
-                 WHERE id = ?4",
+                    active_secs = ?3,
+                    idle_secs = ?4,
+                    blocked_secs = ?5,
+                    run_active_secs = ?6,
+                    run_idle_secs = ?7,
+                    telemetry_state = NULL,
+                    telemetry_updated_at = NULL,
+                    updated_at = ?8
+                 WHERE id = ?9",
                 params![
                     new_retry_count as i64,
                     bool_to_int(needs_attention),
+                    active_secs as i64,
+                    idle_secs as i64,
+                    blocked_secs as i64,
+                    run_active_secs as i64,
+                    run_idle_secs as i64,
                     now,
                     card.id
                 ],
@@ -1307,6 +1401,264 @@ impl KanbanStore {
             .filter(|&v| v >= 1))
     }
 
+    /// Accumulate elapsed active/idle/blocked duration on an `IN_PROGRESS` card atomically.
+    /// Uses `telemetry_updated_at` inside a `BEGIN IMMEDIATE` transaction so concurrent monitors
+    /// never double-count elapsed time, and persists state across restarts.
+    pub fn tick_card_telemetry(
+        &self,
+        card_id: &str,
+        observed: TelemetryState,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Ok(card);
+        }
+
+        let (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs) =
+            advance_telemetry_totals(&card.telemetry, observed, now);
+
+        tx.execute(
+            "UPDATE cards SET
+                active_secs = ?1,
+                idle_secs = ?2,
+                blocked_secs = ?3,
+                run_active_secs = ?4,
+                run_idle_secs = ?5,
+                telemetry_state = ?6,
+                telemetry_updated_at = ?7
+             WHERE id = ?8",
+            params![
+                active_secs as i64,
+                idle_secs as i64,
+                blocked_secs as i64,
+                run_active_secs as i64,
+                run_idle_secs as i64,
+                observed.as_str(),
+                now,
+                card_id
+            ],
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Record optional incremental token and/or USD cost usage on a card (future-ready hook).
+    pub fn record_usage(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        input_tokens_delta: Option<u64>,
+        output_tokens_delta: Option<u64>,
+        cost_usd_delta: Option<f64>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let cost_delta = sanitize_opt_nonneg(cost_usd_delta, "cost_usd")?;
+        if input_tokens_delta.is_none()
+            && output_tokens_delta.is_none()
+            && cost_delta.is_none()
+        {
+            return Err(KanbanError::Validation(
+                "at least one of input_tokens, output_tokens, or cost_usd must be provided".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        let new_input = match (card.telemetry.input_tokens, input_tokens_delta) {
+            (Some(cur), Some(d)) => Some(cur.saturating_add(d)),
+            (None, Some(d)) => Some(d),
+            (cur, None) => cur,
+        };
+        let new_output = match (card.telemetry.output_tokens, output_tokens_delta) {
+            (Some(cur), Some(d)) => Some(cur.saturating_add(d)),
+            (None, Some(d)) => Some(d),
+            (cur, None) => cur,
+        };
+        let new_cost = match (card.telemetry.cost_usd, cost_delta) {
+            (Some(cur), Some(d)) => Some(cur + d),
+            (None, Some(d)) => Some(d),
+            (cur, None) => cur,
+        };
+
+        tx.execute(
+            "UPDATE cards SET
+                input_tokens = ?1,
+                output_tokens = ?2,
+                cost_usd = ?3,
+                updated_at = ?4
+             WHERE id = ?5",
+            params![
+                new_input.map(|v| v as i64),
+                new_output.map(|v| v as i64),
+                new_cost,
+                now,
+                card_id
+            ],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "usage_recorded",
+            &json!({
+                "input_tokens_delta": input_tokens_delta,
+                "output_tokens_delta": output_tokens_delta,
+                "cost_usd_delta": cost_delta,
+                "input_tokens_total": new_input,
+                "output_tokens_total": new_output,
+                "cost_usd_total": new_cost,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Trip a hard guardrail on an `IN_PROGRESS` card: pauses it back to `TODO` with
+    /// `needs_human_attention = true`, **without incrementing `retry_count`** (zero auto-retry),
+    /// clears the lease, records the guardrail kind/reason, and appends a typed `guardrail_tripped`
+    /// audit event.
+    pub fn trip_guardrail(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        trip: &GuardrailTrip,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::Todo,
+                reason: "only IN_PROGRESS cards can trip guardrails".into(),
+            });
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'TODO',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                needs_human_attention = 1,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                telemetry_state = NULL,
+                telemetry_updated_at = NULL,
+                guardrail_kind = ?1,
+                guardrail_reason = ?2,
+                updated_at = ?3
+             WHERE id = ?4",
+            params![trip.kind.as_str(), trip.reason, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "guardrail_tripped",
+            &json!({
+                "guardrail": trip.kind.as_str(),
+                "limit": trip.limit,
+                "observed": trip.observed,
+                "reason": trip.reason,
+                "active_secs": card.telemetry.active_secs,
+                "idle_secs": card.telemetry.idle_secs,
+                "blocked_secs": card.telemetry.blocked_secs,
+                "run_active_secs": card.telemetry.run_active_secs,
+                "run_idle_secs": card.telemetry.run_idle_secs,
+                "input_tokens": card.telemetry.input_tokens,
+                "output_tokens": card.telemetry.output_tokens,
+                "cost_usd": card.telemetry.cost_usd,
+                "needs_human_attention": true,
+                "auto_retry": false,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Read the board-wide guardrail policy, overlaying persisted `board_settings` on `defaults`.
+    pub fn get_guardrails(&self, defaults: &GuardrailPolicy) -> Result<GuardrailPolicy, KanbanError> {
+        let max_runtime_secs = match self.get_setting(SETTING_MAX_RUNTIME_SECS)? {
+            Some(raw) => parse_opt_u64_setting(&raw),
+            None => defaults.max_runtime_secs.filter(|&v| v > 0),
+        };
+        let max_idle_secs = match self.get_setting(SETTING_MAX_IDLE_SECS)? {
+            Some(raw) => parse_opt_u64_setting(&raw),
+            None => defaults.max_idle_secs.filter(|&v| v > 0),
+        };
+        let max_tokens = match self.get_setting(SETTING_MAX_TOKENS)? {
+            Some(raw) => parse_opt_u64_setting(&raw),
+            None => defaults.max_tokens.filter(|&v| v > 0),
+        };
+        let max_cost_usd = match self.get_setting(SETTING_MAX_COST_USD)? {
+            Some(raw) => parse_opt_f64_setting(&raw),
+            None => defaults.max_cost_usd.filter(|v| v.is_finite() && *v > 0.0),
+        };
+        Ok(GuardrailPolicy {
+            max_runtime_secs,
+            max_idle_secs,
+            max_tokens,
+            max_cost_usd,
+        })
+    }
+
+    /// Persist the board-wide guardrail policy to `board_settings`.
+    pub fn set_guardrails(
+        &self,
+        policy: &GuardrailPolicy,
+        now: i64,
+    ) -> Result<GuardrailPolicy, KanbanError> {
+        let normalized = GuardrailPolicy {
+            max_runtime_secs: policy.max_runtime_secs.filter(|&v| v > 0),
+            max_idle_secs: policy.max_idle_secs.filter(|&v| v > 0),
+            max_tokens: policy.max_tokens.filter(|&v| v > 0),
+            max_cost_usd: sanitize_opt_nonneg(policy.max_cost_usd, "max_cost_usd")?
+                .filter(|&v| v > 0.0),
+        };
+        self.set_setting(
+            SETTING_MAX_RUNTIME_SECS,
+            &format_opt_u64_setting(normalized.max_runtime_secs),
+            now,
+        )?;
+        self.set_setting(
+            SETTING_MAX_IDLE_SECS,
+            &format_opt_u64_setting(normalized.max_idle_secs),
+            now,
+        )?;
+        self.set_setting(
+            SETTING_MAX_TOKENS,
+            &format_opt_u64_setting(normalized.max_tokens),
+            now,
+        )?;
+        self.set_setting(
+            SETTING_MAX_COST_USD,
+            &format_opt_f64_setting(normalized.max_cost_usd),
+            now,
+        )?;
+        Ok(normalized)
+    }
+
     /// Persist the board-level WIP limit (`>= 1`).
     /// Note: this only configures the user WIP ceiling and never bypasses CPU/RAM/VRAM resource gates.
     pub fn set_max_wip(&self, max_wip: usize, now: i64) -> Result<usize, KanbanError> {
@@ -1332,7 +1684,11 @@ const SELECT_CARD_COLS: &str = "SELECT
     herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
     heartbeat_at, retry_count, max_retries, needs_human_attention,
     is_blocked, blocked_reason, blocked_kind, blocked_at,
-    created_at, updated_at";
+    created_at, updated_at,
+    max_runtime_secs, max_idle_secs, max_tokens, max_cost_usd,
+    active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs,
+    telemetry_state, telemetry_updated_at, input_tokens, output_tokens, cost_usd,
+    guardrail_kind, guardrail_reason";
 
 fn get_card_in_tx(tx: &rusqlite::Transaction<'_>, card_id: &str) -> Result<Card, KanbanError> {
     let mut stmt = tx.prepare(&format!("{SELECT_CARD_COLS} FROM cards WHERE id = ?1"))?;
@@ -1400,6 +1756,26 @@ fn row_to_card(row: &Row<'_>) -> rusqlite::Result<Card> {
         blocked_reason: row.get(23)?,
         blocked_kind: row.get(24)?,
         blocked_at: row.get(25)?,
+        guardrails: GuardrailOverrides {
+            max_runtime_secs: row.get::<_, Option<i64>>(28)?.map(|v| v.max(0) as u64),
+            max_idle_secs: row.get::<_, Option<i64>>(29)?.map(|v| v.max(0) as u64),
+            max_tokens: row.get::<_, Option<i64>>(30)?.map(|v| v.max(0) as u64),
+            max_cost_usd: row.get(31)?,
+        },
+        telemetry: CardTelemetry {
+            active_secs: row.get::<_, i64>(32)?.max(0) as u64,
+            idle_secs: row.get::<_, i64>(33)?.max(0) as u64,
+            blocked_secs: row.get::<_, i64>(34)?.max(0) as u64,
+            run_active_secs: row.get::<_, i64>(35)?.max(0) as u64,
+            run_idle_secs: row.get::<_, i64>(36)?.max(0) as u64,
+            last_state: row.get(37)?,
+            last_state_at: row.get(38)?,
+            input_tokens: row.get::<_, Option<i64>>(39)?.map(|v| v.max(0) as u64),
+            output_tokens: row.get::<_, Option<i64>>(40)?.map(|v| v.max(0) as u64),
+            cost_usd: row.get(41)?,
+        },
+        guardrail_kind: row.get(42)?,
+        guardrail_reason: row.get(43)?,
         created_at: row.get(26)?,
         updated_at: row.get(27)?,
     })
@@ -1512,12 +1888,161 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
         )?;
     }
 
+    if current < 4 {
+        tx.execute_batch(
+            "ALTER TABLE cards ADD COLUMN max_runtime_secs INTEGER;
+             ALTER TABLE cards ADD COLUMN max_idle_secs INTEGER;
+             ALTER TABLE cards ADD COLUMN max_tokens INTEGER;
+             ALTER TABLE cards ADD COLUMN max_cost_usd REAL;
+             ALTER TABLE cards ADD COLUMN active_secs INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN idle_secs INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN blocked_secs INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN run_active_secs INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN run_idle_secs INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN telemetry_state TEXT;
+             ALTER TABLE cards ADD COLUMN telemetry_updated_at INTEGER;
+             ALTER TABLE cards ADD COLUMN input_tokens INTEGER;
+             ALTER TABLE cards ADD COLUMN output_tokens INTEGER;
+             ALTER TABLE cards ADD COLUMN cost_usd REAL;
+             ALTER TABLE cards ADD COLUMN guardrail_kind TEXT;
+             ALTER TABLE cards ADD COLUMN guardrail_reason TEXT;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
 
 const SETTING_AUTO_DISPATCH: &str = "auto_dispatch";
 const SETTING_MAX_WIP: &str = "max_wip";
+const SETTING_MAX_RUNTIME_SECS: &str = "max_runtime_secs";
+const SETTING_MAX_IDLE_SECS: &str = "max_idle_secs";
+const SETTING_MAX_TOKENS: &str = "max_tokens";
+const SETTING_MAX_COST_USD: &str = "max_cost_usd";
+
+fn parse_opt_u64_setting(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+fn parse_opt_f64_setting(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn format_opt_u64_setting(val: Option<u64>) -> String {
+    match val.filter(|&v| v > 0) {
+        Some(v) => v.to_string(),
+        None => "none".to_string(),
+    }
+}
+
+fn format_opt_f64_setting(val: Option<f64>) -> String {
+    match val.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(v) => format!("{v:.6}"),
+        None => "none".to_string(),
+    }
+}
+
+fn advance_telemetry_totals(
+    telemetry: &CardTelemetry,
+    observed: TelemetryState,
+    now: i64,
+) -> (u64, u64, u64, u64, u64) {
+    let delta = match telemetry.last_state_at {
+        Some(prev) if now > prev => (now - prev) as u64,
+        _ => 0,
+    };
+    let prev_state = telemetry
+        .last_state
+        .as_deref()
+        .and_then(TelemetryState::from_db_str);
+    let bucket = prev_state.unwrap_or(observed);
+
+    let mut active_secs = telemetry.active_secs;
+    let mut idle_secs = telemetry.idle_secs;
+    let mut blocked_secs = telemetry.blocked_secs;
+    let mut run_active_secs = telemetry.run_active_secs;
+    let mut run_idle_secs = telemetry.run_idle_secs;
+
+    match bucket {
+        TelemetryState::Running => {
+            active_secs = active_secs.saturating_add(delta);
+            run_active_secs = run_active_secs.saturating_add(delta);
+        }
+        TelemetryState::Idle => {
+            idle_secs = idle_secs.saturating_add(delta);
+            run_idle_secs = run_idle_secs.saturating_add(delta);
+        }
+        TelemetryState::Blocked => {
+            blocked_secs = blocked_secs.saturating_add(delta);
+            run_idle_secs = run_idle_secs.saturating_add(delta);
+        }
+    }
+
+    if observed == TelemetryState::Running || prev_state == Some(TelemetryState::Running) {
+        run_idle_secs = 0;
+    }
+
+    (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs)
+}
+
+fn flush_telemetry_totals(telemetry: &CardTelemetry, now: i64) -> (u64, u64, u64, u64, u64) {
+    let Some(prev) = telemetry.last_state_at else {
+        return (
+            telemetry.active_secs,
+            telemetry.idle_secs,
+            telemetry.blocked_secs,
+            telemetry.run_active_secs,
+            telemetry.run_idle_secs,
+        );
+    };
+    let delta = if now > prev { (now - prev) as u64 } else { 0 };
+    let bucket = telemetry
+        .last_state
+        .as_deref()
+        .and_then(TelemetryState::from_db_str)
+        .unwrap_or(TelemetryState::Running);
+    let mut active_secs = telemetry.active_secs;
+    let mut idle_secs = telemetry.idle_secs;
+    let mut blocked_secs = telemetry.blocked_secs;
+    let mut run_active_secs = telemetry.run_active_secs;
+    let mut run_idle_secs = telemetry.run_idle_secs;
+    match bucket {
+        TelemetryState::Running => {
+            active_secs = active_secs.saturating_add(delta);
+            run_active_secs = run_active_secs.saturating_add(delta);
+        }
+        TelemetryState::Idle => {
+            idle_secs = idle_secs.saturating_add(delta);
+            run_idle_secs = run_idle_secs.saturating_add(delta);
+        }
+        TelemetryState::Blocked => {
+            blocked_secs = blocked_secs.saturating_add(delta);
+            run_idle_secs = run_idle_secs.saturating_add(delta);
+        }
+    }
+    (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs)
+}
 
 fn generate_card_id() -> String {
     let raw = Uuid::new_v4().simple().to_string();
