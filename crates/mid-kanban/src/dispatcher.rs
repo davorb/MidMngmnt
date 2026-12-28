@@ -1,8 +1,11 @@
 use crate::db::now_epoch_secs;
-use crate::harness::{ConfigurableHarness, DispatchCommand, HarnessAdapter, render_card_prompt};
+use crate::harness::{
+    ConfigurableHarness, DispatchCommand, HarnessAdapter, render_card_prompt,
+    render_pre_review_prompt,
+};
 use crate::model::{
     ActorKind, Card, CardStatus, GuardrailKind, GuardrailPolicy, GuardrailTrip, KanbanError,
-    SweepOutcome, TelemetryState, format_guardrail_duration,
+    ReviewStage, SweepOutcome, TelemetryState, format_guardrail_duration,
 };
 use crate::service::BoardService;
 use crate::worktree::MergeResult;
@@ -1155,6 +1158,34 @@ pub struct DispatchOutcome {
     pub resume_strategy: Option<String>,
 }
 
+/// Outcome of `FactoryDispatcher::submit_review`, including whether the optional automated
+/// pre-human reviewer / QA / breaker stage was dispatched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubmitReviewOutcome {
+    pub card: Card,
+    pub pre_review_dispatched: bool,
+    pub reviewer_session: Option<LaunchedSession>,
+}
+
+/// Outcome of launching the automated pre-human reviewer / QA / breaker agent on a card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreReviewDispatchOutcome {
+    pub card: Card,
+    pub role: String,
+    pub harness: String,
+    pub prompt_file: PathBuf,
+    pub session: LaunchedSession,
+}
+
+/// Outcome of an automated pre-human reviewer rejecting work and bouncing findings back
+/// to the primary coding agent (or escalating to human review after `max_rounds`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreReviewBounceOutcome {
+    pub card: Card,
+    pub escalated_to_human: bool,
+    pub bounced_dispatch: Option<DispatchOutcome>,
+}
+
 /// Summary of a single stateless active-session reconciliation pass across `IN_PROGRESS` cards.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileOutcome {
@@ -1407,13 +1438,244 @@ impl FactoryDispatcher {
         let card = self
             .service
             .reject(card_id, actor, review_note, Some(owner))?;
+        self.resume_primary_agent_with_feedback(
+            &card,
+            review_note,
+            owner,
+            "HUMAN REVIEW REJECTED",
+            "reject_and_resume",
+        )
+    }
+
+    /// Submit an `IN_PROGRESS` card for review through the full automated pipeline:
+    /// 1. Runs the verification gate (clean-worktree + configured build/test/lint commands).
+    ///    On failure, returns `KanbanError::VerificationFailed` with full stderr so failing
+    ///    work bounces back to the agent before a human ever sees it.
+    /// 2. If verification passes and the optional pre-human reviewer stage is enabled,
+    ///    immediately launches the second-pass QA / breaker reviewer agent.
+    /// 3. Otherwise moves the card directly to `IN_REVIEW` (`READY_FOR_HUMAN`).
+    pub fn submit_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        summary: &str,
+        diff_ref: Option<&str>,
+    ) -> Result<SubmitReviewOutcome, KanbanError> {
+        let card = self.service.submit_review(card_id, actor, summary, diff_ref)?;
+        if card.review_stage == ReviewStage::PendingAutoReview {
+            let pre = self.dispatch_pre_review(&card.id)?;
+            return Ok(SubmitReviewOutcome {
+                card: pre.card,
+                pre_review_dispatched: true,
+                reviewer_session: Some(pre.session),
+            });
+        }
+        Ok(SubmitReviewOutcome {
+            card,
+            pre_review_dispatched: false,
+            reviewer_session: None,
+        })
+    }
+
+    /// Dispatch the automated second-pass reviewer / QA / breaker agent for `card_id`.
+    /// Works both automatically after verification (`PendingAutoReview`) and when manually
+    /// triggered by a human operator on an `IN_REVIEW` card.
+    pub fn dispatch_pre_review(
+        &self,
+        card_id: &str,
+    ) -> Result<PreReviewDispatchOutcome, KanbanError> {
+        let card = self.service.get_card(card_id)?;
+        let sys = ActorKind::system("dispatcher");
+        let workdir = PathBuf::from(card.effective_workdir());
+        let vcfg = self.service.resolve_verification_config(&card)?;
+        let pre_cfg = &vcfg.pre_review;
+
+        let role = if pre_cfg.role.trim().is_empty() {
+            crate::verify::DEFAULT_PRE_REVIEW_ROLE.to_string()
+        } else {
+            pre_cfg.role.trim().to_string()
+        };
+        let reviewer_harness_name = pre_cfg
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(card.harness.as_str())
+            .to_string();
+
+        let events = self.service.list_card_events(&card.id)?;
+        let preview = self.service.review_preview(&card.id, None)?;
+        let prompt_text = render_pre_review_prompt(
+            &card,
+            &workdir,
+            &self.service.config().state_dir,
+            pre_cfg,
+            &preview,
+            &events,
+        );
+        let round = card.pre_review_rounds + 1;
+        let prompt_file =
+            self.write_named_prompt_file(&format!("{}-qa-r{round}.md", card.id), &prompt_text)?;
+
+        let harness = self.resolve_harness(&reviewer_harness_name)?;
+        let mut cmd = harness.build_start_command(&card, &workdir, &prompt_file, &prompt_text)?;
+        cmd.env
+            .insert("MID_REVIEWER_ROLE".to_string(), role.clone());
+        cmd.env
+            .insert("MID_REVIEW_ROUND".to_string(), round.to_string());
+
+        let log_path = self
+            .service
+            .config()
+            .logs_dir()
+            .join(format!("{}-qa-r{round}.log", card.id));
+        let session_name = make_reviewer_session_name(&card.id);
+
+        let launched = self
+            .launcher
+            .launch(&session_name, &card.id, &cmd, &log_path)?;
+        let fallback_owner = card
+            .lease_owner
+            .as_deref()
+            .unwrap_or("midmngmnt-qa")
+            .to_string();
+        let updated = self.service.store().start_pre_review(
+            &card.id,
+            launched.herdr_session_id.as_deref(),
+            &role,
+            &reviewer_harness_name,
+            Some(&fallback_owner),
+            self.service.config().lease_secs,
+            &sys,
+            now_epoch_secs(),
+        )?;
+
+        Ok(PreReviewDispatchOutcome {
+            card: updated,
+            role,
+            harness: reviewer_harness_name,
+            prompt_file,
+            session: launched,
+        })
+    }
+
+    /// Record an automated pre-human reviewer PASS verdict, escalate the card to `IN_REVIEW`
+    /// (`READY_FOR_HUMAN`), and close the reviewer's console session (leaving the primary
+    /// agent's session intact).
+    pub fn pre_review_pass(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        qa_summary: &str,
+    ) -> Result<Card, KanbanError> {
+        let before = self.service.get_card(card_id)?;
+        let reviewer_sid = before.reviewer_session_id.clone();
+        let updated = self.service.pre_review_pass(card_id, actor, qa_summary)?;
+        if let Some(rsid) = reviewer_sid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = self.launcher.terminate_for_card(rsid, card_id, false);
+        }
+        Ok(updated)
+    }
+
+    /// Record an automated pre-human reviewer REJECT verdict with findings, close the reviewer
+    /// session, and either:
+    /// - bounce the findings back to the primary agent via context-preserving resume (when under
+    ///   `max_rounds`), OR
+    /// - escalate to human review with `needs_human_attention = true` once `max_rounds` is reached.
+    pub fn pre_review_reject_and_bounce(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        findings: &str,
+        fallback_owner: &str,
+    ) -> Result<PreReviewBounceOutcome, KanbanError> {
+        let before = self.service.get_card(card_id)?;
+        let reviewer_sid = before.reviewer_session_id.clone();
+        let owner = before
+            .lease_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_owner)
+            .to_string();
+
+        let (card, escalated) = self.service.pre_review_reject(card_id, actor, findings)?;
+        if let Some(rsid) = reviewer_sid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = self.launcher.terminate_for_card(rsid, card_id, false);
+        }
+
+        if escalated {
+            return Ok(PreReviewBounceOutcome {
+                card,
+                escalated_to_human: true,
+                bounced_dispatch: None,
+            });
+        }
+
+        if card.lease_owner.as_deref() == Some(owner.as_str()) {
+            let _ = self.service.heartbeat(&card.id, &owner);
+        }
+        let bounced = self.resume_primary_agent_with_feedback(
+            &card,
+            findings,
+            &owner,
+            "AUTOMATED PRE-HUMAN QA/BREAKER REVIEW REJECTED",
+            "pre_review_bounce",
+        )?;
+        Ok(PreReviewBounceOutcome {
+            card: bounced.card.clone(),
+            escalated_to_human: false,
+            bounced_dispatch: Some(bounced),
+        })
+    }
+
+    /// Escalate an active automated pre-human review straight to `IN_REVIEW` (closing any live
+    /// reviewer session cleanly).
+    pub fn escalate_pre_review_to_human(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        needs_attention: bool,
+    ) -> Result<Card, KanbanError> {
+        let before = self.service.get_card(card_id)?;
+        let reviewer_sid = before.reviewer_session_id.clone();
+        let updated = self
+            .service
+            .escalate_pre_review(card_id, actor, reason, needs_attention)?;
+        if let Some(rsid) = reviewer_sid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = self.launcher.terminate_for_card(rsid, card_id, false);
+        }
+        Ok(updated)
+    }
+
+    fn resume_primary_agent_with_feedback(
+        &self,
+        card: &Card,
+        feedback: &str,
+        owner: &str,
+        followup_heading: &str,
+        err_context: &str,
+    ) -> Result<DispatchOutcome, KanbanError> {
         let sys = ActorKind::system("dispatcher");
         let workdir = match self.service.prepare_workdir(&card.id, &sys) {
             Ok(w) => w,
             Err(e) => {
                 return self.fail_after_in_progress(
                     &card.id,
-                    "reject_and_resume worktree preparation failed",
+                    &format!("{err_context} worktree preparation failed"),
                     e,
                 );
             }
@@ -1423,25 +1685,25 @@ impl FactoryDispatcher {
             Err(e) => {
                 return self.fail_after_in_progress(
                     &card.id,
-                    "reject_and_resume failed loading card events",
+                    &format!("{err_context} failed loading card events"),
                     e,
                 );
             }
         };
         let prompt_text = render_card_prompt(
-            &card,
+            card,
             &workdir,
             owner,
             &self.service.config().state_dir,
             &events,
-            Some(review_note),
+            Some(feedback),
         );
         let prompt_file = match self.write_prompt_file(&card.id, &prompt_text) {
             Ok(p) => p,
             Err(e) => {
                 return self.fail_after_in_progress(
                     &card.id,
-                    "reject_and_resume failed writing prompt file",
+                    &format!("{err_context} failed writing prompt file"),
                     e,
                 );
             }
@@ -1457,9 +1719,9 @@ impl FactoryDispatcher {
                 .is_ok_and(|st| st.is_live())
         {
             let followup = format!(
-                "HUMAN REVIEW REJECTED card {}: {}\nPlease address this feedback, re-verify, and re-submit via `mid-factory board review {}`.",
+                "{followup_heading} card {}: {}\nPlease address this feedback, commit your fixes, re-verify, and re-submit via `mid-factory board review {}`.",
                 card.id,
-                review_note.trim(),
+                feedback.trim(),
                 card.id
             );
             if matches!(self.launcher.send_followup(&console_id, &followup), Ok(true)) {
@@ -1497,7 +1759,7 @@ impl FactoryDispatcher {
             Err(e) => {
                 return self.fail_after_in_progress(
                     &card.id,
-                    "reject_and_resume failed resolving harness",
+                    &format!("{err_context} failed resolving harness"),
                     e,
                 );
             }
@@ -1506,7 +1768,7 @@ impl FactoryDispatcher {
         // Strategy 2: Resume via persisted harness_session_id (e.g. `agy --resume <id>`).
         if let Some(hsid) = card.harness_session_id.clone() {
             let resume_cmd_opt = match harness.build_resume_command(
-                &card,
+                card,
                 &workdir,
                 &hsid,
                 &prompt_file,
@@ -1516,7 +1778,7 @@ impl FactoryDispatcher {
                 Err(e) => {
                     return self.fail_after_in_progress(
                         &card.id,
-                        "reject_and_resume failed building resume command",
+                        &format!("{err_context} failed building resume command"),
                         e,
                     );
                 }
@@ -1589,12 +1851,12 @@ impl FactoryDispatcher {
         );
 
         let start_cmd =
-            match harness.build_start_command(&card, &workdir, &prompt_file, &prompt_text) {
+            match harness.build_start_command(card, &workdir, &prompt_file, &prompt_text) {
                 Ok(cmd) => cmd,
                 Err(e) => {
                     return self.fail_after_in_progress(
                         &card.id,
-                        "reject_and_resume failed building fallback command",
+                        &format!("{err_context} failed building fallback command"),
                         e,
                     );
                 }
@@ -1607,7 +1869,7 @@ impl FactoryDispatcher {
             Err(e) => {
                 return self.fail_after_in_progress(
                     &card.id,
-                    "reject_and_resume fallback session launch failed",
+                    &format!("{err_context} fallback session launch failed"),
                     e,
                 );
             }
@@ -1917,7 +2179,26 @@ impl FactoryDispatcher {
         now: i64,
         idle_block_grace: Duration,
     ) -> Result<ReconcileOutcome, KanbanError> {
-        let in_progress = self.service.list_cards(Some(CardStatus::InProgress))?;
+        let mut in_progress = self.service.list_cards(Some(CardStatus::InProgress))?;
+        let sys = ActorKind::system("dispatcher");
+
+        // Auto-dispatch any cards queued in PendingAutoReview (e.g. submitted via BoardService directly).
+        let pending_qa_ids: Vec<String> = in_progress
+            .iter()
+            .filter(|c| c.review_stage == ReviewStage::PendingAutoReview)
+            .map(|c| c.id.clone())
+            .collect();
+        if !pending_qa_ids.is_empty() {
+            for cid in pending_qa_ids {
+                if let Err(e) = self.dispatch_pre_review(&cid) {
+                    tracing::warn!(
+                        "reconcile_active_sessions failed dispatching pre-review for {cid}: {e}"
+                    );
+                }
+            }
+            in_progress = self.service.list_cards(Some(CardStatus::InProgress))?;
+        }
+
         let active_ids: HashSet<&str> = in_progress.iter().map(|c| c.id.as_str()).collect();
         if let Ok(mut idle) = self.idle_since.lock() {
             idle.retain(|id, _| active_ids.contains(id.as_str()));
@@ -1926,15 +2207,27 @@ impl FactoryDispatcher {
             auto.retain(|id| active_ids.contains(id.as_str()));
         }
 
-        let monitored: Vec<(&Card, &str)> = in_progress
+        // For cards actively in automated pre-review (`AutoReviewing`), monitor the reviewer's
+        // session instead of the primary agent's session so we keep the lease alive during QA
+        // and never falsely mark the primary agent blocked while QA runs.
+        let monitored: Vec<(&Card, &str, bool)> = in_progress
             .iter()
             .filter_map(|card| {
-                let sid = card
-                    .herdr_session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?;
-                Some((card, sid))
+                if card.review_stage == ReviewStage::AutoReviewing {
+                    let rsid = card
+                        .reviewer_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    Some((card, rsid, true))
+                } else {
+                    let sid = card
+                        .herdr_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    Some((card, sid, false))
+                }
             })
             .collect();
 
@@ -1944,7 +2237,7 @@ impl FactoryDispatcher {
 
         let queries: Vec<(&str, &str)> = monitored
             .iter()
-            .map(|(card, sid)| (card.id.as_str(), *sid))
+            .map(|(card, sid, _)| (card.id.as_str(), *sid))
             .collect();
         let states = self.launcher.session_states_for_cards(&queries);
         let heartbeat_secs = self.service.config().heartbeat_secs.max(1) as i64;
@@ -1952,10 +2245,9 @@ impl FactoryDispatcher {
             .service
             .guardrails()
             .unwrap_or_else(|_| self.service.config().default_guardrails());
-        let sys = ActorKind::system("dispatcher");
         let mut outcome = ReconcileOutcome::default();
 
-        for (card, sid) in monitored {
+        for (card, sid, is_reviewer) in monitored {
             let state = match states.get(&card.id) {
                 Some(Ok(st)) => st.clone(),
                 Some(Err(e)) => {
@@ -1974,53 +2266,60 @@ impl FactoryDispatcher {
                 SessionState::Running
                 | SessionState::Blocked { .. }
                 | SessionState::Idle { .. } => {
-                    // 0. Accumulate active/idle/blocked duration telemetry & enforce guardrails
-                    //    BEFORE extending the lease so runaway/capped sessions are never renewed.
-                    let tel_state = match &state {
-                        SessionState::Running => TelemetryState::Running,
-                        SessionState::Idle { .. } => TelemetryState::Idle,
-                        SessionState::Blocked { .. } => TelemetryState::Blocked,
-                        _ => unreachable!(),
+                    // 0. For primary IN_PROGRESS sessions, accumulate active/idle/blocked duration
+                    //    telemetry & enforce guardrails BEFORE extending the lease so runaway/capped
+                    //    sessions are never renewed.
+                    let card = if !is_reviewer {
+                        let tel_state = match &state {
+                            SessionState::Running => TelemetryState::Running,
+                            SessionState::Idle { .. } => TelemetryState::Idle,
+                            SessionState::Blocked { .. } => TelemetryState::Blocked,
+                            _ => unreachable!(),
+                        };
+                        let updated = match self
+                            .service
+                            .tick_card_telemetry_at(&card.id, tel_state, now)
+                        {
+                            Ok(u) => u,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "reconcile_active_sessions telemetry tick failed for {}: {}",
+                                    card.id,
+                                    e
+                                );
+                                card.clone()
+                            }
+                        };
+                        if updated.status != CardStatus::InProgress {
+                            continue;
+                        }
+                        if let Some(trip) = evaluate_guardrails(&updated, &board_policy, tel_state)
+                        {
+                            if let Ok(mut idle) = self.idle_since.lock() {
+                                idle.remove(&updated.id);
+                            }
+                            if let Ok(mut auto) = self.auto_blocked.lock() {
+                                auto.remove(&updated.id);
+                            }
+                            if matches!(
+                                enforce_guardrail_trip(
+                                    &self.service,
+                                    &self.launcher,
+                                    &updated.id,
+                                    sid,
+                                    &trip,
+                                    now
+                                ),
+                                Ok(true)
+                            ) {
+                                outcome.guardrail_tripped.push(updated.id.clone());
+                            }
+                            continue;
+                        }
+                        updated
+                    } else {
+                        card.clone()
                     };
-                    let card = match self
-                        .service
-                        .tick_card_telemetry_at(&card.id, tel_state, now)
-                    {
-                        Ok(updated) => updated,
-                        Err(e) => {
-                            tracing::warn!(
-                                "reconcile_active_sessions telemetry tick failed for {}: {}",
-                                card.id,
-                                e
-                            );
-                            card.clone()
-                        }
-                    };
-                    if card.status != CardStatus::InProgress {
-                        continue;
-                    }
-                    if let Some(trip) = evaluate_guardrails(&card, &board_policy, tel_state) {
-                        if let Ok(mut idle) = self.idle_since.lock() {
-                            idle.remove(&card.id);
-                        }
-                        if let Ok(mut auto) = self.auto_blocked.lock() {
-                            auto.remove(&card.id);
-                        }
-                        if matches!(
-                            enforce_guardrail_trip(
-                                &self.service,
-                                &self.launcher,
-                                &card.id,
-                                sid,
-                                &trip,
-                                now
-                            ),
-                            Ok(true)
-                        ) {
-                            outcome.guardrail_tripped.push(card.id.clone());
-                        }
-                        continue;
-                    }
 
                     // 1. Renew lease on schedule, or recover an already-expired lease because the
                     //    underlying session is still alive (preserving existing lease_owner).
@@ -2180,7 +2479,29 @@ impl FactoryDispatcher {
                     }
                     // Re-read card in case the process transitioned out of IN_PROGRESS right before exit.
                     let latest = self.service.get_card(&card.id)?;
-                    if latest.status == CardStatus::InProgress
+                    if is_reviewer {
+                        if latest.status == CardStatus::InProgress
+                            && latest.review_stage == ReviewStage::AutoReviewing
+                            && latest.reviewer_session_id.as_deref() == Some(sid)
+                        {
+                            let reason = match code {
+                                Some(0) => {
+                                    "automated pre-review agent exited (code 0) without calling pre-review-pass or pre-review-reject"
+                                        .to_string()
+                                }
+                                Some(c) => {
+                                    format!("automated pre-review agent crashed with exit code {c}")
+                                }
+                                None => {
+                                    "automated pre-review agent terminated by signal without verdict"
+                                        .to_string()
+                                }
+                            };
+                            let _ = self
+                                .service
+                                .escalate_pre_review(&card.id, &sys, &reason, true);
+                        }
+                    } else if latest.status == CardStatus::InProgress
                         && latest.herdr_session_id.as_deref() == Some(sid)
                     {
                         let reason = match code {
@@ -2207,7 +2528,19 @@ impl FactoryDispatcher {
                         auto.remove(&card.id);
                     }
                     let latest = self.service.get_card(&card.id)?;
-                    if latest.status == CardStatus::InProgress
+                    if is_reviewer {
+                        if latest.status == CardStatus::InProgress
+                            && latest.review_stage == ReviewStage::AutoReviewing
+                            && latest.reviewer_session_id.as_deref() == Some(sid)
+                        {
+                            let reason = format!(
+                                "automated pre-review session '{sid}' vanished without emitting verdict"
+                            );
+                            let _ = self
+                                .service
+                                .escalate_pre_review(&card.id, &sys, &reason, true);
+                        }
+                    } else if latest.status == CardStatus::InProgress
                         && latest.herdr_session_id.as_deref() == Some(sid)
                     {
                         let reason = format!(
@@ -2385,9 +2718,13 @@ impl FactoryDispatcher {
     }
 
     fn write_prompt_file(&self, card_id: &str, text: &str) -> Result<PathBuf, KanbanError> {
+        self.write_named_prompt_file(&format!("{card_id}.md"), text)
+    }
+
+    fn write_named_prompt_file(&self, file_name: &str, text: &str) -> Result<PathBuf, KanbanError> {
         let dir = self.service.config().prompts_dir();
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{card_id}.md"));
+        let path = dir.join(file_name);
         std::fs::write(&path, text)?;
         Ok(path)
     }
@@ -2680,6 +3017,16 @@ fn make_session_name(card_id: &str) -> String {
         .take(20)
         .collect();
     sanitize_herdr_name(&format!("factory-{short}"))
+}
+
+fn make_reviewer_session_name(card_id: &str) -> String {
+    let short: String = card_id
+        .trim_start_matches("card-")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(17)
+        .collect();
+    sanitize_herdr_name(&format!("factory-qa-{short}"))
 }
 
 fn sanitize_herdr_name(raw: &str) -> String {

@@ -1,4 +1,6 @@
 use crate::model::{Card, CardEvent, KanbanError};
+use crate::review::{ReviewPreview, format_review_summary_for_prompt};
+use crate::verify::PreReviewConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -343,10 +345,10 @@ pub fn render_card_prompt(
     }
 
     if let Some(note) = review_note.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str("## Human Review Feedback (Action Required)\n\n");
-        out.push_str("Your previous submission was rejected during human review with the following note:\n\n");
+        out.push_str("## Review Feedback (Action Required)\n\n");
+        out.push_str("Your previous submission was returned for revisions with the following feedback:\n\n");
         out.push_str(&format!("> {note}\n\n"));
-        out.push_str("Address every point in the review note, re-verify tests, and re-submit for review.\n\n");
+        out.push_str("Address every point in the feedback, re-verify tests, commit your changes, and re-submit for review.\n\n");
     }
 
     if !events.is_empty() {
@@ -381,9 +383,130 @@ pub fn render_card_prompt(
     ));
     out.push_str("```\n\n");
     out.push_str(&format!(
-        "**IMPORTANT:** Commit all changes on `{branch_line}` before submitting for review — approving `IN_REVIEW -> DONE` automatically merges `{branch_line}` into `{}`. Only a human operator may approve `IN_REVIEW -> DONE`; do not attempt to approve your own card.\n",
+        "**IMPORTANT:** Commit all changes on `{branch_line}` before submitting for review — `board review` runs the automated verification gate (clean worktree + configured build/test/lint checks) and optional automated pre-human QA review before escalating to a human, and approving `IN_REVIEW -> DONE` automatically merges `{branch_line}` into `{}`. Only a human operator may approve `IN_REVIEW -> DONE`; do not attempt to approve your own card.\n",
         card.base_branch
     ));
+
+    out
+}
+
+/// Render a structured second-pass prompt for the optional automated pre-human reviewer /
+/// QA / breaker agent stage.
+pub fn render_pre_review_prompt(
+    card: &Card,
+    workdir: &Path,
+    state_dir: &Path,
+    pre_cfg: &PreReviewConfig,
+    preview: &ReviewPreview,
+    events: &[CardEvent],
+) -> String {
+    let state_arg = state_dir.to_string_lossy();
+    let role = if pre_cfg.role.trim().is_empty() {
+        "qa-breaker"
+    } else {
+        pre_cfg.role.trim()
+    };
+    let round = card.pre_review_rounds + 1;
+    let max_rounds = pre_cfg.max_rounds.max(1);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# MidMngmnt Automated Pre-Human Review ({role} — Round {round}/{max_rounds})\n\n"
+    ));
+    out.push_str("You are an independent second-pass **reviewer / QA / breaker agent**.\n");
+    out.push_str("Your job is to rigorously inspect the primary agent's diff, check acceptance criteria, ");
+    out.push_str("probe edge cases, and try to break the implementation **before** a human reviewer sees it.\n\n");
+
+    out.push_str(&format!("- **Card ID:** `{}`\n", card.id));
+    out.push_str(&format!("- **Host:** `{}`\n", card.host_id));
+    out.push_str(&format!("- **Title:** {}\n", card.title));
+    out.push_str(&format!("- **Working Directory:** `{}`\n", workdir.display()));
+    out.push_str(&format!(
+        "- **Branch:** `{}` (base `{}`)\n",
+        card.branch_name.as_deref().unwrap_or("HEAD"),
+        card.base_branch
+    ));
+    out.push_str(&format!("- **Reviewer Role:** `{role}`\n"));
+    out.push_str(&format!("- **Review Round:** `{round}/{max_rounds}`\n\n"));
+
+    out.push_str("## Original Specification & Acceptance Criteria\n\n");
+    if card.spec.trim().is_empty() {
+        out.push_str("(No additional specification provided.)\n\n");
+    } else {
+        out.push_str(card.spec.trim());
+        out.push_str("\n\n");
+    }
+
+    if let Some(summary) = preview
+        .latest_submission_summary
+        .as_deref()
+        .or(card.pending_review_summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("## Primary Agent Submission Summary\n\n");
+        out.push_str(summary);
+        out.push_str("\n\n");
+    }
+
+    if let Some(ref report) = preview.latest_verification {
+        out.push_str("## Automated Verification Gate Results\n\n");
+        out.push_str(&format!(
+            "- **Status:** `{}` ({}/{} passed)\n",
+            if report.passed { "PASSED" } else { "FAILED" },
+            report.passed_count(),
+            report.steps.len()
+        ));
+        for step in &report.steps {
+            out.push_str(&format!(
+                "- `{}` (`{}`): {} ({} ms)\n",
+                step.name,
+                step.command,
+                if step.passed { "PASS" } else { "FAIL" },
+                step.duration_ms
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Git Diff & Commit Overview\n\n");
+    out.push_str(&format_review_summary_for_prompt(preview));
+    out.push('\n');
+
+    if !pre_cfg.instructions.trim().is_empty() {
+        out.push_str("## Reviewer Checklist & Custom Instructions\n\n");
+        out.push_str(pre_cfg.instructions.trim());
+        out.push_str("\n\n");
+    }
+
+    if !events.is_empty() {
+        let tail_start = events.len().saturating_sub(12);
+        out.push_str("## Recent Card Audit Events\n\n");
+        for ev in &events[tail_start..] {
+            out.push_str(&format!(
+                "- [#{} @ {}] `{}` by `{}`\n",
+                ev.id, ev.created_at, ev.event_type, ev.actor
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Verdict Commands (Choose Exactly One)\n\n");
+    out.push_str("Inspect the diff (`git diff ");
+    out.push_str(&card.base_branch);
+    out.push_str("...HEAD`), review every modified file, and run any targeted edge-case checks.\n");
+    out.push_str("**Do NOT modify tracked files or leave untracked files behind.**\n\n");
+    out.push_str("```bash\n");
+    out.push_str(&format!(
+        "# If everything meets the spec and passes scrutiny, escalate to human review:\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board pre-review-pass {} --actor \"agent:{role}\" --summary \"<concise QA sign-off and checks verified>\"\n\n",
+        card.host_id, card.id
+    ));
+    out.push_str(&format!(
+        "# If you find bugs, regressions, missing tests, or unmet criteria, bounce back to the primary agent:\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board pre-review-reject {} --actor \"agent:{role}\" --findings \"<specific, actionable defects with file/line references>\"\n",
+        card.host_id, card.id
+    ));
+    out.push_str("```\n\n");
+    out.push_str("Only a human operator may approve `IN_REVIEW -> DONE`; never call `board approve`.\n");
 
     out
 }

@@ -12,7 +12,9 @@ use crate::terminal_view::{
     extract_selected_text, format_paste_payload, install_terminal_fonts, paste_from_clipboard,
 };
 use anyhow::{Context, Result};
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2 as EguiVec2};
+use egui::{
+    Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, RawInput, Rect, Vec2 as EguiVec2,
+};
 use glam::Vec2;
 use mid_core::dialogue;
 use mid_core::{
@@ -23,8 +25,8 @@ use mid_core::{
 use mid_kanban::{
     ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent, CardStatus,
     DEFAULT_IDLE_BLOCK_GRACE, DispatchOutcome, FactoryConfig, FactoryDispatcher,
-    HerdrLauncherConfig, KanbanError, NewCardRequest, SessionLauncher, format_blocked_reason,
-    now_epoch_secs,
+    HerdrLauncherConfig, KanbanError, NewCardRequest, ReviewPreview, SessionLauncher,
+    VerificationConfig, VerificationReport, format_blocked_reason, now_epoch_secs,
 };
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
@@ -39,8 +41,44 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
+
+/// Abstraction over the window manager clipboard (CLIPBOARD + Linux PRIMARY selection) so
+/// both live window events and headless unit tests exercise identical copy/cut/paste paths.
+pub trait ClipboardBackend: Send + Sync {
+    fn read_text(&self, primary: bool) -> Option<String>;
+    fn write_text(&self, text: &str, primary: bool) -> bool;
+}
+
+struct SystemClipboard;
+
+impl ClipboardBackend for SystemClipboard {
+    fn read_text(&self, primary: bool) -> Option<String> {
+        paste_from_clipboard(primary)
+    }
+
+    fn write_text(&self, text: &str, primary: bool) -> bool {
+        copy_to_clipboard(text, primary)
+    }
+}
+
+/// Normalize clipboard line endings (`\r\n` and `\r` -> `\n`) before injecting into egui `TextEdit`.
+fn normalize_paste_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Filter out Unicode Private Use Area characters emitted by some platforms (e.g. macOS fn keys).
+fn is_private_use_char(c: char) -> bool {
+    ('\u{E000}'..='\u{F8FF}').contains(&c)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EguiClipboardCommand {
+    Copy,
+    Cut,
+    Paste,
+}
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -63,6 +101,12 @@ pub struct AppConfig {
     pub height: u32,
     pub max_fps: u32,
     pub sim_secs: Option<f32>,
+}
+
+impl AppConfig {
+    pub fn screenshot_or_sync_preview(&self) -> bool {
+        self.sim_secs.is_some() || !self.enable_audio
+    }
 }
 
 /// Active VT500/Ghostty-compatible terminal session for the currently inspected agent.
@@ -249,6 +293,7 @@ impl ActiveTerminalView {
 }
 
 struct KanbanBgMessage {
+    epoch: u64,
     snapshot: Option<BoardSnapshot>,
     selected_card_id: Option<String>,
     selected_events: Vec<CardEvent>,
@@ -260,6 +305,15 @@ struct KanbanBgMessage {
     auto_dispatched: Option<DispatchOutcome>,
     auto_dispatch_deferred: Option<String>,
     auto_dispatch_error: Option<String>,
+}
+
+struct ReviewBgMessage {
+    preview: ReviewPreview,
+}
+
+struct VerifyBgMessage {
+    card_id: String,
+    result: Result<VerificationReport, String>,
 }
 
 /// Core interactive state shared between windowed mode and headless `--screenshot` verification.
@@ -292,7 +346,9 @@ pub struct MidMngmntCore {
     pub kanban_dispatcher: Option<Arc<FactoryDispatcher>>,
     pub kanban_snapshot: Option<BoardSnapshot>,
     pub kanban_selected_events: Vec<CardEvent>,
+    pub kanban_review_preview: Option<ReviewPreview>,
     pub kanban_ui: KanbanUiState,
+    kanban_snapshot_epoch: u64,
     kanban_refresh_timer: f32,
     kanban_sweep_timer: f32,
     pub allow_kanban_auto_dispatch: bool,
@@ -301,6 +357,12 @@ pub struct MidMngmntCore {
     kanban_bg_tx: Sender<KanbanBgMessage>,
     kanban_bg_rx: Receiver<KanbanBgMessage>,
     kanban_bg_in_flight: Arc<AtomicBool>,
+    review_bg_tx: Sender<ReviewBgMessage>,
+    review_bg_rx: Receiver<ReviewBgMessage>,
+    review_bg_in_flight: Arc<AtomicBool>,
+    verify_bg_tx: Sender<VerifyBgMessage>,
+    verify_bg_rx: Receiver<VerifyBgMessage>,
+    verify_bg_in_flight: Arc<AtomicBool>,
     kanban_idle_timers: HashMap<String, f32>,
     kanban_auto_blocked_cards: HashSet<String>,
     pub terminal_view: Option<ActiveTerminalView>,
@@ -323,6 +385,8 @@ pub struct MidMngmntCore {
     pub pending_egui_events: Vec<Event>,
     pub modifiers: Modifiers,
     pub super_key: bool,
+    pub window_focused: bool,
+    clipboard: Arc<dyn ClipboardBackend>,
     pub pending_pty_resize: Option<((usize, usize), f32)>,
 }
 
@@ -383,6 +447,8 @@ impl MidMngmntCore {
             }
         };
         let (kanban_bg_tx, kanban_bg_rx) = mpsc::channel();
+        let (review_bg_tx, review_bg_rx) = mpsc::channel();
+        let (verify_bg_tx, verify_bg_rx) = mpsc::channel();
         let (cfo_bg_tx, cfo_bg_rx) = mpsc::channel();
         let initial_cfo_tab = cfg.initial_cfo_tab;
 
@@ -419,7 +485,9 @@ impl MidMngmntCore {
             kanban_dispatcher,
             kanban_snapshot: None,
             kanban_selected_events: Vec::new(),
+            kanban_review_preview: None,
             kanban_ui: KanbanUiState::default(),
+            kanban_snapshot_epoch: 0,
             kanban_refresh_timer: 0.0,
             kanban_sweep_timer: 0.0,
             allow_kanban_auto_dispatch: true,
@@ -428,6 +496,12 @@ impl MidMngmntCore {
             kanban_bg_tx,
             kanban_bg_rx,
             kanban_bg_in_flight: Arc::new(AtomicBool::new(false)),
+            review_bg_tx,
+            review_bg_rx,
+            review_bg_in_flight: Arc::new(AtomicBool::new(false)),
+            verify_bg_tx,
+            verify_bg_rx,
+            verify_bg_in_flight: Arc::new(AtomicBool::new(false)),
             kanban_idle_timers: HashMap::new(),
             kanban_auto_blocked_cards: HashSet::new(),
             terminal_view: None,
@@ -452,6 +526,8 @@ impl MidMngmntCore {
             pending_egui_events: Vec::new(),
             modifiers: Modifiers::NONE,
             super_key: false,
+            window_focused: true,
+            clipboard: Arc::new(SystemClipboard),
             pending_pty_resize: None,
         };
 
@@ -641,6 +717,7 @@ impl MidMngmntCore {
 
     /// Synchronously refresh the Kanban board snapshot and selected card's audit trail.
     pub fn refresh_kanban_now(&mut self) {
+        self.kanban_snapshot_epoch = self.kanban_snapshot_epoch.wrapping_add(1);
         let Some(svc) = &self.kanban_service else {
             return;
         };
@@ -684,6 +761,49 @@ impl MidMngmntCore {
             .unwrap_or_default();
     }
 
+    /// Synchronously compute the git diff/commit/merge-readiness preview for `card_id`.
+    pub fn refresh_review_preview_now(&mut self, card_id: &str, commit: Option<&str>) {
+        let Some(svc) = &self.kanban_service else {
+            self.kanban_review_preview = None;
+            return;
+        };
+        self.kanban_review_preview = svc.review_preview(card_id, commit).ok();
+    }
+
+    /// Spawn a non-blocking background computation of the git diff/commit/merge preview.
+    pub fn spawn_review_preview_bg(&self, card_id: String, commit: Option<String>) -> bool {
+        let Some(svc) = self.kanban_service.clone() else {
+            return false;
+        };
+        if self.review_bg_in_flight.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let tx = self.review_bg_tx.clone();
+        let flag = Arc::clone(&self.review_bg_in_flight);
+        std::thread::spawn(move || {
+            if let Ok(preview) = svc.review_preview(&card_id, commit.as_deref()) {
+                let _ = tx.send(ReviewBgMessage { preview });
+            }
+            flag.store(false, Ordering::Release);
+        });
+        true
+    }
+
+    /// Open the full-width Code Review Surface for `card_id` inside the Kanban overlay.
+    pub fn open_kanban_review_surface(&mut self, card_id: &str) {
+        if !self.kanban_open {
+            self.open_kanban_board(false);
+        }
+        self.kanban_ui.selected_card_id = Some(card_id.to_string());
+        self.kanban_ui.review_surface_open = true;
+        self.kanban_ui.review_selected_commit = None;
+        self.kanban_ui.review_selected_file = None;
+        self.kanban_ui.review_expanded_verify_step = None;
+        self.kanban_ui.reject_validation_error = None;
+        self.refresh_selected_kanban_events();
+        self.refresh_review_preview_now(card_id, None);
+    }
+
     fn spawn_kanban_bg_refresh(&self, run_sweep: bool, try_auto_dispatch: bool) -> bool {
         let (Some(svc), Some(disp)) = (&self.kanban_service, &self.kanban_dispatcher) else {
             return false;
@@ -696,6 +816,7 @@ impl MidMngmntCore {
         let tx = self.kanban_bg_tx.clone();
         let flag = Arc::clone(&self.kanban_bg_in_flight);
         let sel_id = self.kanban_ui.selected_card_id.clone();
+        let epoch = self.kanban_snapshot_epoch;
 
         std::thread::spawn(move || {
             let mut swept_count = 0usize;
@@ -755,6 +876,7 @@ impl MidMngmntCore {
                 .and_then(|cid| svc.list_card_events(cid).ok())
                 .unwrap_or_default();
             let _ = tx.send(KanbanBgMessage {
+                epoch,
                 snapshot,
                 selected_card_id: sel_id,
                 selected_events,
@@ -811,6 +933,14 @@ impl MidMngmntCore {
             self.kanban_ui.create_form.validation_error = None;
         }
         self.refresh_kanban_now();
+        if let Some(cid) = self.kanban_ui.selected_card_id.clone() {
+            let commit = self.kanban_ui.review_selected_commit.clone();
+            if self.cfg.screenshot_or_sync_preview() {
+                self.refresh_review_preview_now(&cid, commit.as_deref());
+            } else {
+                self.spawn_review_preview_bg(cid, commit);
+            }
+        }
         self.voice.play_chime(ChimeKind::Select);
     }
 
@@ -819,8 +949,11 @@ impl MidMngmntCore {
         self.kanban_open = false;
         self.kanban_ui.create_modal_open = false;
         self.kanban_ui.guardrails_modal_open = false;
+        self.kanban_ui.gate_config_modal_open = false;
+        self.kanban_ui.review_surface_open = false;
         self.kanban_ui.wip_edit_active = false;
         self.kanban_ui.wip_edit_just_opened = false;
+        self.kanban_ui.active_drag = None;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, secs: f32) {
@@ -1082,11 +1215,13 @@ impl MidMngmntCore {
                 self.kanban_last_auto_defer_reason = None;
                 self.kanban_status_feedback(format!("Auto-dispatch failed: {err}"), true);
             }
-            if let Some(snap) = msg.snapshot {
-                self.kanban_snapshot = Some(snap);
-            }
-            if msg.selected_card_id == self.kanban_ui.selected_card_id {
-                self.kanban_selected_events = msg.selected_events;
+            if msg.epoch == self.kanban_snapshot_epoch {
+                if let Some(snap) = msg.snapshot {
+                    self.kanban_snapshot = Some(snap);
+                }
+                if msg.selected_card_id == self.kanban_ui.selected_card_id {
+                    self.kanban_selected_events = msg.selected_events;
+                }
             }
             if msg.guardrail_tripped > 0 {
                 let text = format!(
@@ -1122,6 +1257,56 @@ impl MidMngmntCore {
             }
         }
 
+        // Apply any completed background git review preview without blocking frames.
+        while let Ok(msg) = self.review_bg_rx.try_recv() {
+            if self.kanban_ui.selected_card_id.as_deref() == Some(msg.preview.card_id.as_str()) {
+                self.kanban_review_preview = Some(msg.preview);
+            }
+        }
+
+        // Apply any completed background verification gate run.
+        while let Ok(msg) = self.verify_bg_rx.try_recv() {
+            self.refresh_kanban_now();
+            if self.kanban_ui.selected_card_id.as_deref() == Some(msg.card_id.as_str()) {
+                let commit = self.kanban_ui.review_selected_commit.clone();
+                self.spawn_review_preview_bg(msg.card_id.clone(), commit);
+            }
+            match msg.result {
+                Ok(report) if report.passed => {
+                    self.kanban_status_feedback(
+                        format!(
+                            "VERIFICATION PASSED for {} ({}/{} steps)",
+                            msg.card_id,
+                            report.passed_count(),
+                            report.steps.len()
+                        ),
+                        false,
+                    );
+                }
+                Ok(report) => {
+                    let failed_name = report
+                        .failed_step()
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("check");
+                    self.kanban_status_feedback(
+                        format!(
+                            "VERIFICATION FAILED for {} on `{failed_name}` ({}/{} passed)",
+                            msg.card_id,
+                            report.passed_count(),
+                            report.steps.len()
+                        ),
+                        true,
+                    );
+                }
+                Err(e) => {
+                    self.kanban_status_feedback(
+                        format!("Verification error for {}: {e}", msg.card_id),
+                        true,
+                    );
+                }
+            }
+        }
+
         // Apply any completed background CFO analytics computation without blocking frames.
         while let Ok(report) = self.cfo_bg_rx.try_recv() {
             self.cfo_report = Some(report);
@@ -1145,7 +1330,9 @@ impl MidMngmntCore {
                     (self.kanban_auto_dispatch_cooldown - dt).max(0.0);
             }
             let due_sweep = self.kanban_sweep_timer >= 10.0;
-            if due_sweep || self.kanban_refresh_timer >= 2.5 {
+            if (due_sweep || self.kanban_refresh_timer >= 2.5)
+                && self.kanban_ui.active_drag.is_none()
+            {
                 let try_auto_dispatch =
                     self.allow_kanban_auto_dispatch && self.kanban_auto_dispatch_cooldown <= 0.0;
                 if self.spawn_kanban_bg_refresh(due_sweep, try_auto_dispatch) {
@@ -1430,7 +1617,7 @@ impl MidMngmntCore {
                     self.paste_into_terminal(primary);
                 }
                 HudAction::CopyTerminalId(id) => {
-                    if copy_to_clipboard(&id, false) {
+                    if self.clipboard_write(&id, false) {
                         self.term_ui.copied_id_until = self.time_secs + 1.6;
                     }
                 }
@@ -1551,8 +1738,41 @@ impl MidMngmntCore {
                     self.close_kanban_board();
                 }
                 HudAction::KanbanSelectCard(card_id) => {
-                    self.kanban_ui.selected_card_id = Some(card_id);
+                    self.kanban_ui.selected_card_id = Some(card_id.clone());
+                    self.kanban_ui.review_selected_commit = None;
+                    self.kanban_ui.review_selected_file = None;
+                    self.kanban_ui.review_expanded_verify_step = None;
                     self.refresh_selected_kanban_events();
+                    self.spawn_review_preview_bg(card_id, None);
+                }
+                HudAction::KanbanOpenReviewSurface(card_id) => {
+                    self.open_kanban_review_surface(&card_id);
+                }
+                HudAction::KanbanCloseReviewSurface => {
+                    self.kanban_ui.review_surface_open = false;
+                }
+                HudAction::KanbanSelectReviewCommit { card_id, commit } => {
+                    self.kanban_ui.review_selected_commit = commit.clone();
+                    self.kanban_ui.review_selected_file = None;
+                    self.spawn_review_preview_bg(card_id, commit);
+                }
+                HudAction::KanbanRefreshReviewPreview(card_id) => {
+                    let commit = self.kanban_ui.review_selected_commit.clone();
+                    if !self.spawn_review_preview_bg(card_id.clone(), commit.clone()) {
+                        self.refresh_review_preview_now(&card_id, commit.as_deref());
+                    }
+                }
+                HudAction::KanbanRunVerification(card_id) => {
+                    self.kanban_run_verification_bg(&card_id);
+                }
+                HudAction::KanbanSaveVerificationConfig(cfg) => {
+                    self.kanban_save_verification_config(cfg);
+                }
+                HudAction::KanbanDispatchPreReview(card_id) => {
+                    self.kanban_dispatch_pre_review(&card_id);
+                }
+                HudAction::KanbanEscalatePreReview(card_id) => {
+                    self.kanban_escalate_pre_review(&card_id);
                 }
                 HudAction::KanbanCreateCard(req) => {
                     self.kanban_create_card(req);
@@ -1571,6 +1791,12 @@ impl MidMngmntCore {
                 }
                 HudAction::KanbanSetGuardrails(policy) => {
                     self.kanban_set_guardrails(policy);
+                }
+                HudAction::KanbanReorderCard {
+                    card_id,
+                    target_index,
+                } => {
+                    self.kanban_reorder_card(&card_id, target_index);
                 }
                 HudAction::KanbanClaimCard(card_id) => {
                     self.kanban_claim_card(&card_id);
@@ -1739,6 +1965,32 @@ impl MidMngmntCore {
         }
     }
 
+    fn kanban_reorder_card(&mut self, card_id: &str, target_index: usize) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.reorder_card(card_id, target_index, &actor) {
+            Ok(card) => {
+                self.kanban_ui.selected_card_id = Some(card.id.clone());
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "PRIORITY #{}: \"{}\" IN {}",
+                        card.sort_order + 1,
+                        card.title,
+                        card.status.display_label()
+                    ),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.kanban_status_feedback(format!("Reorder failed: {e}"), true);
+            }
+        }
+    }
+
     fn kanban_dispatch_next(&mut self) {
         let Some(disp) = self.kanban_dispatcher.clone() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
@@ -1824,6 +2076,7 @@ impl MidMngmntCore {
                 if let Some(closed_sid) = outcome.closed_session_id.as_deref() {
                     self.clear_closed_session_selection(closed_sid);
                 }
+                self.kanban_ui.review_surface_open = false;
                 self.refresh_kanban_now();
                 let mut details = Vec::new();
                 if let Some(m) = &outcome.merge
@@ -1879,6 +2132,103 @@ impl MidMngmntCore {
                 self.refresh_kanban_now();
                 self.kanban_status_feedback(format!("Reject/resume issue: {e}"), true);
             }
+        }
+    }
+
+    fn kanban_run_verification_bg(&mut self, card_id: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        if self.verify_bg_in_flight.swap(true, Ordering::AcqRel) {
+            self.kanban_status_feedback("Verification already running...", false);
+            return;
+        }
+        let cid = card_id.to_string();
+        let actor = Self::default_human_actor();
+        let tx = self.verify_bg_tx.clone();
+        let flag = Arc::clone(&self.verify_bg_in_flight);
+        self.kanban_ui.last_status_banner = Some(format!("RUNNING VERIFICATION GATE ON {cid}..."));
+        std::thread::spawn(move || {
+            let result = svc.verify_card(&cid, &actor).map_err(|e| e.to_string());
+            let _ = tx.send(VerifyBgMessage {
+                card_id: cid,
+                result,
+            });
+            flag.store(false, Ordering::Release);
+        });
+    }
+
+    fn kanban_save_verification_config(&mut self, cfg: VerificationConfig) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        match svc.set_verification_config(&cfg) {
+            Ok(saved) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "SAVED GATE CONFIG: clean={} | {} cmd(s) | QA={}",
+                        if saved.require_clean_worktree { "ON" } else { "OFF" },
+                        saved.commands.len(),
+                        if saved.pre_review.enabled {
+                            format!("ON ({})", saved.pre_review.role)
+                        } else {
+                            "OFF".to_string()
+                        }
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Gate config save failed: {e}"), true),
+        }
+    }
+
+    fn kanban_dispatch_pre_review(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        match disp.dispatch_pre_review(card_id) {
+            Ok(out) => {
+                self.refresh_kanban_now();
+                let commit = self.kanban_ui.review_selected_commit.clone();
+                self.spawn_review_preview_bg(card_id.to_string(), commit);
+                self.kanban_status_feedback(
+                    format!(
+                        "DISPATCHED QA REVIEWER ({}) FOR {} ({}) -> {:?}",
+                        out.role, out.card.id, out.harness, out.session.herdr_session_id
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("QA dispatch failed: {e}"), true),
+        }
+    }
+
+    fn kanban_escalate_pre_review(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match disp.escalate_pre_review_to_human(
+            card_id,
+            &actor,
+            "Escalated directly to human review via Kanban UI",
+            false,
+        ) {
+            Ok(card) => {
+                self.refresh_kanban_now();
+                let commit = self.kanban_ui.review_selected_commit.clone();
+                self.spawn_review_preview_bg(card_id.to_string(), commit);
+                self.kanban_status_feedback(
+                    format!("ESCALATED {} -> IN_REVIEW FOR HUMAN REVIEW", card.id),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Escalation failed: {e}"), true),
         }
     }
 
@@ -1948,6 +2298,10 @@ impl MidMngmntCore {
 
         for card in &snap.cards {
             if card.status != mid_kanban::CardStatus::InProgress {
+                continue;
+            }
+            if card.review_stage.is_auto_review_active() {
+                self.kanban_idle_timers.remove(&card.id);
                 continue;
             }
             active_in_progress_ids.insert(card.id.clone());
@@ -2402,6 +2756,186 @@ impl MidMngmntCore {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_clipboard_backend(&mut self, backend: Arc<dyn ClipboardBackend>) {
+        self.clipboard = backend;
+    }
+
+    fn clipboard_read(&self, primary: bool) -> Option<String> {
+        self.clipboard.read_text(primary)
+    }
+
+    fn clipboard_write(&self, text: &str, primary: bool) -> bool {
+        self.clipboard.write_text(text, primary)
+    }
+
+    pub fn set_modifiers(&mut self, alt: bool, ctrl: bool, shift: bool, super_key: bool) {
+        self.super_key = super_key;
+        let mac_cmd = cfg!(target_os = "macos") && super_key;
+        self.modifiers = Modifiers {
+            alt,
+            ctrl,
+            shift,
+            mac_cmd,
+            command: if cfg!(target_os = "macos") {
+                mac_cmd
+            } else {
+                ctrl
+            },
+        };
+        self.pending_egui_events
+            .push(Event::ModifiersChanged(self.modifiers));
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if !focused {
+            self.pressed_keys.clear();
+            self.set_modifiers(false, false, false, false);
+        }
+        self.pending_egui_events
+            .push(Event::WindowFocused(focused));
+    }
+
+    pub fn handle_middle_click_paste(&mut self) {
+        if !self.inspect_open
+            && !self.kanban_open
+            && !self.cfo_open
+            && !self.egui_ctx.egui_wants_pointer_input()
+        {
+            return;
+        }
+        if let Some(text) = self.clipboard_read(true) {
+            let normalized = normalize_paste_text(&text);
+            if !normalized.is_empty() {
+                self.pending_egui_events.push(Event::MiddleClickPaste {
+                    pos: self.last_cursor_pos,
+                    text: normalized,
+                });
+            }
+        }
+    }
+
+    fn detect_egui_clipboard_command(&self, key: Option<Key>) -> Option<EguiClipboardCommand> {
+        let key = key?;
+        let cmd = self.modifiers.command;
+        let ctrl = self.modifiers.ctrl;
+        let shift = self.modifiers.shift;
+        let alt = self.modifiers.alt;
+
+        match key {
+            Key::Copy => Some(EguiClipboardCommand::Copy),
+            Key::Cut => Some(EguiClipboardCommand::Cut),
+            Key::Paste => Some(EguiClipboardCommand::Paste),
+            Key::C if cmd && !alt => Some(EguiClipboardCommand::Copy),
+            Key::X if cmd && !alt => Some(EguiClipboardCommand::Cut),
+            Key::V if cmd && !alt => Some(EguiClipboardCommand::Paste),
+            Key::Insert if ctrl && !shift && !alt => Some(EguiClipboardCommand::Copy),
+            Key::Insert if shift && !ctrl && !alt => Some(EguiClipboardCommand::Paste),
+            Key::Delete if shift && !ctrl && !alt => Some(EguiClipboardCommand::Cut),
+            _ => None,
+        }
+    }
+
+    /// Process a winit keyboard event across full-screen terminal PTY mode and all egui views/modals,
+    /// translating standard Copy/Cut/Paste shortcuts into `egui::Event::{Copy, Cut, Paste}` cleanly.
+    pub fn handle_keyboard_input(
+        &mut self,
+        physical_key: PhysicalKey,
+        logical_key: &WinitKey,
+        pressed: bool,
+        repeat: bool,
+        text: Option<&str>,
+    ) {
+        let phys_code = match physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let egui_phys = phys_code.and_then(map_winit_key);
+        let egui_key = map_winit_logical_key(logical_key).or(egui_phys);
+
+        if let Some(code) = phys_code {
+            if pressed {
+                self.pressed_keys.insert(code);
+                // In full-screen terminal inspect mode (unless typing in search/spawn modal):
+                // 1) Ignore WM Super+<key> combinations so they never leak stray letters into the PTY.
+                // 2) Check non-conflicting workspace shortcuts ALWAYS (even on key repeat!) so
+                //    holding Shift+PageUp / Ctrl+- never leaks escape garbage into the PTY.
+                // 3) Forward ALL remaining keys (Escape, Tab, Shift+Tab, Ctrl+A..Z, Alt/AltGr, Arrows, F1-F12) directly to the PTY!
+                if self.inspect_open
+                    && !self.spawn_open
+                    && !self.egui_ctx.egui_wants_keyboard_input()
+                {
+                    if self.super_key {
+                        return;
+                    }
+                    if self.handle_fullscreen_terminal_shortcut(code, repeat) {
+                        return;
+                    }
+                    if self.is_terminal_focused() {
+                        self.forward_focused_terminal_key(code, text);
+                        return;
+                    }
+                }
+            } else {
+                self.pressed_keys.remove(&code);
+            }
+        }
+
+        // Standard window-manager Copy/Cut/Paste shortcuts for all egui TextEdits & selectable labels
+        // (Create New Factory Card modal, Kanban review notes, WIP editor, Spawn modal, Search box, etc.).
+        if pressed && let Some(clip_cmd) = self.detect_egui_clipboard_command(egui_key) {
+            if !repeat {
+                match clip_cmd {
+                    EguiClipboardCommand::Copy => {
+                        self.pending_egui_events.push(Event::Copy);
+                    }
+                    EguiClipboardCommand::Cut => {
+                        self.pending_egui_events.push(Event::Cut);
+                    }
+                    EguiClipboardCommand::Paste => {
+                        if let Some(raw) = self.clipboard_read(false) {
+                            let normalized = normalize_paste_text(&raw);
+                            if !normalized.is_empty() {
+                                self.pending_egui_events.push(Event::Paste(normalized));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if pressed && !repeat && let Some(code) = phys_code {
+            self.handle_shortcut_key(code);
+        }
+
+        if let Some(ek) = egui_key {
+            self.pending_egui_events.push(Event::Key {
+                key: ek,
+                physical_key: egui_phys.or(Some(ek)),
+                pressed,
+                repeat,
+                modifiers: self.modifiers,
+            });
+        }
+
+        if pressed
+            && !self.modifiers.ctrl
+            && !self.modifiers.command
+            && !self.super_key
+            && let Some(txt) = text
+        {
+            let clean: String = txt
+                .chars()
+                .filter(|c| !c.is_control() && !is_private_use_char(*c))
+                .collect();
+            if !clean.is_empty() {
+                self.pending_egui_events.push(Event::Text(clean));
+            }
+        }
+    }
+
     pub fn copy_terminal_selection(&mut self) -> bool {
         let Some(sel) = self.term_ui.selection else {
             return false;
@@ -2414,7 +2948,7 @@ impl MidMngmntCore {
         };
         let snap = tv.render_snapshot();
         if let Some(text) = extract_selected_text(&snap, sel) {
-            if copy_to_clipboard(&text, false) {
+            if self.clipboard_write(&text, false) {
                 self.term_ui.copied_text_until = self.time_secs + 1.5;
                 return true;
             }
@@ -2426,7 +2960,7 @@ impl MidMngmntCore {
         if !self.is_terminal_focused() {
             return;
         }
-        let Some(text) = paste_from_clipboard(primary) else {
+        let Some(text) = self.clipboard_read(primary) else {
             return;
         };
         let bracketed = self
@@ -2743,6 +3277,7 @@ impl MidMngmntCore {
             )),
             time: Some(self.time_secs as f64),
             events: std::mem::take(&mut self.pending_egui_events),
+            focused: self.window_focused,
             ..Default::default()
         };
 
@@ -2785,6 +3320,9 @@ impl MidMngmntCore {
                 cfo_ui: &mut self.cfo_ui,
                 kanban_snapshot: self.kanban_snapshot.as_ref(),
                 kanban_selected_events: &self.kanban_selected_events,
+                kanban_review_preview: self.kanban_review_preview.as_ref(),
+                kanban_review_loading: self.review_bg_in_flight.load(Ordering::Acquire),
+                kanban_verify_running: self.verify_bg_in_flight.load(Ordering::Acquire),
                 kanban_ui: &mut self.kanban_ui,
                 terminal_snapshot: terminal_snapshot.as_ref(),
                 terminal_focused,
@@ -2806,6 +3344,22 @@ impl MidMngmntCore {
             };
             actions = draw_hud(ui.ctx(), &mut hud_state);
         });
+
+        for cmd in full_output.platform_output.commands {
+            match cmd {
+                OutputCommand::CopyText(text) => {
+                    if !text.is_empty() {
+                        self.clipboard_write(&text, false);
+                    }
+                }
+                OutputCommand::TextSelectionSettled(text) => {
+                    if !text.is_empty() {
+                        self.clipboard_write(&text, true);
+                    }
+                }
+                _ => {}
+            }
+        }
 
         self.handle_hud_actions(actions);
         let primitives = self
@@ -2974,7 +3528,14 @@ impl MidMngmntCore {
     }
 
     pub fn handle_shortcut_key(&mut self, code: KeyCode) {
+        let has_shortcut_mod = self.modifiers.ctrl
+            || self.modifiers.alt
+            || self.modifiers.command
+            || self.super_key;
         if self.cfo_open {
+            if has_shortcut_mod {
+                return;
+            }
             match code {
                 KeyCode::Escape | KeyCode::KeyO => self.close_cfo_office(),
                 KeyCode::Digit1 => self.cfo_ui.active_tab = CfoTab::Overview,
@@ -2998,15 +3559,27 @@ impl MidMngmntCore {
             return;
         }
         if self.kanban_open {
+            if has_shortcut_mod {
+                return;
+            }
             if code == KeyCode::Escape {
-                if self.kanban_ui.create_modal_open {
+                if self.kanban_ui.active_drag.is_some() {
+                    self.kanban_ui.active_drag = None;
+                } else if self.kanban_ui.create_modal_open {
                     self.kanban_ui.create_modal_open = false;
+                } else if self.kanban_ui.gate_config_modal_open {
+                    self.kanban_ui.gate_config_modal_open = false;
                 } else if self.kanban_ui.wip_edit_active {
                     self.kanban_ui.wip_edit_active = false;
+                } else if self.kanban_ui.review_surface_open {
+                    self.kanban_ui.review_surface_open = false;
                 } else {
                     self.close_kanban_board();
                 }
-            } else if !self.egui_ctx.egui_wants_keyboard_input() && code == KeyCode::KeyB {
+            } else if !self.egui_ctx.egui_wants_keyboard_input()
+                && !self.kanban_ui.review_surface_open
+                && code == KeyCode::KeyB
+            {
                 self.close_kanban_board();
             } else if !self.egui_ctx.egui_wants_keyboard_input() && code == KeyCode::KeyO {
                 self.open_cfo_office();
@@ -3015,23 +3588,30 @@ impl MidMngmntCore {
         }
         if self.inspect_open {
             if self.spawn_open {
-                if code == KeyCode::Escape {
+                if !has_shortcut_mod && code == KeyCode::Escape {
                     self.spawn_open = false;
                 }
+                return;
+            }
+            if self.egui_ctx.egui_wants_keyboard_input() {
                 return;
             }
             if self.handle_fullscreen_terminal_shortcut(code, false) {
                 return;
             }
             // For read-only swarm feeds, Escape exits inspect cleanly.
-            if self
-                .terminal_view
-                .as_ref()
-                .is_some_and(|tv| tv.is_swarm_feed)
+            if !has_shortcut_mod
+                && self
+                    .terminal_view
+                    .as_ref()
+                    .is_some_and(|tv| tv.is_swarm_feed)
                 && code == KeyCode::Escape
             {
                 self.close_inspect();
             }
+            return;
+        }
+        if has_shortcut_mod {
             return;
         }
         if self.egui_ctx.egui_wants_keyboard_input() {
@@ -3559,10 +4139,7 @@ impl ApplicationHandler for WindowedApp {
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
-                if !focused {
-                    self.core.pressed_keys.clear();
-                    self.core.super_key = false;
-                }
+                self.core.set_window_focused(focused);
                 self.needs_immediate_redraw = true;
             }
             WindowEvent::Occluded(occluded) => {
@@ -3609,6 +4186,9 @@ impl ApplicationHandler for WindowedApp {
                         modifiers: self.core.modifiers,
                     });
                 }
+                if pressed && button == MouseButton::Middle {
+                    self.core.handle_middle_click_paste();
+                }
                 if pressed
                     && button == MouseButton::Left
                     && !self.core.inspect_open
@@ -3651,73 +4231,23 @@ impl ApplicationHandler for WindowedApp {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 let st = mods.state();
-                self.core.super_key = st.super_key();
-                self.core.modifiers = Modifiers {
-                    alt: st.alt_key(),
-                    ctrl: st.control_key(),
-                    shift: st.shift_key(),
-                    mac_cmd: false,
-                    command: st.control_key(),
-                };
+                self.core.set_modifiers(
+                    st.alt_key(),
+                    st.control_key(),
+                    st.shift_key(),
+                    st.super_key(),
+                );
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.note_user_input();
                 let pressed = event.state == ElementState::Pressed;
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    if pressed {
-                        self.core.pressed_keys.insert(code);
-                        // In full-screen terminal inspect mode (unless typing in search/spawn modal):
-                        // 1) Ignore WM Super+<key> combinations so they never leak stray letters into the PTY.
-                        // 2) Check non-conflicting workspace shortcuts ALWAYS (even on key repeat!) so
-                        //    holding Shift+PageUp / Ctrl+- never leaks escape garbage into the PTY.
-                        // 3) Forward ALL remaining keys (Escape, Tab, Shift+Tab, Ctrl+A..Z, Alt/AltGr, Arrows, F1-F12) directly to the PTY!
-                        if self.core.inspect_open
-                            && !self.core.spawn_open
-                            && !self.core.egui_ctx.egui_wants_keyboard_input()
-                        {
-                            if self.core.super_key {
-                                return;
-                            }
-                            if self
-                                .core
-                                .handle_fullscreen_terminal_shortcut(code, event.repeat)
-                            {
-                                return;
-                            }
-                            if self.core.is_terminal_focused() {
-                                self.core
-                                    .forward_focused_terminal_key(code, event.text.as_deref());
-                                return;
-                            }
-                            if !event.repeat {
-                                self.core.handle_shortcut_key(code);
-                            }
-                            return;
-                        }
-                        if !event.repeat {
-                            self.core.handle_shortcut_key(code);
-                        }
-                    } else {
-                        self.core.pressed_keys.remove(&code);
-                    }
-                    if let Some(ek) = map_winit_key(code) {
-                        self.core.pending_egui_events.push(Event::Key {
-                            key: ek,
-                            physical_key: Some(ek),
-                            pressed,
-                            repeat: event.repeat,
-                            modifiers: self.core.modifiers,
-                        });
-                    }
-                }
-                if pressed
-                    && let Some(txt) = &event.text
-                {
-                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                    if !clean.is_empty() {
-                        self.core.pending_egui_events.push(Event::Text(clean));
-                    }
-                }
+                self.core.handle_keyboard_input(
+                    event.physical_key,
+                    &event.logical_key,
+                    pressed,
+                    event.repeat,
+                    event.text.as_deref(),
+                );
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
@@ -3819,13 +4349,105 @@ impl ApplicationHandler for WindowedApp {
     }
 }
 
+fn map_winit_logical_key(key: &WinitKey) -> Option<Key> {
+    match key {
+        WinitKey::Named(named) => Some(match named {
+            NamedKey::ArrowDown => Key::ArrowDown,
+            NamedKey::ArrowLeft => Key::ArrowLeft,
+            NamedKey::ArrowRight => Key::ArrowRight,
+            NamedKey::ArrowUp => Key::ArrowUp,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Space => Key::Space,
+            NamedKey::Insert => Key::Insert,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::Copy => Key::Copy,
+            NamedKey::Cut => Key::Cut,
+            NamedKey::Paste => Key::Paste,
+            _ => return None,
+        }),
+        WinitKey::Character(s) => {
+            let mut chars = s.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Some(match ch.to_ascii_lowercase() {
+                'a' => Key::A,
+                'b' => Key::B,
+                'c' => Key::C,
+                'd' => Key::D,
+                'e' => Key::E,
+                'f' => Key::F,
+                'g' => Key::G,
+                'h' => Key::H,
+                'i' => Key::I,
+                'j' => Key::J,
+                'k' => Key::K,
+                'l' => Key::L,
+                'm' => Key::M,
+                'n' => Key::N,
+                'o' => Key::O,
+                'p' => Key::P,
+                'q' => Key::Q,
+                'r' => Key::R,
+                's' => Key::S,
+                't' => Key::T,
+                'u' => Key::U,
+                'v' => Key::V,
+                'w' => Key::W,
+                'x' => Key::X,
+                'y' => Key::Y,
+                'z' => Key::Z,
+                '0' => Key::Num0,
+                '1' => Key::Num1,
+                '2' => Key::Num2,
+                '3' => Key::Num3,
+                '4' => Key::Num4,
+                '5' => Key::Num5,
+                '6' => Key::Num6,
+                '7' => Key::Num7,
+                '8' => Key::Num8,
+                '9' => Key::Num9,
+                ':' => Key::Colon,
+                ',' => Key::Comma,
+                '\\' => Key::Backslash,
+                '/' => Key::Slash,
+                '|' => Key::Pipe,
+                '?' => Key::Questionmark,
+                '!' => Key::Exclamationmark,
+                '[' => Key::OpenBracket,
+                ']' => Key::CloseBracket,
+                '{' => Key::OpenCurlyBracket,
+                '}' => Key::CloseCurlyBracket,
+                '`' => Key::Backtick,
+                '-' => Key::Minus,
+                '.' => Key::Period,
+                '+' => Key::Plus,
+                '=' => Key::Equals,
+                ';' => Key::Semicolon,
+                '\'' => Key::Quote,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn map_winit_key(code: KeyCode) -> Option<Key> {
     Some(match code {
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Tab => Key::Tab,
-        KeyCode::Enter => Key::Enter,
+        KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
         KeyCode::Escape => Key::Escape,
         KeyCode::Space => Key::Space,
+        KeyCode::Insert => Key::Insert,
         KeyCode::Delete => Key::Delete,
         KeyCode::ArrowLeft => Key::ArrowLeft,
         KeyCode::ArrowRight => Key::ArrowRight,
@@ -3833,11 +4455,59 @@ fn map_winit_key(code: KeyCode) -> Option<Key> {
         KeyCode::ArrowDown => Key::ArrowDown,
         KeyCode::Home => Key::Home,
         KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Copy => Key::Copy,
+        KeyCode::Cut => Key::Cut,
+        KeyCode::Paste => Key::Paste,
         KeyCode::KeyA => Key::A,
+        KeyCode::KeyB => Key::B,
         KeyCode::KeyC => Key::C,
+        KeyCode::KeyD => Key::D,
+        KeyCode::KeyE => Key::E,
+        KeyCode::KeyF => Key::F,
+        KeyCode::KeyG => Key::G,
+        KeyCode::KeyH => Key::H,
+        KeyCode::KeyI => Key::I,
+        KeyCode::KeyJ => Key::J,
+        KeyCode::KeyK => Key::K,
+        KeyCode::KeyL => Key::L,
+        KeyCode::KeyM => Key::M,
+        KeyCode::KeyN => Key::N,
+        KeyCode::KeyO => Key::O,
+        KeyCode::KeyP => Key::P,
+        KeyCode::KeyQ => Key::Q,
+        KeyCode::KeyR => Key::R,
+        KeyCode::KeyS => Key::S,
+        KeyCode::KeyT => Key::T,
+        KeyCode::KeyU => Key::U,
         KeyCode::KeyV => Key::V,
+        KeyCode::KeyW => Key::W,
         KeyCode::KeyX => Key::X,
+        KeyCode::KeyY => Key::Y,
         KeyCode::KeyZ => Key::Z,
+        KeyCode::Digit0 | KeyCode::Numpad0 => Key::Num0,
+        KeyCode::Digit1 | KeyCode::Numpad1 => Key::Num1,
+        KeyCode::Digit2 | KeyCode::Numpad2 => Key::Num2,
+        KeyCode::Digit3 | KeyCode::Numpad3 => Key::Num3,
+        KeyCode::Digit4 | KeyCode::Numpad4 => Key::Num4,
+        KeyCode::Digit5 | KeyCode::Numpad5 => Key::Num5,
+        KeyCode::Digit6 | KeyCode::Numpad6 => Key::Num6,
+        KeyCode::Digit7 | KeyCode::Numpad7 => Key::Num7,
+        KeyCode::Digit8 | KeyCode::Numpad8 => Key::Num8,
+        KeyCode::Digit9 | KeyCode::Numpad9 => Key::Num9,
+        KeyCode::Minus | KeyCode::NumpadSubtract => Key::Minus,
+        KeyCode::Equal => Key::Equals,
+        KeyCode::NumpadAdd => Key::Plus,
+        KeyCode::BracketLeft => Key::OpenBracket,
+        KeyCode::BracketRight => Key::CloseBracket,
+        KeyCode::Backslash => Key::Backslash,
+        KeyCode::Semicolon => Key::Semicolon,
+        KeyCode::Quote => Key::Quote,
+        KeyCode::Backquote => Key::Backtick,
+        KeyCode::Comma => Key::Comma,
+        KeyCode::Period | KeyCode::NumpadDecimal => Key::Period,
+        KeyCode::Slash | KeyCode::NumpadDivide => Key::Slash,
         _ => return None,
     })
 }
@@ -5133,5 +5803,712 @@ mod tests {
             "restarted UI must detect when a recovered session exits and requeue the card"
         );
         assert_eq!(svc2.get_card(&cid).unwrap().retry_count, 1);
+    }
+
+    #[test]
+    fn kanban_drag_and_drop_reorders_todo_priority_and_supports_escape_cancel() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        core.open_kanban_board(false);
+
+        for title in ["Low First", "Mid Second", "Urgent Third"] {
+            let mut req = NewCardRequest::new(title, "priority test", "/tmp");
+            req.use_worktree = Some(false);
+            req.harness = Some("mock".to_string());
+            core.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
+        }
+
+        let svc = core.kanban_service.clone().unwrap();
+        let initial_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(initial_ids.len(), 3);
+
+        let run_frame = |core: &mut MidMngmntCore| {
+            let (mut delta, _) = core.run_egui_frame(1280, 720, 1.0);
+            delta.clear();
+        };
+
+        // Warm up layout for 2 frames so egui has settled card rects.
+        for _ in 0..2 {
+            run_frame(&mut core);
+        }
+
+        let r0 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[0])
+            .expect("card 0 rect");
+        let r1 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[1])
+            .expect("card 1 rect");
+        let r2 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[2])
+            .expect("card 2 rect");
+        assert!(r0.center().y < r1.center().y && r1.center().y < r2.center().y);
+
+        // 0. Simple click (< drag threshold) selects card 1 without activating drag or reordering.
+        let click_pos = r1.center();
+        core.pending_egui_events
+            .push(Event::PointerMoved(click_pos));
+        run_frame(&mut core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: click_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        assert!(
+            core.kanban_ui.active_drag.is_none(),
+            "pressing without moving past threshold must not start drag"
+        );
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: Pos2::new(click_pos.x + 1.0, click_pos.y + 1.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        assert_eq!(
+            core.kanban_ui.selected_card_id.as_deref(),
+            Some(initial_ids[1].as_str())
+        );
+
+        // 1. Drag "Urgent Third" from index 2 up above card 0 ("Low First"), then release.
+        let start_pos = r2.center();
+        let top_drop = Pos2::new(r0.center().x, r0.top() + 4.0);
+        core.pending_egui_events
+            .push(Event::PointerMoved(start_pos));
+        run_frame(&mut core);
+
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: start_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+
+        // Move past drag threshold up to the top of the TODO column.
+        core.pending_egui_events
+            .push(Event::PointerMoved(top_drop));
+        run_frame(&mut core);
+
+        let active = core
+            .kanban_ui
+            .active_drag
+            .as_ref()
+            .expect("dragging third TODO card past threshold must activate drag state");
+        assert_eq!(active.card_id, initial_ids[2]);
+        assert_eq!(active.origin_index, 2);
+        assert_eq!(active.target_index, 0);
+
+        // Release primary mouse button -> commits reorder to index 0!
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: top_drop,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        assert!(core.kanban_ui.active_drag.is_none());
+
+        let reordered_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            reordered_ids,
+            vec![
+                initial_ids[2].clone(),
+                initial_ids[0].clone(),
+                initial_ids[1].clone(),
+            ]
+        );
+
+        // 1b. Drag top card ("Urgent Third") down below bottom card ("Mid Second") -> index 2.
+        run_frame(&mut core);
+        let new_r0 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[2])
+            .expect("new top rect");
+        let new_r2 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[1])
+            .expect("new bottom rect");
+        let bot_drop = Pos2::new(new_r2.center().x, new_r2.bottom() + 4.0);
+        core.pending_egui_events
+            .push(Event::PointerMoved(new_r0.center()));
+        run_frame(&mut core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: new_r0.center(),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        core.pending_egui_events
+            .push(Event::PointerMoved(bot_drop));
+        run_frame(&mut core);
+        let active_down = core
+            .kanban_ui
+            .active_drag
+            .as_ref()
+            .expect("dragging top card down must activate drag state");
+        assert_eq!(active_down.card_id, initial_ids[2]);
+        assert_eq!(active_down.origin_index, 0);
+        assert_eq!(active_down.target_index, 2);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: bot_drop,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        let after_down_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(after_down_ids, initial_ids);
+
+        // Move "Urgent Third" back to index 0 via HudAction (as inspector [TOP] button does).
+        core.handle_hud_actions(vec![HudAction::KanbanReorderCard {
+            card_id: initial_ids[2].clone(),
+            target_index: 0,
+        }]);
+        run_frame(&mut core);
+        let reordered_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            reordered_ids,
+            vec![
+                initial_ids[2].clone(),
+                initial_ids[0].clone(),
+                initial_ids[1].clone(),
+            ]
+        );
+
+        // 2. Starting a drag and pressing Escape cancels the drag without closing the board or reordering.
+        let cur_r2 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[1])
+            .expect("bottom card rect");
+        let cur_r0 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[2])
+            .expect("top card rect");
+        let cancel_drop = Pos2::new(cur_r0.center().x, cur_r0.top() + 4.0);
+        core.pending_egui_events
+            .push(Event::PointerMoved(cur_r2.center()));
+        run_frame(&mut core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: cur_r2.center(),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        core.pending_egui_events
+            .push(Event::PointerMoved(cancel_drop));
+        run_frame(&mut core);
+        assert!(core.kanban_ui.active_drag.is_some());
+
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(core.kanban_ui.active_drag.is_none());
+        assert!(
+            core.kanban_open,
+            "Escape during drag must cancel drag, not close Kanban board"
+        );
+
+        // Release mouse after cancel -> must not reorder.
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: cancel_drop,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        let after_cancel_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(after_cancel_ids, reordered_ids);
+
+        // 3. Verify claim_next picks the newly prioritized top card ("Urgent Third").
+        let claimed = svc
+            .claim_next("worker-prio", &ActorKind::agent("worker-prio"))
+            .unwrap();
+        assert_eq!(claimed.id, initial_ids[2]);
+    }
+
+    #[test]
+    fn kanban_review_surface_diff_preview_gate_config_and_escape_flow() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mid-app-review-surface-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = tmp_dir.join("repo");
+        let state_dir = tmp_dir.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "UI Test"]);
+        git(&repo, &["config", "user.email", "ui@example.com"]);
+        std::fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        git(&repo, &["add", "lib.rs"]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(state_dir.clone());
+        let mut core = MidMngmntCore::new(cfg);
+        core.allow_kanban_auto_dispatch = false;
+
+        let svc = core.kanban_service.clone().unwrap();
+        let card = svc
+            .create_card(
+                NewCardRequest::new("Review Surface Card", "Update v()", repo.to_string_lossy()),
+                &ActorKind::human("davor"),
+            )
+            .unwrap();
+        svc.claim_card(&card.id, "w-ui", &ActorKind::agent("w-ui"))
+            .unwrap();
+        let wt = svc
+            .prepare_workdir(&card.id, &ActorKind::agent("w-ui"))
+            .unwrap();
+        std::fs::write(wt.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+        git(&wt, &["add", "lib.rs"]);
+        git(&wt, &["commit", "-m", "Return 42 from v()"]);
+        svc.submit_review(&card.id, &ActorKind::agent("w-ui"), "Updated v() to 42", None)
+            .unwrap();
+
+        // Save verification gate config via HudAction and verify persistence.
+        let gate_cfg = VerificationConfig {
+            require_clean_worktree: true,
+            commands: vec![mid_kanban::VerificationCommand::new("check", "true")],
+            pre_review: mid_kanban::PreReviewConfig {
+                enabled: true,
+                harness: Some("mock".to_string()),
+                role: "qa-breaker".to_string(),
+                instructions: "Audit edge cases".to_string(),
+                max_rounds: 2,
+            },
+        };
+        core.handle_hud_actions(vec![HudAction::KanbanSaveVerificationConfig(
+            gate_cfg.clone(),
+        )]);
+        assert_eq!(svc.verification_config().unwrap(), gate_cfg);
+
+        // Open full Review Surface and inspect populated diff/commit preview!
+        core.handle_hud_actions(vec![HudAction::KanbanOpenReviewSurface(card.id.clone())]);
+        assert!(core.kanban_open);
+        assert!(core.kanban_ui.review_surface_open);
+        let preview = core
+            .kanban_review_preview
+            .as_ref()
+            .expect("review preview populated");
+        assert_eq!(preview.commits.len(), 1);
+        assert_eq!(preview.commits[0].subject, "Return 42 from v()");
+        assert_eq!(preview.files.len(), 1);
+        assert_eq!(preview.files[0].path, "lib.rs");
+        assert_eq!(preview.merge_readiness, mid_kanban::MergeReadiness::FastForward);
+
+        // Render egui frames of the Review Surface + Gate Config modal without panicking.
+        let (mut d1, _) = core.run_egui_frame(1440, 810, 1.0);
+        d1.clear();
+        let (mut d2, primitives) = core.run_egui_frame(1440, 810, 1.0);
+        d2.clear();
+        assert!(!primitives.is_empty());
+
+        // Escape precedence: Gate Config Modal -> Review Surface -> Kanban Board.
+        core.kanban_ui.gate_config_modal_open = true;
+        let (mut d3, modal_prims) = core.run_egui_frame(1440, 810, 1.0);
+        d3.clear();
+        assert!(!modal_prims.is_empty());
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.kanban_ui.gate_config_modal_open);
+        assert!(core.kanban_ui.review_surface_open);
+        assert!(core.kanban_open);
+
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.kanban_ui.review_surface_open);
+        assert!(core.kanban_open);
+
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.kanban_open);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    struct MemoryClipboard {
+        clipboard: std::sync::Mutex<String>,
+        primary: std::sync::Mutex<String>,
+    }
+
+    impl MemoryClipboard {
+        fn new(clipboard: &str, primary: &str) -> Arc<Self> {
+            Arc::new(Self {
+                clipboard: std::sync::Mutex::new(clipboard.to_string()),
+                primary: std::sync::Mutex::new(primary.to_string()),
+            })
+        }
+
+        fn clipboard_text(&self) -> String {
+            self.clipboard.lock().unwrap().clone()
+        }
+
+        fn primary_text(&self) -> String {
+            self.primary.lock().unwrap().clone()
+        }
+
+        fn set_clipboard_text(&self, text: &str) {
+            *self.clipboard.lock().unwrap() = text.to_string();
+        }
+
+        fn set_primary_text(&self, text: &str) {
+            *self.primary.lock().unwrap() = text.to_string();
+        }
+    }
+
+    impl ClipboardBackend for MemoryClipboard {
+        fn read_text(&self, primary: bool) -> Option<String> {
+            if primary {
+                let p = self.primary.lock().unwrap().clone();
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+            let c = self.clipboard.lock().unwrap().clone();
+            (!c.is_empty()).then_some(c)
+        }
+
+        fn write_text(&self, text: &str, primary: bool) -> bool {
+            if text.is_empty() {
+                return false;
+            }
+            if primary {
+                *self.primary.lock().unwrap() = text.to_string();
+            } else {
+                *self.clipboard.lock().unwrap() = text.to_string();
+            }
+            true
+        }
+    }
+
+    fn step_ui(core: &mut MidMngmntCore) {
+        let (mut delta, _prims) = core.run_egui_frame(1280, 720, 1.0);
+        delta.clear();
+    }
+
+    fn click_at(core: &mut MidMngmntCore, pos: Pos2) {
+        core.last_cursor_pos = pos;
+        core.pending_egui_events.push(Event::PointerMoved(pos));
+        core.pending_egui_events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: core.modifiers,
+        });
+        step_ui(core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: core.modifiers,
+        });
+        step_ui(core);
+    }
+
+    fn send_key(
+        core: &mut MidMngmntCore,
+        code: KeyCode,
+        logical: WinitKey,
+        text: Option<&str>,
+    ) {
+        core.handle_keyboard_input(PhysicalKey::Code(code), &logical, true, false, text);
+        step_ui(core);
+        core.handle_keyboard_input(PhysicalKey::Code(code), &logical, false, false, None);
+        step_ui(core);
+    }
+
+    #[test]
+    fn egui_copy_cut_paste_works_in_create_card_modal_and_all_text_boxes() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        let mem = MemoryClipboard::new("Add clipboard support", "primary-snippet");
+        core.set_clipboard_backend(mem.clone());
+
+        // 1. Open Kanban Create New Factory Card modal and render once to populate layout rects.
+        core.open_kanban_board(true);
+        assert!(core.kanban_open);
+        assert!(core.kanban_ui.create_modal_open);
+        step_ui(&mut core);
+
+        // Find the TITLE TextEdit rect via egui's TextEdit hint/area or Tab into first editable field:
+        // Clicking the TITLE field area inside the centered 470px modal (or pressing Tab to focus it).
+        // Let's click directly into the modal's TITLE TextEdit using the rendered widget positions,
+        // or focus via egui's Tab order / click probe across the modal center.
+        let mut title_pos = None;
+        for y in (180..360).step_by(8) {
+            let p = Pos2::new(640.0, y as f32);
+            click_at(&mut core, p);
+            if core.egui_ctx.egui_wants_keyboard_input() {
+                title_pos = Some(p);
+                break;
+            }
+        }
+        let title_pos = title_pos.expect("should focus TITLE TextEdit in Create New Factory Card modal");
+
+        // Paste into TITLE with Ctrl+V (even if winit passes text="v" alongside Ctrl!).
+        core.set_modifiers(false, true, false, false);
+        send_key(
+            &mut core,
+            KeyCode::KeyV,
+            WinitKey::Character("v".into()),
+            Some("v"),
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "Add clipboard support");
+
+        // Select All (Ctrl+A) and Copy (Ctrl+C) -> writes to system clipboard via OutputCommand::CopyText.
+        mem.set_clipboard_text("stale");
+        core.set_modifiers(false, true, false, false);
+        send_key(
+            &mut core,
+            KeyCode::KeyA,
+            WinitKey::Character("a".into()),
+            Some("a"),
+        );
+        send_key(
+            &mut core,
+            KeyCode::KeyC,
+            WinitKey::Character("c".into()),
+            Some("c"),
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(mem.clipboard_text(), "Add clipboard support");
+
+        // Cut with Ctrl+X -> clears TITLE and updates clipboard.
+        mem.set_clipboard_text("stale2");
+        core.set_modifiers(false, true, false, false);
+        send_key(
+            &mut core,
+            KeyCode::KeyX,
+            WinitKey::Character("x".into()),
+            Some("x"),
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "");
+        assert_eq!(mem.clipboard_text(), "Add clipboard support");
+
+        // Paste with Shift+Insert (universal X11/Wayland/Hyprland/Omarchy paste!).
+        core.set_modifiers(false, false, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Insert,
+            WinitKey::Named(NamedKey::Insert),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "Add clipboard support");
+
+        // Select All + Copy with Ctrl+Insert (universal X11/Wayland/Hyprland/Omarchy copy!).
+        mem.set_clipboard_text("stale3");
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyA, WinitKey::Character("a".into()), None);
+        send_key(
+            &mut core,
+            KeyCode::Insert,
+            WinitKey::Named(NamedKey::Insert),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(mem.clipboard_text(), "Add clipboard support");
+
+        // Select All + Cut with Shift+Delete -> removes text without deleting extra characters.
+        mem.set_clipboard_text("stale4");
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyA, WinitKey::Character("a".into()), None);
+        core.set_modifiers(false, false, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Delete,
+            WinitKey::Named(NamedKey::Delete),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "");
+        assert_eq!(mem.clipboard_text(), "Add clipboard support");
+
+        // Paste with Ctrl+Shift+V (terminal muscle-memory shortcut) and logical-key Dvorak mapping.
+        mem.set_clipboard_text("Card\r\nTitle");
+        core.set_modifiers(false, true, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Period, // physical key differs from logical 'v' (e.g. Dvorak)
+            WinitKey::Character("v".into()),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "Card Title");
+
+        // Middle-click paste inserts PRIMARY selection directly into hovered TextEdit.
+        // (Prior Ctrl+A already updated PRIMARY via `OutputCommand::TextSelectionSettled`!)
+        assert_eq!(mem.primary_text(), "Add clipboard support");
+        mem.set_primary_text("primary-snippet");
+        core.kanban_ui.create_form.title.clear();
+        step_ui(&mut core);
+        core.last_cursor_pos = title_pos;
+        core.pending_egui_events.push(Event::PointerMoved(title_pos));
+        core.handle_middle_click_paste();
+        step_ui(&mut core);
+        assert_eq!(core.kanban_ui.create_form.title, "primary-snippet");
+
+        // Dedicated hardware/XKB NamedKey::Paste also pastes cleanly.
+        core.kanban_ui.create_form.title.clear();
+        mem.set_clipboard_text("From XF86Paste");
+        step_ui(&mut core);
+        click_at(&mut core, title_pos);
+        send_key(
+            &mut core,
+            KeyCode::Paste,
+            WinitKey::Named(NamedKey::Paste),
+            None,
+        );
+        assert_eq!(core.kanban_ui.create_form.title, "From XF86Paste");
+
+        // Tab to the multiline SPECIFICATION box and paste multiline CRLF text -> normalized to '\n'.
+        send_key(&mut core, KeyCode::Tab, WinitKey::Named(NamedKey::Tab), None);
+        mem.set_clipboard_text("Line 1\r\nLine 2\nLine 3");
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyV, WinitKey::Character("v".into()), None);
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(
+            core.kanban_ui.create_form.spec,
+            "Line 1\nLine 2\nLine 3",
+            "multiline SPEC box should preserve newlines with CRLF normalized"
+        );
+        // Selecting text inside SPEC settles PRIMARY selection when selection finishes.
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyA, WinitKey::Character("a".into()), None);
+        core.set_modifiers(false, false, false, false);
+        step_ui(&mut core);
+        assert_eq!(mem.primary_text(), "Line 1\nLine 2\nLine 3");
+    }
+
+    #[test]
+    fn terminal_search_box_and_pty_clipboard_do_not_conflict_and_ctrl_shortcuts_are_isolated() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, true));
+        let mem = MemoryClipboard::new("alpha-worker", "prim");
+        core.set_clipboard_backend(mem.clone());
+        step_ui(&mut core);
+
+        assert!(core.inspect_open);
+        assert!(core.is_terminal_focused());
+
+        // 1. Terminal focused: Shift+Insert pastes into PTY (mock_input_line), NOT search box.
+        core.set_modifiers(false, false, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Insert,
+            WinitKey::Named(NamedKey::Insert),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(
+            core.terminal_view.as_ref().unwrap().mock_input_line,
+            "alpha-worker"
+        );
+        assert!(core.term_ui.search_query.is_empty());
+
+        // 2. Focus terminal sidebar search via Ctrl+Shift+P, then paste with Ctrl+V AND Shift+Insert!
+        core.set_modifiers(false, true, true, false);
+        send_key(&mut core, KeyCode::KeyP, WinitKey::Character("P".into()), None);
+        core.set_modifiers(false, false, false, false);
+        step_ui(&mut core);
+        assert!(
+            core.egui_ctx.egui_wants_keyboard_input(),
+            "Ctrl+Shift+P should focus the sidebar search TextEdit"
+        );
+
+        let pty_before = core.terminal_view.as_ref().unwrap().mock_input_line.clone();
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyV, WinitKey::Character("v".into()), None);
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.term_ui.search_query, "alpha-worker");
+        assert_eq!(
+            core.terminal_view.as_ref().unwrap().mock_input_line,
+            pty_before,
+            "pasting into sidebar search box must never leak into PTY"
+        );
+
+        // Shift+Insert while search box is focused also pastes into search box, not PTY.
+        mem.set_clipboard_text("-2");
+        core.set_modifiers(false, false, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Insert,
+            WinitKey::Named(NamedKey::Insert),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.term_ui.search_query, "alpha-worker-2");
+        assert_eq!(
+            core.terminal_view.as_ref().unwrap().mock_input_line,
+            pty_before
+        );
+
+        // 3. In 3D office view, Ctrl+C / Ctrl+V must NOT trigger single-letter camera/voice shortcuts.
+        core.close_inspect();
+        step_ui(&mut core);
+        let cam_before = core.camera.mode;
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyC, WinitKey::Character("c".into()), None);
+        send_key(&mut core, KeyCode::KeyV, WinitKey::Character("v".into()), None);
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.camera.mode, cam_before);
+        assert!(!core.voice.is_listening());
+
+        // 4. Losing window focus clears held modifiers cleanly.
+        core.set_modifiers(true, true, true, true);
+        core.set_window_focused(false);
+        assert_eq!(core.modifiers, Modifiers::NONE);
+        assert!(!core.super_key);
+        assert!(!core.window_focused);
     }
 }

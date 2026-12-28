@@ -2,9 +2,10 @@ use crate::config::FactoryConfig;
 use crate::model::{
     ActorKind, Card, CardEvent, CardStatus, CardTelemetry, GuardrailOverrides, GuardrailPolicy,
     GuardrailTrip, KanbanError, KanbanSummary, NewCardRequest, PragmaStatus, ResourceProfile,
-    SweepOutcome, TelemetryState, UpdateCardRequest,
+    ReviewStage, SweepOutcome, TelemetryState, UpdateCardRequest,
 };
 use crate::resources::{GateDecision, ResourceSnapshot, evaluate_resource_gate};
+use crate::verify::{VerificationCommand, VerificationConfig};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -107,11 +108,13 @@ impl KanbanStore {
         let max_idle_secs = req.guardrails.max_idle_secs.map(|v| v as i64);
         let max_tokens = req.guardrails.max_tokens.map(|v| v as i64);
         let max_cost_usd = sanitize_opt_nonneg(req.guardrails.max_cost_usd, "max_cost_usd")?;
+        let verification_commands_json = serialize_opt_verify_cmds(req.verification_commands.as_deref())?;
 
         let card_id = generate_card_id();
 
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sort_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
         tx.execute(
             "INSERT INTO cards (
                 id, host_id, title, spec, repo_path, base_branch, status, harness,
@@ -120,6 +123,9 @@ impl KanbanStore {
                 heartbeat_at, retry_count, max_retries, needs_human_attention,
                 is_blocked, blocked_reason, blocked_kind, blocked_at,
                 max_runtime_secs, max_idle_secs, max_tokens, max_cost_usd,
+                sort_order,
+                review_stage, reviewer_session_id, pre_review_rounds, pre_review_summary,
+                pending_review_summary, pending_review_diff_ref, verification_commands_json,
                 created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, 'TODO', ?7,
@@ -128,7 +134,10 @@ impl KanbanStore {
                 NULL, 0, ?12, 0,
                 0, NULL, NULL, NULL,
                 ?13, ?14, ?15, ?16,
-                ?17, ?17
+                ?17,
+                'NONE', NULL, 0, NULL,
+                NULL, NULL, ?18,
+                ?19, ?19
             )",
             params![
                 card_id,
@@ -147,6 +156,8 @@ impl KanbanStore {
                 max_idle_secs,
                 max_tokens,
                 max_cost_usd,
+                sort_order,
+                verification_commands_json,
                 now,
             ],
         )?;
@@ -242,6 +253,11 @@ impl KanbanStore {
                 max_cost_usd: sanitize_opt_nonneg(guardrails.max_cost_usd, "max_cost_usd")?,
             };
         }
+        if let Some(vcmds) = req.verification_commands {
+            card.verification_commands = vcmds;
+        }
+        let verification_commands_json =
+            serialize_opt_verify_cmds(card.verification_commands.as_deref())?;
 
         tx.execute(
             "UPDATE cards SET
@@ -249,8 +265,9 @@ impl KanbanStore {
                 harness = ?5, use_worktree = ?6, weight = ?7, est_ram_gb = ?8,
                 est_vram_gb = ?9, max_retries = ?10,
                 max_runtime_secs = ?11, max_idle_secs = ?12, max_tokens = ?13, max_cost_usd = ?14,
-                updated_at = ?15
-             WHERE id = ?16",
+                verification_commands_json = ?15,
+                updated_at = ?16
+             WHERE id = ?17",
             params![
                 card.title,
                 card.spec,
@@ -266,6 +283,7 @@ impl KanbanStore {
                 card.guardrails.max_idle_secs.map(|v| v as i64),
                 card.guardrails.max_tokens.map(|v| v as i64),
                 card.guardrails.max_cost_usd,
+                verification_commands_json,
                 now,
                 card_id,
             ],
@@ -297,7 +315,7 @@ impl KanbanStore {
         let conn = self.lock_conn()?;
         if let Some(st) = status {
             let mut stmt = conn.prepare(&format!(
-                "{SELECT_CARD_COLS} FROM cards WHERE status = ?1 ORDER BY created_at ASC, id ASC"
+                "{SELECT_CARD_COLS} FROM cards WHERE status = ?1 ORDER BY sort_order ASC, created_at ASC, id ASC"
             ))?;
             let rows = stmt.query_map(params![st.as_str()], row_to_card)?;
             let mut out = Vec::new();
@@ -307,7 +325,7 @@ impl KanbanStore {
             Ok(out)
         } else {
             let mut stmt = conn.prepare(&format!(
-                "{SELECT_CARD_COLS} FROM cards ORDER BY created_at ASC, id ASC"
+                "{SELECT_CARD_COLS} FROM cards ORDER BY sort_order ASC, created_at ASC, id ASC"
             ))?;
             let rows = stmt.query_map([], row_to_card)?;
             let mut out = Vec::new();
@@ -316,6 +334,77 @@ impl KanbanStore {
             }
             Ok(out)
         }
+    }
+
+    /// Reorder a card vertically within its current status column (`0` = top / highest priority).
+    /// Densifies `sort_order` across all cards in that column and appends a `card_reordered` audit event
+    /// when the card's position actually changes.
+    pub fn reorder_card(
+        &self,
+        card_id: &str,
+        target_index: usize,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        let mut ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM cards
+                 WHERE status = ?1
+                 ORDER BY sort_order ASC, created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![card.status.as_str()], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let Some(old_index) = ids.iter().position(|id| id == card_id) else {
+            return Err(KanbanError::NotFound(card_id.to_string()));
+        };
+        let new_index = target_index.min(ids.len().saturating_sub(1));
+        if old_index == new_index {
+            return Ok(card);
+        }
+
+        let moved = ids.remove(old_index);
+        ids.insert(new_index, moved);
+
+        for (idx, id) in ids.iter().enumerate() {
+            if id == card_id {
+                tx.execute(
+                    "UPDATE cards SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![idx as i64, now, id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE cards SET sort_order = ?1 WHERE id = ?2",
+                    params![idx as i64, id],
+                )?;
+            }
+        }
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "card_reordered",
+            &json!({
+                "status": card.status.as_str(),
+                "from_index": old_index,
+                "to_index": new_index,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Chronological (oldest-first) append-only audit trail for a single card.
@@ -449,7 +538,7 @@ impl KanbanStore {
                 let mut stmt = tx.prepare(&format!(
                     "{SELECT_CARD_COLS} FROM cards
                      WHERE status = 'TODO' AND needs_human_attention = 0
-                     ORDER BY created_at ASC, id ASC"
+                     ORDER BY sort_order ASC, created_at ASC, id ASC"
                 ))?;
                 let rows = stmt.query_map([], row_to_card)?;
                 let mut vec = Vec::new();
@@ -490,6 +579,7 @@ impl KanbanStore {
         };
 
         let lease_expires_at = now.saturating_add(cfg.lease_secs as i64);
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InProgress)?;
         tx.execute(
             "UPDATE cards SET
                 status = 'IN_PROGRESS',
@@ -506,9 +596,12 @@ impl KanbanStore {
                 telemetry_updated_at = ?3,
                 guardrail_kind = NULL,
                 guardrail_reason = NULL,
+                sort_order = ?4,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
                 updated_at = ?3
-             WHERE id = ?4 AND status = 'TODO'",
-            params![owner, lease_expires_at, now, chosen.id],
+             WHERE id = ?5 AND status = 'TODO'",
+            params![owner, lease_expires_at, now, next_order, chosen.id],
         )?;
 
         insert_event(
@@ -763,7 +856,7 @@ impl KanbanStore {
 
         let (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs) =
             flush_telemetry_totals(&card.telemetry, now);
-
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InReview)?;
         tx.execute(
             "UPDATE cards SET
                 status = 'IN_REVIEW',
@@ -780,14 +873,22 @@ impl KanbanStore {
                 run_idle_secs = ?5,
                 telemetry_state = NULL,
                 telemetry_updated_at = NULL,
-                updated_at = ?6
-             WHERE id = ?7",
+                sort_order = ?6,
+                review_stage = 'READY_FOR_HUMAN',
+                reviewer_session_id = NULL,
+                pending_review_summary = ?7,
+                pending_review_diff_ref = ?8,
+                updated_at = ?9
+             WHERE id = ?10",
             params![
                 active_secs as i64,
                 idle_secs as i64,
                 blocked_secs as i64,
                 run_active_secs as i64,
                 run_idle_secs as i64,
+                next_order,
+                summary,
+                diff_ref,
                 now,
                 card_id
             ],
@@ -801,6 +902,433 @@ impl KanbanStore {
             &json!({
                 "summary": summary,
                 "diff_ref": diff_ref,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Queue an `IN_PROGRESS` card for the optional automated pre-human reviewer / QA / breaker stage
+    /// after passing verification checks (card stays `IN_PROGRESS` until QA approves or escalates).
+    pub fn queue_pre_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        summary: &str,
+        diff_ref: Option<&str>,
+        role: &str,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err(KanbanError::Validation(
+                "review summary cannot be empty".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "only IN_PROGRESS cards can enter pre-human automated review".into(),
+            });
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                review_stage = 'PENDING_AUTO_REVIEW',
+                reviewer_session_id = NULL,
+                pending_review_summary = ?1,
+                pending_review_diff_ref = ?2,
+                updated_at = ?3
+             WHERE id = ?4",
+            params![summary, diff_ref, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pre_review_queued",
+            &json!({
+                "summary": summary,
+                "diff_ref": diff_ref,
+                "role": role,
+                "round": card.pre_review_rounds + 1,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Mark an automated pre-human reviewer session as active (`AUTO_REVIEWING`).
+    /// Also supports manually triggering automated review on an `IN_REVIEW` card (returning it
+    /// to `IN_PROGRESS` + `AUTO_REVIEWING` while preserving its pending summary and primary session).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_pre_review(
+        &self,
+        card_id: &str,
+        reviewer_session_id: Option<&str>,
+        role: &str,
+        harness: &str,
+        lease_owner: Option<&str>,
+        lease_secs: u64,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if !matches!(card.status, CardStatus::InProgress | CardStatus::InReview) {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "only IN_PROGRESS or IN_REVIEW cards can start automated pre-review".into(),
+            });
+        }
+
+        let effective_owner = card
+            .lease_owner
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| lease_owner.filter(|s| !s.trim().is_empty()));
+        let lease_expires_at = effective_owner.map(|_| now.saturating_add(lease_secs as i64));
+        let heartbeat_at = effective_owner.map(|_| now);
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_PROGRESS',
+                lease_owner = ?1,
+                lease_expires_at = ?2,
+                heartbeat_at = ?3,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                review_stage = 'AUTO_REVIEWING',
+                reviewer_session_id = ?4,
+                updated_at = ?5
+             WHERE id = ?6",
+            params![
+                effective_owner,
+                lease_expires_at,
+                heartbeat_at,
+                reviewer_session_id,
+                now,
+                card_id
+            ],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pre_review_started",
+            &json!({
+                "role": role,
+                "harness": harness,
+                "reviewer_session_id": reviewer_session_id,
+                "round": card.pre_review_rounds + 1,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Record an automated pre-human reviewer PASS verdict and escalate the card to `IN_REVIEW`
+    /// (`READY_FOR_HUMAN`) so a human reviewer can perform final approval.
+    pub fn pass_pre_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        qa_summary: &str,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let qa_summary = qa_summary.trim();
+        if qa_summary.is_empty() {
+            return Err(KanbanError::Validation(
+                "pre-review verdict summary cannot be empty".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress
+            || !card.review_stage.is_auto_review_active()
+        {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InReview,
+                reason: "card is not currently awaiting automated pre-human review".into(),
+            });
+        }
+
+        let primary_summary = card
+            .pending_review_summary
+            .clone()
+            .unwrap_or_else(|| qa_summary.to_string());
+        let diff_ref = card.pending_review_diff_ref.clone();
+
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InReview)?;
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_REVIEW',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                needs_human_attention = 0,
+                review_stage = 'READY_FOR_HUMAN',
+                reviewer_session_id = NULL,
+                pre_review_summary = ?1,
+                sort_order = ?2,
+                updated_at = ?3
+             WHERE id = ?4",
+            params![qa_summary, next_order, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pre_review_passed",
+            &json!({
+                "summary": qa_summary,
+                "round": card.pre_review_rounds + 1,
+            }),
+            now,
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "submitted_for_review",
+            &json!({
+                "summary": primary_summary,
+                "diff_ref": diff_ref,
+                "pre_reviewed_by": actor.as_db_string(),
+                "pre_review_summary": qa_summary,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Record an automated pre-human reviewer REJECT verdict with actionable findings.
+    /// Increments `pre_review_rounds`. If `pre_review_rounds >= max_rounds`, escalates to
+    /// `IN_REVIEW` with `needs_human_attention = true` so a human breaks the deadlock;
+    /// otherwise keeps the card `IN_PROGRESS` (`AUTO_REJECTED`) so findings bounce back to
+    /// the primary agent.
+    /// Returns `(updated_card, escalated_to_human)`.
+    pub fn reject_pre_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        findings: &str,
+        max_rounds: u32,
+        now: i64,
+    ) -> Result<(Card, bool), KanbanError> {
+        let findings = findings.trim();
+        if findings.is_empty() {
+            return Err(KanbanError::Validation(
+                "pre-review rejection findings cannot be empty".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress
+            || !card.review_stage.is_auto_review_active()
+        {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "card is not currently awaiting automated pre-human review".into(),
+            });
+        }
+
+        let new_rounds = card.pre_review_rounds.saturating_add(1);
+        let max_r = max_rounds.max(1);
+        let escalated = new_rounds >= max_r;
+
+        if escalated {
+            let next_order = next_sort_order_in_status(&tx, CardStatus::InReview)?;
+            tx.execute(
+                "UPDATE cards SET
+                    status = 'IN_REVIEW',
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    is_blocked = 0,
+                    blocked_reason = NULL,
+                    blocked_kind = NULL,
+                    blocked_at = NULL,
+                    needs_human_attention = 1,
+                    review_stage = 'AUTO_REJECTED',
+                    reviewer_session_id = NULL,
+                    pre_review_rounds = ?1,
+                    pre_review_summary = ?2,
+                    sort_order = ?3,
+                    updated_at = ?4
+                 WHERE id = ?5",
+                params![new_rounds as i64, findings, next_order, now, card_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE cards SET
+                    is_blocked = 0,
+                    blocked_reason = NULL,
+                    blocked_kind = NULL,
+                    blocked_at = NULL,
+                    review_stage = 'AUTO_REJECTED',
+                    reviewer_session_id = NULL,
+                    pre_review_rounds = ?1,
+                    pre_review_summary = ?2,
+                    updated_at = ?3
+                 WHERE id = ?4",
+                params![new_rounds as i64, findings, now, card_id],
+            )?;
+        }
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pre_review_rejected",
+            &json!({
+                "findings": findings,
+                "round": new_rounds,
+                "max_rounds": max_r,
+                "escalated_to_human": escalated,
+            }),
+            now,
+        )?;
+
+        if escalated {
+            insert_event(
+                &tx,
+                card_id,
+                &ActorKind::system("dispatcher"),
+                "pre_review_escalated",
+                &json!({
+                    "reason": format!("automated pre-review rejected {new_rounds}/{max_r} round(s); escalated to human review"),
+                    "findings": findings,
+                }),
+                now,
+            )?;
+        }
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok((updated, escalated))
+    }
+
+    /// Escalate an active automated pre-review directly to `IN_REVIEW` (for example, when the
+    /// automated reviewer process crashes without emitting a verdict or a human overrides it).
+    pub fn escalate_pre_review_to_human(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        needs_attention: bool,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InReview,
+                reason: "only IN_PROGRESS cards can be escalated to IN_REVIEW".into(),
+            });
+        }
+
+        let reason_trimmed = reason.trim();
+        let effective_reason = if reason_trimmed.is_empty() {
+            "Escalated directly to human review"
+        } else {
+            reason_trimmed
+        };
+        let stage_str = if needs_attention {
+            "AUTO_REJECTED"
+        } else {
+            "READY_FOR_HUMAN"
+        };
+
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InReview)?;
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_REVIEW',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                needs_human_attention = ?1,
+                review_stage = ?2,
+                reviewer_session_id = NULL,
+                pre_review_summary = ?3,
+                sort_order = ?4,
+                updated_at = ?5
+             WHERE id = ?6",
+            params![
+                bool_to_int(needs_attention),
+                stage_str,
+                effective_reason,
+                next_order,
+                now,
+                card_id
+            ],
+        )?;
+
+        let event_type = if needs_attention {
+            "pre_review_failed"
+        } else {
+            "pre_review_escalated"
+        };
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            event_type,
+            &json!({
+                "reason": effective_reason,
+                "needs_human_attention": needs_attention,
             }),
             now,
         )?;
@@ -843,6 +1371,7 @@ impl KanbanStore {
         let needs_attention = new_retry_count > card.max_retries;
         let (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs) =
             flush_telemetry_totals(&card.telemetry, now);
+        let next_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
 
         tx.execute(
             "UPDATE cards SET
@@ -862,8 +1391,11 @@ impl KanbanStore {
                 run_idle_secs = ?7,
                 telemetry_state = NULL,
                 telemetry_updated_at = NULL,
-                updated_at = ?8
-             WHERE id = ?9",
+                sort_order = ?8,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
+                updated_at = ?9
+             WHERE id = ?10",
             params![
                 new_retry_count as i64,
                 bool_to_int(needs_attention),
@@ -872,6 +1404,7 @@ impl KanbanStore {
                 blocked_secs as i64,
                 run_active_secs as i64,
                 run_idle_secs as i64,
+                next_order,
                 now,
                 card_id
             ],
@@ -1041,6 +1574,7 @@ impl KanbanStore {
             });
         }
 
+        let next_order = next_sort_order_in_status(&tx, CardStatus::Done)?;
         tx.execute(
             "UPDATE cards SET
                 status = 'DONE',
@@ -1051,9 +1585,11 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
-                updated_at = ?1
-             WHERE id = ?2",
-            params![now, card_id],
+                sort_order = ?1,
+                reviewer_session_id = NULL,
+                updated_at = ?2
+             WHERE id = ?3",
+            params![next_order, now, card_id],
         )?;
 
         insert_event(
@@ -1111,6 +1647,7 @@ impl KanbanStore {
         let owner_opt = new_owner.map(str::trim).filter(|s| !s.is_empty());
         let lease_expires_at = owner_opt.map(|_| now.saturating_add(lease_secs as i64));
         let heartbeat_at = owner_opt.map(|_| now);
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InProgress)?;
 
         tx.execute(
             "UPDATE cards SET
@@ -1120,18 +1657,22 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
+                pre_review_rounds = 0,
                 lease_owner = ?1,
                 lease_expires_at = ?2,
                 heartbeat_at = ?3,
                 run_active_secs = 0,
                 run_idle_secs = 0,
                 telemetry_state = NULL,
-                telemetry_updated_at = ?4,
+                telemetry_updated_at = ?5,
                 guardrail_kind = NULL,
                 guardrail_reason = NULL,
-                updated_at = ?4
-             WHERE id = ?5",
-            params![owner_opt, lease_expires_at, heartbeat_at, now, card_id],
+                sort_order = ?4,
+                updated_at = ?5
+             WHERE id = ?6",
+            params![owner_opt, lease_expires_at, heartbeat_at, next_order, now, card_id],
         )?;
 
         insert_event(
@@ -1181,6 +1722,11 @@ impl KanbanStore {
             });
         }
 
+        let next_order = if card.status == CardStatus::Todo {
+            card.sort_order
+        } else {
+            next_sort_order_in_status(&tx, CardStatus::Todo)?
+        };
         tx.execute(
             "UPDATE cards SET
                 status = 'TODO',
@@ -1189,6 +1735,9 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
+                pre_review_rounds = 0,
                 retry_count = 0,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
@@ -1198,9 +1747,10 @@ impl KanbanStore {
                 telemetry_updated_at = NULL,
                 guardrail_kind = NULL,
                 guardrail_reason = NULL,
-                updated_at = ?1
-             WHERE id = ?2",
-            params![now, card_id],
+                sort_order = ?1,
+                updated_at = ?2
+             WHERE id = ?3",
+            params![next_order, now, card_id],
         )?;
 
         insert_event(
@@ -1254,7 +1804,7 @@ impl KanbanStore {
 
             let (active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs) =
                 flush_telemetry_totals(&card.telemetry, now);
-
+            let next_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
             tx.execute(
                 "UPDATE cards SET
                     status = 'TODO',
@@ -1273,8 +1823,9 @@ impl KanbanStore {
                     run_idle_secs = ?7,
                     telemetry_state = NULL,
                     telemetry_updated_at = NULL,
-                    updated_at = ?8
-                 WHERE id = ?9",
+                    sort_order = ?8,
+                    updated_at = ?9
+                 WHERE id = ?10",
                 params![
                     new_retry_count as i64,
                     bool_to_int(needs_attention),
@@ -1283,6 +1834,7 @@ impl KanbanStore {
                     blocked_secs as i64,
                     run_active_secs as i64,
                     run_idle_secs as i64,
+                    next_order,
                     now,
                     card.id
                 ],
@@ -1549,6 +2101,7 @@ impl KanbanStore {
             });
         }
 
+        let next_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
         tx.execute(
             "UPDATE cards SET
                 status = 'TODO',
@@ -1563,9 +2116,12 @@ impl KanbanStore {
                 telemetry_updated_at = NULL,
                 guardrail_kind = ?1,
                 guardrail_reason = ?2,
-                updated_at = ?3
-             WHERE id = ?4",
-            params![trip.kind.as_str(), trip.reason, now, card_id],
+                sort_order = ?3,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
+                updated_at = ?4
+             WHERE id = ?5",
+            params![trip.kind.as_str(), trip.reason, next_order, now, card_id],
         )?;
 
         insert_event(
@@ -1671,6 +2227,37 @@ impl KanbanStore {
         Ok(max_wip)
     }
 
+    /// Read the persisted board-level verification & pre-review gate configuration, if set.
+    pub fn get_verification_config(&self) -> Result<Option<VerificationConfig>, KanbanError> {
+        let Some(raw) = self.get_setting(SETTING_VERIFICATION_CONFIG)? else {
+            return Ok(None);
+        };
+        let cfg = serde_json::from_str::<VerificationConfig>(&raw).map_err(|e| {
+            KanbanError::Other(format!("corrupt verification_config setting in SQLite: {e}"))
+        })?;
+        Ok(Some(cfg))
+    }
+
+    /// Persist the board-level verification & pre-review gate configuration.
+    pub fn set_verification_config(
+        &self,
+        cfg: &VerificationConfig,
+        now: i64,
+    ) -> Result<VerificationConfig, KanbanError> {
+        let mut normalized = cfg.clone();
+        normalized.pre_review.max_rounds = normalized.pre_review.max_rounds.max(1);
+        if normalized.pre_review.role.trim().is_empty() {
+            normalized.pre_review.role = crate::verify::DEFAULT_PRE_REVIEW_ROLE.to_string();
+        }
+        for c in &mut normalized.commands {
+            c.timeout_secs = c.timeout_secs.max(1);
+        }
+        let encoded = serde_json::to_string(&normalized)
+            .map_err(|e| KanbanError::Other(format!("failed serializing verification config: {e}")))?;
+        self.set_setting(SETTING_VERIFICATION_CONFIG, &encoded, now)?;
+        Ok(normalized)
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KanbanError> {
         self.conn
             .lock()
@@ -1684,11 +2271,26 @@ const SELECT_CARD_COLS: &str = "SELECT
     herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
     heartbeat_at, retry_count, max_retries, needs_human_attention,
     is_blocked, blocked_reason, blocked_kind, blocked_at,
+    sort_order,
+    review_stage, reviewer_session_id, pre_review_rounds, pre_review_summary,
+    pending_review_summary, pending_review_diff_ref, verification_commands_json,
     created_at, updated_at,
     max_runtime_secs, max_idle_secs, max_tokens, max_cost_usd,
     active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs,
     telemetry_state, telemetry_updated_at, input_tokens, output_tokens, cost_usd,
     guardrail_kind, guardrail_reason";
+
+fn next_sort_order_in_status(
+    tx: &rusqlite::Transaction<'_>,
+    status: CardStatus,
+) -> Result<i64, KanbanError> {
+    let max_order: Option<i64> = tx.query_row(
+        "SELECT MAX(sort_order) FROM cards WHERE status = ?1",
+        params![status.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(max_order.map_or(0, |v| v.saturating_add(1)))
+}
 
 fn get_card_in_tx(tx: &rusqlite::Transaction<'_>, card_id: &str) -> Result<Card, KanbanError> {
     let mut stmt = tx.prepare(&format!("{SELECT_CARD_COLS} FROM cards WHERE id = ?1"))?;
@@ -1756,28 +2358,42 @@ fn row_to_card(row: &Row<'_>) -> rusqlite::Result<Card> {
         blocked_reason: row.get(23)?,
         blocked_kind: row.get(24)?,
         blocked_at: row.get(25)?,
+        sort_order: row.get(26)?,
+        review_stage: {
+            let s: String = row.get(27)?;
+            ReviewStage::from_str(&s).unwrap_or(ReviewStage::None)
+        },
+        reviewer_session_id: row.get(28)?,
+        pre_review_rounds: row.get::<_, i64>(29)?.max(0) as u32,
+        pre_review_summary: row.get(30)?,
+        pending_review_summary: row.get(31)?,
+        pending_review_diff_ref: row.get(32)?,
+        verification_commands: {
+            let raw: Option<String> = row.get(33)?;
+            raw.and_then(|s| serde_json::from_str::<Vec<VerificationCommand>>(&s).ok())
+        },
+        created_at: row.get(34)?,
+        updated_at: row.get(35)?,
         guardrails: GuardrailOverrides {
-            max_runtime_secs: row.get::<_, Option<i64>>(28)?.map(|v| v.max(0) as u64),
-            max_idle_secs: row.get::<_, Option<i64>>(29)?.map(|v| v.max(0) as u64),
-            max_tokens: row.get::<_, Option<i64>>(30)?.map(|v| v.max(0) as u64),
-            max_cost_usd: row.get(31)?,
+            max_runtime_secs: row.get::<_, Option<i64>>(36)?.map(|v| v.max(0) as u64),
+            max_idle_secs: row.get::<_, Option<i64>>(37)?.map(|v| v.max(0) as u64),
+            max_tokens: row.get::<_, Option<i64>>(38)?.map(|v| v.max(0) as u64),
+            max_cost_usd: row.get(39)?,
         },
         telemetry: CardTelemetry {
-            active_secs: row.get::<_, i64>(32)?.max(0) as u64,
-            idle_secs: row.get::<_, i64>(33)?.max(0) as u64,
-            blocked_secs: row.get::<_, i64>(34)?.max(0) as u64,
-            run_active_secs: row.get::<_, i64>(35)?.max(0) as u64,
-            run_idle_secs: row.get::<_, i64>(36)?.max(0) as u64,
-            last_state: row.get(37)?,
-            last_state_at: row.get(38)?,
-            input_tokens: row.get::<_, Option<i64>>(39)?.map(|v| v.max(0) as u64),
-            output_tokens: row.get::<_, Option<i64>>(40)?.map(|v| v.max(0) as u64),
-            cost_usd: row.get(41)?,
+            active_secs: row.get::<_, i64>(40)?.max(0) as u64,
+            idle_secs: row.get::<_, i64>(41)?.max(0) as u64,
+            blocked_secs: row.get::<_, i64>(42)?.max(0) as u64,
+            run_active_secs: row.get::<_, i64>(43)?.max(0) as u64,
+            run_idle_secs: row.get::<_, i64>(44)?.max(0) as u64,
+            last_state: row.get(45)?,
+            last_state_at: row.get(46)?,
+            input_tokens: row.get::<_, Option<i64>>(47)?.map(|v| v.max(0) as u64),
+            output_tokens: row.get::<_, Option<i64>>(48)?.map(|v| v.max(0) as u64),
+            cost_usd: row.get(49)?,
         },
-        guardrail_kind: row.get(42)?,
-        guardrail_reason: row.get(43)?,
-        created_at: row.get(26)?,
-        updated_at: row.get(27)?,
+        guardrail_kind: row.get(50)?,
+        guardrail_reason: row.get(51)?,
     })
 }
 
@@ -1890,6 +2506,55 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
 
     if current < 4 {
         tx.execute_batch(
+            "ALTER TABLE cards ADD COLUMN review_stage TEXT NOT NULL DEFAULT 'NONE';
+             ALTER TABLE cards ADD COLUMN reviewer_session_id TEXT;
+             ALTER TABLE cards ADD COLUMN pre_review_rounds INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN pre_review_summary TEXT;
+             ALTER TABLE cards ADD COLUMN pending_review_summary TEXT;
+             ALTER TABLE cards ADD COLUMN pending_review_diff_ref TEXT;
+             ALTER TABLE cards ADD COLUMN verification_commands_json TEXT;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
+    if current < 5 {
+        tx.execute_batch(
+            "ALTER TABLE cards ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX IF NOT EXISTS idx_cards_status_sort
+                ON cards(status, sort_order, created_at, id);",
+        )?;
+        for status in CardStatus::ALL {
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM cards
+                     WHERE status = ?1
+                     ORDER BY created_at ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![status.as_str()], |r| r.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for (idx, id) in ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE cards SET sort_order = ?1 WHERE id = ?2",
+                    params![idx as i64, id],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
+    if current < 6 {
+        tx.execute_batch(
             "ALTER TABLE cards ADD COLUMN max_runtime_secs INTEGER;
              ALTER TABLE cards ADD COLUMN max_idle_secs INTEGER;
              ALTER TABLE cards ADD COLUMN max_tokens INTEGER;
@@ -1908,7 +2573,7 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
              ALTER TABLE cards ADD COLUMN guardrail_reason TEXT;",
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
             params![now_epoch_secs()],
         )?;
     }
@@ -1919,10 +2584,25 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
 
 const SETTING_AUTO_DISPATCH: &str = "auto_dispatch";
 const SETTING_MAX_WIP: &str = "max_wip";
+const SETTING_VERIFICATION_CONFIG: &str = "verification_config";
 const SETTING_MAX_RUNTIME_SECS: &str = "max_runtime_secs";
 const SETTING_MAX_IDLE_SECS: &str = "max_idle_secs";
 const SETTING_MAX_TOKENS: &str = "max_tokens";
 const SETTING_MAX_COST_USD: &str = "max_cost_usd";
+
+fn serialize_opt_verify_cmds(
+    cmds: Option<&[VerificationCommand]>,
+) -> Result<Option<String>, KanbanError> {
+    let Some(list) = cmds else {
+        return Ok(None);
+    };
+    if list.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(list)
+        .map(Some)
+        .map_err(|e| KanbanError::Other(format!("failed serializing verification_commands: {e}")))
+}
 
 fn parse_opt_u64_setting(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();

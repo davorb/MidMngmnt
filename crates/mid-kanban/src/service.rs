@@ -6,6 +6,11 @@ use crate::model::{
     UpdateCardRequest,
 };
 use crate::resources::{ResourceProbe, ResourceSnapshot, SystemResourceProbe};
+use crate::review::{ReviewPreview, collect_review_preview};
+use crate::verify::{
+    VerificationConfig, VerificationReport, check_clean_worktree_step, resolve_verification_config,
+    run_verification,
+};
 use crate::worktree::{MergeResult, WorktreeManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -84,6 +89,7 @@ impl BoardService {
         let auto_dispatch = self.store.get_auto_dispatch()?;
         let max_wip = self.max_wip()?;
         let guardrails = self.guardrails()?;
+        let verification = self.verification_config()?;
         Ok(BoardSnapshot {
             host_id: self.config.host_id.clone(),
             db_path: self.store.db_path().to_path_buf(),
@@ -97,6 +103,7 @@ impl BoardService {
             min_free_vram_gb: self.config.min_free_vram_gb,
             auto_dispatch,
             guardrails,
+            verification,
         })
     }
 
@@ -196,6 +203,76 @@ impl BoardService {
         self.store.trip_guardrail(card_id, actor, trip, now)
     }
 
+    /// Return the effective board-level verification & pre-review gate configuration.
+    /// Resolution order: persisted SQLite `board_settings` > `config.verification`.
+    pub fn verification_config(&self) -> Result<VerificationConfig, KanbanError> {
+        Ok(self
+            .store
+            .get_verification_config()?
+            .unwrap_or_else(|| self.config.verification.clone()))
+    }
+
+    /// Persist a new board-level verification & pre-review gate configuration.
+    pub fn set_verification_config(
+        &self,
+        cfg: &VerificationConfig,
+    ) -> Result<VerificationConfig, KanbanError> {
+        self.store.set_verification_config(cfg, now_epoch_secs())
+    }
+
+    /// Resolve the effective verification & pre-review configuration for a specific card,
+    /// layering board defaults, optional `<workdir>/.mid-factory.json`, and per-card overrides.
+    pub fn resolve_verification_config(&self, card: &Card) -> Result<VerificationConfig, KanbanError> {
+        let board_cfg = self.verification_config()?;
+        let workdir = Path::new(card.effective_workdir());
+        Ok(resolve_verification_config(
+            &board_cfg,
+            workdir,
+            card.verification_commands.as_deref(),
+        ))
+    }
+
+    /// Run the automated verification gate on demand for `card_id` without transitioning its status.
+    /// Records a `verification_passed` or `verification_failed` event in the card's audit trail.
+    pub fn verify_card(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+    ) -> Result<VerificationReport, KanbanError> {
+        let card = self.store.get_card(card_id)?;
+        let vcfg = self.resolve_verification_config(&card)?;
+        let workdir = Path::new(card.effective_workdir());
+        let report = run_verification(&card, workdir, &vcfg);
+        let event_type = if report.passed {
+            "verification_passed"
+        } else {
+            "verification_failed"
+        };
+        let _ = self.store.append_event(
+            &card.id,
+            actor,
+            event_type,
+            &json!({
+                "on_demand": true,
+                "report": &report,
+            }),
+            now_epoch_secs(),
+        );
+        Ok(report)
+    }
+
+    /// Collect a read-only git diff, commit list, dry-run merge readiness, and review context
+    /// preview for `card_id` (suitable for the Kanban Review Surface UI and CLI `board preview`).
+    pub fn review_preview(
+        &self,
+        card_id: &str,
+        selected_commit: Option<&str>,
+    ) -> Result<ReviewPreview, KanbanError> {
+        let card = self.store.get_card(card_id)?;
+        let events = self.store.list_card_events(card_id)?;
+        Ok(collect_review_preview(&card, &events, selected_commit))
+    }
+
     /// Return the effective user-configured WIP limit for this board.
     /// Resolution order: explicit per-invocation override > persisted DB setting > `config.max_wip`.
     /// Note: live host CPU/RAM/VRAM safety gates are always evaluated separately and never overridden.
@@ -278,6 +355,17 @@ impl BoardService {
             .update_card(card_id, req, actor, now_epoch_secs())
     }
 
+    /// Reorder a card vertically within its current status column (`0` = top / highest priority).
+    pub fn reorder_card(
+        &self,
+        card_id: &str,
+        target_index: usize,
+        actor: &ActorKind,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .reorder_card(card_id, target_index, actor, now_epoch_secs())
+    }
+
     /// Atomically claim the next eligible `TODO` card under WIP and live resource gating.
     pub fn claim_next(&self, owner: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
         let snap = self.probe.sample();
@@ -323,6 +411,14 @@ impl BoardService {
             .heartbeat(card_id, owner, self.config.lease_secs, now)
     }
 
+    /// Submit an `IN_PROGRESS` card for review after passing the automated verification gate
+    /// (clean-worktree check + configured build/test/lint commands).
+    ///
+    /// - If verification fails, logs `verification_failed` (with stderr/stdout) and returns
+    ///   `KanbanError::VerificationFailed`, leaving the card `IN_PROGRESS` before any human sees it.
+    /// - If verification passes and the automated pre-human reviewer stage is enabled, queues
+    ///   the card into `ReviewStage::PendingAutoReview` (still `IN_PROGRESS`).
+    /// - Otherwise transitions directly to `IN_REVIEW` (`ReviewStage::ReadyForHuman`).
     pub fn submit_review(
         &self,
         card_id: &str,
@@ -330,8 +426,153 @@ impl BoardService {
         summary: &str,
         diff_ref: Option<&str>,
     ) -> Result<Card, KanbanError> {
+        let trimmed_summary = summary.trim();
+        if trimmed_summary.is_empty() {
+            return Err(KanbanError::Validation(
+                "review summary cannot be empty".into(),
+            ));
+        }
+
+        let card = self.store.get_card(card_id)?;
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InReview,
+                reason: "only IN_PROGRESS cards can be submitted for review".into(),
+            });
+        }
+
+        // Renew active lease before running potentially long verification commands (e.g. cargo test).
+        if let Some(owner) = card.lease_owner.as_deref() {
+            let _ = self.heartbeat(&card.id, owner);
+        }
+
+        let vcfg = self.resolve_verification_config(&card)?;
+        let workdir = Path::new(card.effective_workdir());
+        let report = run_verification(&card, workdir, &vcfg);
+
+        // Renew lease again after verification completes.
+        if let Some(owner) = card.lease_owner.as_deref() {
+            let _ = self.heartbeat(&card.id, owner);
+        }
+
+        let now = now_epoch_secs();
+        if !report.passed {
+            let _ = self.store.append_event(
+                &card.id,
+                &ActorKind::system("verifier"),
+                "verification_failed",
+                &json!({
+                    "attempted_by": actor.as_db_string(),
+                    "summary": trimmed_summary,
+                    "report": &report,
+                }),
+                now,
+            );
+            return Err(KanbanError::VerificationFailed {
+                card_id: card.id,
+                summary: trimmed_summary.to_string(),
+                report: Box::new(report),
+            });
+        }
+
+        if !report.steps.is_empty() {
+            let _ = self.store.append_event(
+                &card.id,
+                &ActorKind::system("verifier"),
+                "verification_passed",
+                &json!({
+                    "submitted_by": actor.as_db_string(),
+                    "report": &report,
+                }),
+                now,
+            );
+        }
+
+        if vcfg.pre_review.enabled {
+            self.store.queue_pre_review(
+                card_id,
+                actor,
+                trimmed_summary,
+                diff_ref,
+                &vcfg.pre_review.role,
+                now,
+            )
+        } else {
+            self.store
+                .submit_review(card_id, actor, trimmed_summary, diff_ref, now)
+        }
+    }
+
+    /// Record an automated pre-human reviewer PASS verdict and escalate the card to `IN_REVIEW`
+    /// (`READY_FOR_HUMAN`). Re-verifies clean worktree when configured so the QA pass did not
+    /// leave dirty artifacts behind.
+    pub fn pre_review_pass(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        qa_summary: &str,
+    ) -> Result<Card, KanbanError> {
+        let card = self.store.get_card(card_id)?;
+        let vcfg = self.resolve_verification_config(&card)?;
+        if vcfg.require_clean_worktree {
+            let workdir = Path::new(card.effective_workdir());
+            if let Some(clean_step) = check_clean_worktree_step(workdir)
+                && !clean_step.passed
+            {
+                let report = VerificationReport {
+                    passed: false,
+                    workdir: workdir.to_string_lossy().to_string(),
+                    head_commit: None,
+                    checked_at: now_epoch_secs(),
+                    steps: vec![clean_step],
+                };
+                return Err(KanbanError::VerificationFailed {
+                    card_id: card.id,
+                    summary: qa_summary.trim().to_string(),
+                    report: Box::new(report),
+                });
+            }
+        }
         self.store
-            .submit_review(card_id, actor, summary, diff_ref, now_epoch_secs())
+            .pass_pre_review(card_id, actor, qa_summary, now_epoch_secs())
+    }
+
+    /// Record an automated pre-human reviewer REJECT verdict with findings.
+    /// Returns `(updated_card, escalated_to_human)`.
+    pub fn pre_review_reject(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        findings: &str,
+    ) -> Result<(Card, bool), KanbanError> {
+        let card = self.store.get_card(card_id)?;
+        let vcfg = self.resolve_verification_config(&card)?;
+        self.store.reject_pre_review(
+            card_id,
+            actor,
+            findings,
+            vcfg.pre_review.max_rounds,
+            now_epoch_secs(),
+        )
+    }
+
+    /// Escalate a card directly from automated pre-human review into `IN_REVIEW`.
+    pub fn escalate_pre_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        needs_attention: bool,
+    ) -> Result<Card, KanbanError> {
+        self.store.escalate_pre_review_to_human(
+            card_id,
+            actor,
+            reason,
+            needs_attention,
+            now_epoch_secs(),
+        )
     }
 
     pub fn record_failure(
