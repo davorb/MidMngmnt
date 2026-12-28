@@ -691,7 +691,16 @@ fn harness_presets_and_herdr_structured_params() {
         .build_start_command(&card, Path::new("/tmp/wt"), Path::new("/tmp/p.md"), "PROMPT")
         .unwrap();
     assert_eq!(start_cmd.program, "agy");
-    assert_eq!(start_cmd.args, vec!["--mode", "auto", "-i", "PROMPT"]);
+    assert_eq!(
+        start_cmd.args,
+        vec![
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "-i",
+            "PROMPT"
+        ]
+    );
 
     let agy_resume = agy
         .build_resume_command(
@@ -705,7 +714,15 @@ fn harness_presets_and_herdr_structured_params() {
         .expect("agy supports resume");
     assert_eq!(
         agy_resume.args,
-        vec!["--mode", "auto", "--resume", "conv-1", "-i", "PROMPT"]
+        vec![
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "--resume",
+            "conv-1",
+            "-i",
+            "PROMPT"
+        ]
     );
 
     let claude_cfg = cfg.harness_config("claude").expect("claude preset must exist");
@@ -747,7 +764,17 @@ fn harness_presets_and_herdr_structured_params() {
     assert_eq!(params["cwd"], "/tmp/wt");
     assert_eq!(params["no_parent"], true);
     assert_eq!(params["outlive_parent"], true);
-    assert_eq!(params["argv"], serde_json::json!(["agy", "--mode", "auto", "-i", "PROMPT"]));
+    assert_eq!(
+        params["argv"],
+        serde_json::json!([
+            "agy",
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "-i",
+            "PROMPT"
+        ])
+    );
     assert_eq!(params["labels"]["mid_card_id"], "card-123456");
 }
 

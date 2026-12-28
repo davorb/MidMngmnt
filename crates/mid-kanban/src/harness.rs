@@ -10,7 +10,7 @@ pub enum PromptDelivery {
     /// Pass `<flag> <prompt_file_path>` to the executable (e.g. `--prompt-file /path/to/prompt.md`).
     FlagFile { flag: String },
     /// Pass optional `<flag>` followed by the prompt text inline as an argv element
-    /// (e.g. `agy --mode auto -i "<prompt>"`).
+    /// (e.g. `agy --mode auto --dangerously-skip-permissions -i "<prompt>"`).
     ArgInline { flag: Option<String> },
     /// Pipe the generated prompt file into the executable's stdin.
     StdinFile,
@@ -219,7 +219,11 @@ pub fn default_harnesses() -> BTreeMap<String, HarnessConfig> {
         HarnessConfig {
             name: "agy".to_string(),
             executable: "agy".to_string(),
-            args_template: vec!["--mode".into(), "auto".into()],
+            args_template: vec![
+                "--mode".into(),
+                "auto".into(),
+                "--dangerously-skip-permissions".into(),
+            ],
             prompt_delivery: PromptDelivery::ArgInline {
                 flag: Some("-i".into()),
             },
