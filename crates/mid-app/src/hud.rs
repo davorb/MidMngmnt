@@ -1216,14 +1216,14 @@ fn build_hud_exclusion_rects(
         Pos2::new(0.0, (viewport_h - 114.0).max(0.0)),
         Pos2::new(330.0, viewport_h),
     ));
-    // Bottom-right quick controls bar (widened to cover [C]..[O] CFO..[N] +AGENT).
+    // Bottom-right vertical quick controls stack right above the minimap (flush right).
     rects.push(egui::Rect::from_min_max(
-        Pos2::new((viewport_w - 566.0).max(0.0), (viewport_h - 212.0).max(0.0)),
-        Pos2::new(viewport_w, (viewport_h - 152.0).max(0.0)),
+        Pos2::new((viewport_w - 152.0).max(0.0), (viewport_h - 348.0).max(0.0)),
+        Pos2::new(viewport_w, (viewport_h - 166.0).max(0.0)),
     ));
     // Bottom-right isometric minimap card.
     rects.push(egui::Rect::from_min_max(
-        Pos2::new((viewport_w - 256.0).max(0.0), (viewport_h - 154.0).max(0.0)),
+        Pos2::new((viewport_w - 256.0).max(0.0), (viewport_h - 166.0).max(0.0)),
         Pos2::new(viewport_w, viewport_h),
     ));
     if has_selection_menu {
@@ -2099,7 +2099,7 @@ fn draw_bottom_right_minimap(
     state: &mut HudState<'_>,
     actions: &mut Vec<HudAction>,
 ) {
-    // Compact control toggles bar right above the minimap (left-to-right, flush right).
+    // Compact control toggles stack right above the minimap (top-to-bottom, flush right).
     egui::Area::new(egui::Id::unique("bottom_right_controls"))
         .fade_in(false)
         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -168.0))
@@ -2108,9 +2108,11 @@ fn draw_bottom_right_minimap(
                 .fill(BG_PANEL)
                 .stroke(Stroke::new(1.1, BORDER_SLATE))
                 .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(8, 4))
+                .inner_margin(Margin::symmetric(6, 6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_width(114.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                         if small_btn(
                             ui,
                             &format!("[C] {}", state.camera.mode.label()),
@@ -2810,5 +2812,186 @@ mod tests {
             }
             bubbles.push(brect);
         }
+    }
+
+    #[test]
+    fn bottom_right_controls_stack_vertically_above_minimap_and_match_exclusions() {
+        let viewport_w = 1440.0;
+        let viewport_h = 810.0;
+        let ctx = egui::Context::default();
+        configure_retro_style(&ctx);
+
+        let adapter_status = AdapterStatus::MockMode {
+            reason: "test".to_string(),
+        };
+        let layout = OfficeLayout::default();
+        let worker_sim = WorkerBreakSim::default();
+        let player = PlayerState::new(layout.spawn_pos);
+        let camera = OfficeCamera::default();
+        let mut cfo_ui = CfoUiState::default();
+        let mut kanban_ui = KanbanUiState::default();
+        let mut term_ui = FullscreenTerminalUiState::default();
+        let mut spawn_open = false;
+        let mut spawn_name = String::new();
+        let mut spawn_cmd = String::new();
+        let mut spawn_host = String::new();
+        let waveform_bars = [0.0_f32; 32];
+        let speech_bubbles = HashMap::new();
+
+        let mut last_output = None;
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(viewport_w, viewport_h),
+                )),
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                let mut state = HudState {
+                    viewport_w,
+                    viewport_h,
+                    adapter_status: &adapter_status,
+                    hosts: &[],
+                    sessions: &[],
+                    worker_sim: &worker_sim,
+                    layout: &layout,
+                    player: &player,
+                    camera: &camera,
+                    selected_agent_id: None,
+                    selected_host: None,
+                    selected_cubicle_slot: None,
+                    selected_kanban_board: false,
+                    selected_cfo_office: false,
+                    inspect_open: false,
+                    kanban_open: false,
+                    cfo_open: false,
+                    cfo_report: None,
+                    cfo_ui: &mut cfo_ui,
+                    kanban_snapshot: None,
+                    kanban_selected_events: &[],
+                    kanban_review_preview: None,
+                    kanban_review_loading: false,
+                    kanban_verify_running: false,
+                    kanban_ui: &mut kanban_ui,
+                    terminal_snapshot: None,
+                    terminal_focused: false,
+                    term_ui: &mut term_ui,
+                    spawn_open: &mut spawn_open,
+                    spawn_name: &mut spawn_name,
+                    spawn_cmd: &mut spawn_cmd,
+                    spawn_host: &mut spawn_host,
+                    voice_state: VoiceState::Ready,
+                    waveform_bars: &waveform_bars,
+                    stt_backend: "mock",
+                    tts_backend: "mock",
+                    ps1_mode: false,
+                    hum_enabled: false,
+                    swarm_enabled: true,
+                    memo_toast: None,
+                    speech_bubbles: &speech_bubbles,
+                    time_secs: 0.0,
+                };
+                draw_bottom_right_minimap(ui.ctx(), &mut state, &mut actions);
+            });
+            output.textures_delta.clear();
+            last_output = Some(output);
+        }
+
+        let controls_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("bottom_right_controls")))
+            .expect("bottom_right_controls area rect should exist");
+        let minimap_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("bottom_right_minimap")))
+            .expect("bottom_right_minimap area rect should exist");
+
+        // Controls panel must be vertical (taller than wide), right above the minimap, and flush right.
+        assert!(
+            controls_rect.height() > controls_rect.width(),
+            "expected vertical controls stack, got {controls_rect:?}"
+        );
+        assert!(
+            controls_rect.bottom() < minimap_rect.top(),
+            "controls {controls_rect:?} should sit above minimap {minimap_rect:?}"
+        );
+        assert!(
+            (controls_rect.right() - minimap_rect.right()).abs() <= 1.0,
+            "controls {controls_rect:?} should align flush right with minimap {minimap_rect:?}"
+        );
+
+        // Verify all 7 button text shapes are stacked strictly top-to-bottom in a single column.
+        let expected_labels = [
+            "[C] ISO",
+            "[P] PS1",
+            "[U] HUM",
+            "[G] SWARM",
+            "[B] BOARD",
+            "[O] CFO",
+            "[N] +AGENT",
+        ];
+        let mut label_positions: Vec<(&str, Pos2)> = Vec::new();
+        fn collect_texts<'a>(
+            shape: &egui::epaint::Shape,
+            expected: &[&'a str],
+            out: &mut Vec<(&'a str, Pos2)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    let txt = ts.galley.text();
+                    if let Some(&m) = expected.iter().find(|&&e| e == txt) {
+                        out.push((m, ts.pos));
+                    }
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_texts(s, expected, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &last_output.expect("output").shapes {
+            collect_texts(&clipped.shape, &expected_labels, &mut label_positions);
+        }
+        assert_eq!(
+            label_positions.len(),
+            expected_labels.len(),
+            "expected all 7 control button labels, got {label_positions:?}"
+        );
+        let first_x = label_positions[0].1.x;
+        for (idx, (lbl, pos)) in label_positions.iter().enumerate() {
+            assert_eq!(*lbl, expected_labels[idx]);
+            assert!(
+                (pos.x - first_x).abs() <= 1.0,
+                "button {lbl} x={} misaligned with column x={first_x}",
+                pos.x
+            );
+            if idx > 0 {
+                let prev_y = label_positions[idx - 1].1.y;
+                assert!(
+                    pos.y > prev_y + 10.0,
+                    "button {lbl} y={} should be stacked strictly below previous y={prev_y}",
+                    pos.y
+                );
+            }
+        }
+
+        // Verify HUD exclusion rects fully cover both the vertical stack and the minimap
+        // without blocking the vacated horizontal strip to the left of the minimap.
+        let hud = build_hud_exclusion_rects(viewport_w, viewport_h, false, false);
+        assert!(
+            hud.iter().any(|r| r.contains_rect(controls_rect)),
+            "HUD exclusions {hud:?} must fully contain controls_rect {controls_rect:?}"
+        );
+        assert!(
+            hud.iter().any(|r| r.contains_rect(minimap_rect)),
+            "HUD exclusions {hud:?} must fully contain minimap_rect {minimap_rect:?}"
+        );
+        let old_horizontal_spot = Pos2::new(viewport_w - 400.0, viewport_h - 190.0);
+        assert!(
+            hud.iter().all(|r| !r.contains(old_horizontal_spot)),
+            "vacated horizontal bar space {old_horizontal_spot:?} should no longer be excluded"
+        );
     }
 }
