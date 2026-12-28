@@ -3,6 +3,7 @@ use crate::helper::{AutoTextHelper, LocalTextHelper};
 use crate::stt::{AutoLocalStt, LocalStt};
 use crate::tts::{AutoLocalTts, LocalTts};
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tracing::{debug, info};
@@ -56,7 +57,9 @@ enum VoiceCmd {
     },
     Speak {
         text: String,
+        generation: u64,
     },
+    CancelSpeech,
     Summarize {
         agent_id: String,
         agent_name: String,
@@ -66,6 +69,12 @@ enum VoiceCmd {
     SetHum(bool),
 }
 
+#[derive(Default)]
+struct SpeechQueueState {
+    active: bool,
+    pending_ambient: Option<String>,
+}
+
 /// Non-blocking coordinator for local microphone capture, Whisper STT,
 /// local Piper/Kokoro/Retro TTS, local Ollama/rule text helper, and ambient office hum.
 pub struct VoiceEngine {
@@ -73,6 +82,11 @@ pub struct VoiceEngine {
     ev_rx: Receiver<VoiceEvent>,
     state: Arc<Mutex<VoiceState>>,
     waveform: Arc<Mutex<[f32; WAVEFORM_BARS]>>,
+    tts_enabled: Arc<AtomicBool>,
+    speech_gen: Arc<AtomicU64>,
+    speech_queue: Arc<Mutex<SpeechQueueState>>,
+    last_spoken: Arc<Mutex<Option<String>>>,
+    spoken_count: Arc<AtomicU64>,
     active_mic: Option<MicCapture>,
     stt_backend: String,
     has_real_stt: bool,
@@ -103,9 +117,17 @@ impl VoiceEngine {
         let (ev_tx, ev_rx) = unbounded::<VoiceEvent>();
         let state = Arc::new(Mutex::new(VoiceState::Ready));
         let waveform = Arc::new(Mutex::new([0.0f32; WAVEFORM_BARS]));
+        let tts_enabled = Arc::new(AtomicBool::new(enable_audio_output));
+        let speech_gen = Arc::new(AtomicU64::new(0));
+        let speech_queue = Arc::new(Mutex::new(SpeechQueueState::default()));
+        let last_spoken = Arc::new(Mutex::new(None));
+        let spoken_count = Arc::new(AtomicU64::new(0));
 
         let w_state = Arc::clone(&state);
         let w_wave = Arc::clone(&waveform);
+        let w_tts_enabled = Arc::clone(&tts_enabled);
+        let w_speech_gen = Arc::clone(&speech_gen);
+        let w_speech_queue = Arc::clone(&speech_queue);
         thread::Builder::new()
             .name("mid-voice-worker".into())
             .spawn(move || {
@@ -114,6 +136,9 @@ impl VoiceEngine {
                     ev_tx,
                     w_state,
                     w_wave,
+                    w_tts_enabled,
+                    w_speech_gen,
+                    w_speech_queue,
                     stt,
                     tts,
                     helper,
@@ -127,6 +152,11 @@ impl VoiceEngine {
             ev_rx,
             state,
             waveform,
+            tts_enabled,
+            speech_gen,
+            speech_queue,
+            last_spoken,
+            spoken_count,
             active_mic: None,
             stt_backend,
             has_real_stt,
@@ -161,11 +191,44 @@ impl VoiceEngine {
         let _ = self.cmd_tx.send(VoiceCmd::SetHum(enabled));
     }
 
+    pub fn tts_enabled(&self) -> bool {
+        self.tts_enabled.load(Ordering::Acquire)
+    }
+
+    /// Enable or mute local TTS playback. Muting cancels any active or pending speech immediately.
+    pub fn set_tts_enabled(&mut self, enabled: bool) {
+        self.tts_enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.cancel_speech();
+        }
+    }
+
+    /// Immediately stop any in-progress TTS playback and discard queued ambient bubble speech.
+    pub fn cancel_speech(&self) {
+        {
+            let mut q = self.speech_queue.lock().unwrap();
+            q.pending_ambient = None;
+            q.active = false;
+            self.speech_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        let _ = self.cmd_tx.send(VoiceCmd::CancelSpeech);
+    }
+
+    pub fn last_spoken_text(&self) -> Option<String> {
+        self.last_spoken.lock().unwrap().clone()
+    }
+
+    pub fn spoken_count(&self) -> u64 {
+        self.spoken_count.load(Ordering::Acquire)
+    }
+
     /// Begin push-to-talk microphone capture (`[V]`).
     pub fn start_listening(&mut self) -> Result<(), String> {
         if self.active_mic.is_some() {
             return Ok(());
         }
+        // Stop any active TTS before opening the microphone to avoid speaker-to-mic echo.
+        self.cancel_speech();
         let mic = MicCapture::start(Arc::clone(&self.waveform));
         if !mic.has_hardware_mic() && self.has_real_stt {
             let reason = mic
@@ -198,9 +261,55 @@ impl VoiceEngine {
         self.active_mic.is_some()
     }
 
-    /// Speak an agent response or corporate announcement through local TTS.
-    pub fn speak(&self, text: impl Into<String>) {
-        let _ = self.cmd_tx.send(VoiceCmd::Speak { text: text.into() });
+    /// Speak a priority agent response or announcement through local TTS, interrupting any
+    /// lower-priority ambient chat bubble speech. Returns `false` if TTS is muted or text is empty.
+    pub fn speak(&self, text: impl Into<String>) -> bool {
+        if !self.tts_enabled() {
+            return false;
+        }
+        let text = text.into();
+        if text.trim().is_empty() {
+            return false;
+        }
+        *self.last_spoken.lock().unwrap() = Some(text.clone());
+        self.spoken_count.fetch_add(1, Ordering::AcqRel);
+        let generation = {
+            let mut q = self.speech_queue.lock().unwrap();
+            q.pending_ambient = None;
+            q.active = true;
+            self.speech_gen.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        let _ = self.cmd_tx.send(VoiceCmd::Speak { text, generation });
+        true
+    }
+
+    /// Speak an ambient chat bubble (e.g. coffee break chatter) through local TTS.
+    /// Does not interrupt active speech; at most one latest ambient line is buffered so
+    /// multiple concurrent bubbles never pile up a stale audio backlog.
+    pub fn speak_bubble(&self, text: impl Into<String>) -> bool {
+        if !self.tts_enabled() {
+            return false;
+        }
+        let text = text.into();
+        if text.trim().is_empty() {
+            return false;
+        }
+        *self.last_spoken.lock().unwrap() = Some(text.clone());
+        self.spoken_count.fetch_add(1, Ordering::AcqRel);
+        let maybe_generation = {
+            let mut q = self.speech_queue.lock().unwrap();
+            if q.active {
+                q.pending_ambient = Some(text.clone());
+                None
+            } else {
+                q.active = true;
+                Some(self.speech_gen.load(Ordering::Acquire))
+            }
+        };
+        if let Some(generation) = maybe_generation {
+            let _ = self.cmd_tx.send(VoiceCmd::Speak { text, generation });
+        }
+        true
     }
 
     /// Request a local corporate-speak executive summary of raw terminal logs.
@@ -276,13 +385,19 @@ fn run_voice_worker(
     ev_tx: Sender<VoiceEvent>,
     state: Arc<Mutex<VoiceState>>,
     waveform: Arc<Mutex<[f32; WAVEFORM_BARS]>>,
+    tts_enabled: Arc<AtomicBool>,
+    speech_gen: Arc<AtomicU64>,
+    speech_queue: Arc<Mutex<SpeechQueueState>>,
     stt: Arc<AutoLocalStt>,
     tts: Arc<AutoLocalTts>,
     helper: Arc<AutoTextHelper>,
     enable_audio_output: bool,
 ) {
     let audio_out = if enable_audio_output {
-        Some(AudioOutput::open(true))
+        Some(AudioOutput::open_with_controls(
+            true,
+            Arc::clone(&tts_enabled),
+        ))
     } else {
         None
     };
@@ -316,14 +431,63 @@ fn run_voice_worker(
                 }
                 *state.lock().unwrap() = VoiceState::Ready;
             }
-            VoiceCmd::Speak { text } => {
-                *state.lock().unwrap() = VoiceState::Speaking;
-                let cleaned = helper.clean_for_tts(&text);
-                if let Err(e) = tts.speak(&cleaned, audio_out.as_ref(), &waveform) {
-                    debug!("TTS speak warning: {e}");
+            VoiceCmd::Speak { text, generation } => {
+                let mut current = Some(text);
+                while let Some(line) = current {
+                    if !tts_enabled.load(Ordering::Acquire)
+                        || speech_gen.load(Ordering::Acquire) != generation
+                    {
+                        break;
+                    }
+                    *state.lock().unwrap() = VoiceState::Speaking;
+                    let cleaned = helper.clean_for_tts(&line);
+                    let should_continue = || {
+                        tts_enabled.load(Ordering::Acquire)
+                            && speech_gen.load(Ordering::Acquire) == generation
+                    };
+                    if let Err(e) = tts.speak_cancellable(
+                        &cleaned,
+                        audio_out.as_ref(),
+                        &waveform,
+                        &should_continue,
+                    ) {
+                        debug!("TTS speak warning: {e}");
+                    }
+
+                    let mut q = speech_queue.lock().unwrap();
+                    if !tts_enabled.load(Ordering::Acquire)
+                        || speech_gen.load(Ordering::Acquire) != generation
+                    {
+                        break;
+                    }
+                    if let Some(next_line) = q.pending_ambient.take() {
+                        current = Some(next_line);
+                    } else {
+                        q.active = false;
+                        current = None;
+                    }
                 }
-                *state.lock().unwrap() = VoiceState::Ready;
-                let _ = ev_tx.send(VoiceEvent::SpeechFinished);
+                if speech_gen.load(Ordering::Acquire) == generation {
+                    if let Ok(mut st) = state.lock()
+                        && *st == VoiceState::Speaking
+                    {
+                        *st = VoiceState::Ready;
+                    }
+                    let _ = ev_tx.send(VoiceEvent::SpeechFinished);
+                }
+            }
+            VoiceCmd::CancelSpeech => {
+                if let Some(out) = &audio_out {
+                    out.clear_voice();
+                }
+                if let Ok(mut wf) = waveform.lock() {
+                    *wf = [0.0; WAVEFORM_BARS];
+                }
+                if let Ok(mut st) = state.lock()
+                    && *st == VoiceState::Speaking
+                {
+                    *st = VoiceState::Ready;
+                }
             }
             VoiceCmd::Summarize {
                 agent_id,
@@ -352,5 +516,57 @@ fn run_voice_worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tts_mute_blocks_speech_and_unmute_allows_bubbles() {
+        let mut engine = VoiceEngine::start(false);
+        assert!(!engine.tts_enabled());
+        assert!(!engine.speak_bubble("Heading to the break room for lukewarm coffee."));
+        assert_eq!(engine.spoken_count(), 0);
+        assert_eq!(engine.last_spoken_text(), None);
+
+        engine.set_tts_enabled(true);
+        assert!(engine.tts_enabled());
+        assert!(engine.speak_bubble("Pouring Compliance Roast."));
+        assert_eq!(engine.spoken_count(), 1);
+        assert_eq!(
+            engine.last_spoken_text().as_deref(),
+            Some("Pouring Compliance Roast.")
+        );
+
+        // Wait briefly for the worker to drain the silent headless speech command.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            if engine
+                .poll_events()
+                .iter()
+                .any(|ev| matches!(ev, VoiceEvent::SpeechFinished))
+            {
+                finished = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(finished, "expected SpeechFinished event after speak_bubble");
+
+        // Muting again prevents further speech and rejects empty lines too.
+        engine.set_tts_enabled(false);
+        assert!(!engine.tts_enabled());
+        assert!(!engine.speak("Acknowledged."));
+        assert!(!engine.speak_bubble("Back at desk."));
+        assert_eq!(engine.spoken_count(), 1);
+
+        // Unmuting rejects blank text.
+        engine.set_tts_enabled(true);
+        assert!(!engine.speak_bubble("   "));
+        assert_eq!(engine.spoken_count(), 1);
     }
 }

@@ -92,7 +92,7 @@ impl LocalTextHelper for DeterministicCorporateHelper {
         let mut out = String::with_capacity(stripped.len());
         for ch in stripped.chars() {
             match ch {
-                '`' | '*' | '_' | '[' | ']' | '{' | '}' | '#' | '|' => out.push(' '),
+                '`' | '*' | '_' | '[' | ']' | '{' | '}' | '#' | '|' | '—' | '–' => out.push(' '),
                 '\n' | '\r' | '\t' => out.push(' '),
                 c if c.is_ascii_graphic() || c == ' ' => out.push(c),
                 _ => {}

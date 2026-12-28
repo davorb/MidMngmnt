@@ -832,13 +832,7 @@ impl MidMngmntCore {
             .set_walk_destination(Vec2::new(stand.x, stand.z), &self.layout);
         self.nudge_counter += 1;
         let line = dialogue::pick_cfo_greeting(self.nudge_counter);
-        self.speech_bubbles.insert(
-            "cfo".to_string(),
-            SpeechBubble {
-                text: line.to_string(),
-                ttl: 6.0,
-            },
-        );
+        self.show_speech_bubble("cfo", line, 6.0, true, true);
         let stale = self.cfo_report.as_ref().is_none_or(|r| {
             now_epoch_secs().saturating_sub(r.computed_at_epoch) >= 5
         });
@@ -1687,6 +1681,7 @@ impl MidMngmntCore {
         // Advance idle-worker break-room coffee simulation & display deadpan transition bubbles.
         let worker_events = self.worker_sim.update(dt, &self.layout, &self.sessions);
         if !self.inspect_open {
+            let speak_ambient = !self.kanban_open && !self.cfo_open;
             for ev in worker_events {
                 let ttl = match ev.kind {
                     WorkerSimEventKind::HeadingForCoffee => 3.8,
@@ -1695,13 +1690,7 @@ impl MidMngmntCore {
                     WorkerSimEventKind::InterruptedToWork => 3.6,
                     WorkerSimEventKind::ReturnedToDesk => 3.0,
                 };
-                self.speech_bubbles.insert(
-                    ev.agent_id,
-                    SpeechBubble {
-                        text: ev.line.to_string(),
-                        ttl,
-                    },
-                );
+                self.show_speech_bubble(ev.agent_id, ev.line, ttl, speak_ambient, false);
             }
         }
 
@@ -2003,6 +1992,9 @@ impl MidMngmntCore {
                         },
                         3.0,
                     );
+                }
+                HudAction::ToggleTts => {
+                    self.toggle_tts_mute();
                 }
                 HudAction::ToggleSwarm => {
                     self.toggle_swarm_visibility();
@@ -3542,6 +3534,45 @@ impl MidMngmntCore {
         self.open_inspect(&next_id);
     }
 
+    /// Display a floating chat bubble above an agent or NPC and optionally read it aloud via TTS.
+    pub fn show_speech_bubble(
+        &mut self,
+        speaker_id: impl Into<String>,
+        text: impl Into<String>,
+        ttl: f32,
+        speak_aloud: bool,
+        interrupt: bool,
+    ) {
+        let text = text.into();
+        self.speech_bubbles.insert(
+            speaker_id.into(),
+            SpeechBubble {
+                text: text.clone(),
+                ttl,
+            },
+        );
+        if speak_aloud {
+            if interrupt {
+                self.voice.speak(text);
+            } else {
+                self.voice.speak_bubble(text);
+            }
+        }
+    }
+
+    pub fn toggle_tts_mute(&mut self) {
+        let next = !self.voice.tts_enabled();
+        self.voice.set_tts_enabled(next);
+        self.set_toast(
+            if next {
+                "CHAT BUBBLE TTS: ACTIVE"
+            } else {
+                "CHAT BUBBLE TTS: MUTED"
+            },
+            3.0,
+        );
+    }
+
     pub fn hurry_up(&mut self, id: &str) {
         self.nudge_counter += 1;
         let prompt = dialogue::pick_hurry_up_prompt(self.nudge_counter);
@@ -3559,14 +3590,7 @@ impl MidMngmntCore {
                         .as_ref()
                         .map(|(st, _)| dialogue::pick_agent_reply(*st, self.nudge_counter))
                         .unwrap_or("Acknowledged.");
-                    self.speech_bubbles.insert(
-                        id.to_string(),
-                        SpeechBubble {
-                            text: reply.to_string(),
-                            ttl: 5.5,
-                        },
-                    );
-                    self.voice.speak(reply);
+                    self.show_speech_bubble(id, reply, 5.5, true, true);
                     let name = agent_state
                         .map(|(_, c)| c)
                         .unwrap_or_else(|| id.to_string());
@@ -3582,13 +3606,7 @@ impl MidMngmntCore {
                     } else {
                         "Escalation active. Please authorize in [E] INSPECT."
                     };
-                    self.speech_bubbles.insert(
-                        id.to_string(),
-                        SpeechBubble {
-                            text: bubble_text.to_string(),
-                            ttl: 5.0,
-                        },
-                    );
+                    self.show_speech_bubble(id, bubble_text, 5.0, true, true);
                 }
             }
             Err(e) => {
@@ -3610,14 +3628,7 @@ impl MidMngmntCore {
                 if outcome.accepted {
                     self.voice.play_chime(ChimeKind::HurryUp);
                     let ack = dialogue::format_task_ack(&codename, text);
-                    self.speech_bubbles.insert(
-                        id.to_string(),
-                        SpeechBubble {
-                            text: ack.clone(),
-                            ttl: 5.5,
-                        },
-                    );
-                    self.voice.speak(ack);
+                    self.show_speech_bubble(id, ack, 5.5, true, true);
                     self.set_toast(format!("DIRECTIVE SENT -> {codename}"), 4.5);
                     if self.inspect_open {
                         self.refresh_terminal_snapshot(id, true);
@@ -3899,6 +3910,7 @@ impl MidMngmntCore {
         let stt_backend = self.voice.stt_backend().to_string();
         let tts_backend = self.voice.tts_backend().to_string();
         let hum_enabled = self.voice.hum_enabled();
+        let tts_enabled = self.voice.tts_enabled();
         let swarm_enabled = self.adapter.swarm_enabled();
         let memo_text = self.memo_toast.as_ref().map(|(s, _)| s.clone());
 
@@ -3954,6 +3966,7 @@ impl MidMngmntCore {
                 stt_backend: &stt_backend,
                 tts_backend: &tts_backend,
                 hum_enabled,
+                tts_enabled,
                 swarm_enabled,
                 memo_toast: memo_text.as_deref(),
                 speech_bubbles: &self.speech_bubbles,
@@ -4331,6 +4344,9 @@ impl MidMngmntCore {
                     },
                     3.0,
                 );
+            }
+            KeyCode::KeyX => {
+                self.toggle_tts_mute();
             }
             KeyCode::KeyG => {
                 self.toggle_swarm_visibility();
@@ -7896,6 +7912,112 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn chat_bubble_tts_speaks_coffee_and_dialogue_bubbles_and_respects_mute_toggle() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+
+        // Headless test configs start with audio/TTS muted.
+        assert!(!core.voice.tts_enabled());
+        assert_eq!(core.voice.spoken_count(), 0);
+
+        let idle_id = core
+            .sessions
+            .iter()
+            .find(|s| s.state == AgentState::Idle)
+            .expect("mock workforce includes an idle worker")
+            .id
+            .clone();
+
+        // Unmute via [X] hotkey and verify toast + state.
+        core.handle_shortcut_key(KeyCode::KeyX);
+        assert!(core.voice.tts_enabled());
+        assert_eq!(
+            core.memo_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("CHAT BUBBLE TTS: ACTIVE")
+        );
+
+        // Trigger a coffee break and step until the worker emits at least one coffee chat bubble.
+        assert!(core.worker_sim.force_start_coffee_break(
+            &idle_id,
+            &core.layout,
+            &core.sessions
+        ));
+        let mut saw_coffee_bubble_spoken = false;
+        for _ in 0..600 {
+            core.update(0.05);
+            if let Some(bubble) = core.speech_bubbles.get(&idle_id)
+                && core.voice.spoken_count() > 0
+                && core.voice.last_spoken_text().as_deref() == Some(bubble.text.as_str())
+            {
+                saw_coffee_bubble_spoken = true;
+                break;
+            }
+        }
+        assert!(
+            saw_coffee_bubble_spoken,
+            "coffee break chat bubble should be read aloud via TTS when unmuted"
+        );
+
+        // CFO greeting and hurry-up bubbles also speak aloud when unmuted.
+        let before_cfo = core.voice.spoken_count();
+        core.select_cfo_office_and_walk();
+        let cfo_bubble = core
+            .speech_bubbles
+            .get("cfo")
+            .expect("CFO greeting bubble should appear")
+            .text
+            .clone();
+        assert_eq!(core.voice.spoken_count(), before_cfo + 1);
+        assert_eq!(core.voice.last_spoken_text().as_deref(), Some(cfo_bubble.as_str()));
+
+        let before_hurry = core.voice.spoken_count();
+        core.hurry_up(&idle_id);
+        let hurry_bubble = core
+            .speech_bubbles
+            .get(&idle_id)
+            .expect("hurry-up bubble should appear")
+            .text
+            .clone();
+        assert_eq!(core.voice.spoken_count(), before_hurry + 1);
+        assert_eq!(
+            core.voice.last_spoken_text().as_deref(),
+            Some(hurry_bubble.as_str())
+        );
+
+        // Mute via HudAction::ToggleTts (same action emitted by both HUD mute buttons).
+        core.handle_hud_actions(vec![HudAction::ToggleTts]);
+        assert!(!core.voice.tts_enabled());
+        assert_eq!(
+            core.memo_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("CHAT BUBBLE TTS: MUTED")
+        );
+        let count_when_muted = core.voice.spoken_count();
+
+        // Bubbles still appear visually when muted, but TTS does not speak them.
+        core.speech_bubbles.clear();
+        core.select_cfo_office_and_walk();
+        assert!(core.speech_bubbles.contains_key("cfo"));
+        core.hurry_up(&idle_id);
+        assert!(core.speech_bubbles.contains_key(&idle_id));
+        for _ in 0..300 {
+            core.update(0.05);
+        }
+        assert_eq!(
+            core.voice.spoken_count(),
+            count_when_muted,
+            "muted TTS must not speak chat bubbles"
+        );
+
+        // Unmute again and verify ambient coffee bubbles stay silent while a full-screen overlay is open.
+        core.handle_hud_actions(vec![HudAction::ToggleTts]);
+        assert!(core.voice.tts_enabled());
+        core.open_kanban_board(false);
+        let count_before_overlay = core.voice.spoken_count();
+        core.show_speech_bubble(&idle_id, "Overlay silent test", 3.0, !core.kanban_open, false);
+        assert!(core.speech_bubbles.contains_key(&idle_id));
+        assert_eq!(core.voice.spoken_count(), count_before_overlay);
     }
 
     #[test]
