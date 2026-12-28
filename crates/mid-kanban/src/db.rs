@@ -474,12 +474,14 @@ impl KanbanStore {
         Ok(out)
     }
 
-    /// Most recent events across the board (newest-first, bounded by `limit`).
+    /// Most recent events across the board (newest-first, bounded by `limit`),
+    /// excluding legacy `heartbeat` spam rows.
     pub fn list_recent_events(&self, limit: usize) -> Result<Vec<CardEvent>, KanbanError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, card_id, actor, event_type, payload_json, created_at
              FROM card_events
+             WHERE event_type != 'heartbeat'
              ORDER BY id DESC
              LIMIT ?1",
         )?;
@@ -714,18 +716,6 @@ impl KanbanStore {
                 updated_at = ?2
              WHERE id = ?3",
             params![lease_expires_at, now, card_id],
-        )?;
-
-        insert_event(
-            &tx,
-            card_id,
-            &ActorKind::agent(owner),
-            "heartbeat",
-            &json!({
-                "owner": owner,
-                "lease_expires_at": lease_expires_at,
-            }),
-            now,
         )?;
 
         let updated = get_card_in_tx(&tx, card_id)?;

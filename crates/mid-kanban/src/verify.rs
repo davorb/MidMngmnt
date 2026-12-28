@@ -353,9 +353,10 @@ pub fn check_clean_worktree_step(workdir: &Path) -> Option<VerificationStepResul
     }
 }
 
-/// Dry-run check that the card's branch merges cleanly into `card.base_branch` without conflicts.
-/// Returns `None` when not inside a git worktree, when working directly on `base_branch`, or
-/// when `git merge-tree` is unavailable.
+/// Dry-run check that the card's dedicated branch merges cleanly into `card.base_branch` without
+/// conflicts. Returns `None` when the card has no dedicated branch (e.g. `use_worktree = false`),
+/// when working directly on `base_branch`, when not inside a git worktree, or when
+/// `git merge-tree` is unavailable.
 pub fn check_merge_conflicts_step(card: &Card, workdir: &Path) -> Option<VerificationStepResult> {
     if !is_git_worktree(workdir) {
         return None;
@@ -366,14 +367,12 @@ pub fn check_merge_conflicts_step(card: &Card, workdir: &Path) -> Option<Verific
         if b.is_empty() { "main" } else { b }
     };
 
-    let current_branch = read_head_branch(workdir);
-    let effective_branch = card
+    let branch_name = card
         .branch_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(current_branch.as_deref());
-    if effective_branch.is_none_or(|b| b == base_branch) {
+        .filter(|s| !s.is_empty())?;
+    if branch_name == base_branch {
         return None;
     }
 
@@ -397,7 +396,6 @@ pub fn check_merge_conflicts_step(card: &Card, workdir: &Path) -> Option<Verific
             })
         }
         MergeReadiness::Conflict { files, detail } => {
-            let branch_label = effective_branch.unwrap_or("HEAD");
             let file_list = if files.is_empty() {
                 format!("  ({detail})")
             } else {
@@ -408,7 +406,7 @@ pub fn check_merge_conflicts_step(card: &Card, workdir: &Path) -> Option<Verific
                     .join("\n")
             };
             let stderr = format!(
-                "Merge conflict detected between '{branch_label}' and '{base_branch}':\n{file_list}\n\
+                "Merge conflict detected between '{branch_name}' and '{base_branch}':\n{file_list}\n\
                  Run `git merge {base_branch}` in this worktree ({}), resolve all conflicts (preserving both '{base_branch}' and your changes), \
                  re-run build/test checks, commit the merge resolution, and re-run `mid-factory board review`.",
                 workdir.display()
@@ -677,20 +675,4 @@ pub(crate) fn read_head_short_sha(dir: &Path) -> Option<String> {
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!sha.is_empty()).then_some(sha)
-}
-
-fn read_head_branch(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!branch.is_empty()).then_some(branch)
 }

@@ -52,7 +52,7 @@ pub struct FactoryArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum FactoryCommand {
-    /// Kanban board operations (create, delete, list, claim, heartbeat, block, unblock, review, fail, approve, reject, dispatch, sweep, watch, status, events, cleanup-worktree).
+    /// Kanban board operations (create, delete, list, claim, heartbeat, ask-status, block, unblock, review, fail, approve, reject, dispatch, sweep, watch, status, events, cleanup-worktree).
     Board {
         #[command(subcommand)]
         command: BoardCommand,
@@ -154,6 +154,15 @@ pub enum BoardCommand {
         reason: String,
         #[arg(long)]
         actor: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send a one-shot status check-in to a live IN_PROGRESS card's interactive session.
+    AskStatus {
+        card_id: String,
+        #[arg(long)]
+        actor: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -705,6 +714,27 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     card.retry_count,
                     card.max_retries,
                     card.needs_human_attention
+                ))
+            }
+        }
+
+        BoardCommand::AskStatus {
+            card_id,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let sent = dispatcher.ask_status(&card_id, &actor)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "card_id": card_id,
+                    "sent": sent,
+                }))?)
+            } else if sent {
+                Ok(format!("Sent status check-in to live session for {card_id}"))
+            } else {
+                Ok(format!(
+                    "No live interactive session available to ask status for {card_id}"
                 ))
             }
         }

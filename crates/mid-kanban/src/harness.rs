@@ -363,12 +363,10 @@ pub fn render_card_prompt(
     }
 
     out.push_str("## Factory Lifecycle Commands\n\n");
-    out.push_str("Use these exact commands to report progress back to the Kanban board:\n\n");
+    out.push_str(
+        "Use these exact commands to report state transitions back to the Kanban board. **Do NOT run periodic heartbeats or polling timers** — the host monitors your session process automatically without using tokens.\n\n",
+    );
     out.push_str("```bash\n");
-    out.push_str(&format!(
-        "# Renew lease while working:\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board heartbeat {} --owner \"{}\"\n\n",
-        card.host_id, card.id, owner
-    ));
     out.push_str(&format!(
         "# Mark card blocked if waiting on user input/approval (and clear once unblocked):\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board block {} --actor \"agent:{}\" --reason \"<why blocked>\"\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board unblock {} --actor \"agent:{}\"\n\n",
         card.host_id, card.id, owner, card.host_id, card.id, owner
@@ -388,6 +386,33 @@ pub fn render_card_prompt(
     ));
 
     out
+}
+
+/// Render a concise one-shot status check-in sent only when an `IN_PROGRESS` agent stops working
+/// without transitioning the card (or when explicitly triggered by an operator via `ask-status`).
+pub fn render_status_check_prompt(card: &Card, state_dir: &Path, owner: &str) -> String {
+    let state_arg = state_dir.to_string_lossy();
+    format!(
+        "Status check for card {} (\"{}\"): you appear to have stopped working while this card is still IN_PROGRESS.\n\
+         - If your work is complete, commit all changes and run:\n  \
+           mid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board review {} --actor \"agent:{}\" --summary \"<concise summary>\"\n\
+         - If you are waiting on human input or a decision, run:\n  \
+           mid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board block {} --actor \"agent:{}\" --reason \"<why blocked>\"\n\
+         - If you hit an unrecoverable blocker, run:\n  \
+           mid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board fail {} --actor \"agent:{}\" --reason \"<reason>\"\n\
+         (No periodic heartbeats are needed — only report state transitions.)",
+        card.id,
+        card.title,
+        card.host_id,
+        card.id,
+        owner,
+        card.host_id,
+        card.id,
+        owner,
+        card.host_id,
+        card.id,
+        owner,
+    )
 }
 
 /// Render a structured second-pass prompt for the optional automated pre-human reviewer /

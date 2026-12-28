@@ -88,6 +88,7 @@ pub enum HudAction {
         reason: String,
     },
     KanbanUnblockCard(String),
+    KanbanAskStatus(String),
     KanbanCleanupWorktree(String),
     KanbanSweep,
     KanbanAttachTerminal(String),

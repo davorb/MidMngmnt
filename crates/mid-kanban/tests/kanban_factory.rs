@@ -686,7 +686,11 @@ fn direct_launcher_monitor_heartbeats_and_records_crash() {
     assert_eq!(after.retry_count, 1);
 
     let events = svc.list_card_events(&card.id).unwrap();
-    assert!(events.iter().any(|e| e.event_type == "heartbeat"));
+    // Routine host-side liveness checks must not spam `card_events` with `heartbeat` rows.
+    assert!(
+        !events.iter().any(|e| e.event_type == "heartbeat"),
+        "expected no heartbeat event spam in card_events"
+    );
     assert!(
         events
             .iter()
@@ -2182,11 +2186,28 @@ fn herdr_terminal_classification_and_monitor_auto_block_unblock() {
         "monitor must auto-mark card blocked after post-turn Idle grace"
     );
 
-    // Ensure heartbeats continued while blocked so lease never expired.
+    // Ensure session stayed live without spamming `card_events` with `heartbeat` rows, and
+    // verify the one-shot status check-in fired on post-turn Idle before blocking.
+    let after_blocked = svc.get_card(&card.id).unwrap();
+    assert!(after_blocked.heartbeat_at.is_some());
+    assert!(
+        after_blocked
+            .lease_expires_at
+            .is_some_and(|exp| exp > now_epoch_secs())
+    );
     let events = svc.list_card_events(&card.id).unwrap();
-    assert!(events.iter().any(|e| e.event_type == "heartbeat"));
+    assert!(
+        !events.iter().any(|e| e.event_type == "heartbeat"),
+        "expected zero heartbeat event spam in card_events"
+    );
+    assert!(events.iter().any(|e| e.event_type == "status_check_sent"));
     assert!(events.iter().any(|e| e.event_type == "card_blocked"));
     assert!(events.iter().any(|e| e.event_type == "card_unblocked"));
+    assert_eq!(
+        launcher.followups().len(),
+        1,
+        "post-turn Idle must send at most one status check-in"
+    );
 
     handle.stop();
 }
@@ -5140,4 +5161,157 @@ fn three_ticket_chain_and_cli_resolve_conflicts_end_to_end() {
         std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
         "base\nA\nB\nC\n"
     );
+}
+
+#[test]
+fn zero_token_liveness_omits_agent_heartbeat_prevents_event_spam_and_asks_status_once_on_idle() {
+    let tmp = TempDir::new("zero-token-liveness");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new(
+        "Zero-Token Liveness",
+        "Verify no agent heartbeats, no event spam, and one-shot status check on idle",
+        repo.to_string_lossy(),
+    );
+    req.use_worktree = Some(false);
+    req.harness = Some("mock".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "worker-zero").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+
+    // 1. Rendered assignment prompt must NOT instruct the agent to run `board heartbeat`.
+    let prompt = std::fs::read_to_string(&out.prompt_file).unwrap();
+    assert!(
+        !prompt.contains("board heartbeat"),
+        "assignment prompt must not tell agent to burn tokens on `board heartbeat`"
+    );
+    assert!(
+        prompt.contains("Do NOT run periodic heartbeats"),
+        "assignment prompt should explicitly note that host monitors session without heartbeats"
+    );
+
+    // 2. Host-side liveness renewal updates `heartbeat_at`/`lease_expires_at` with zero `heartbeat` rows in `card_events`.
+    let t0 = now_epoch_secs();
+    let rec_live = dispatcher
+        .reconcile_active_sessions_at(t0 + 40, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec_live.heartbeated, vec![card.id.clone()]);
+    assert!(rec_live.status_checked.is_empty());
+    assert!(launcher.followups().is_empty(), "running agent must never receive status check prompts");
+
+    let refreshed = svc.get_card(&card.id).unwrap();
+    assert_eq!(refreshed.heartbeat_at, Some(t0 + 40));
+    assert_eq!(
+        refreshed.lease_expires_at,
+        Some(t0 + 40 + cfg.lease_secs as i64)
+    );
+    let events_after_live = svc.list_card_events(&card.id).unwrap();
+    assert!(
+        !events_after_live.iter().any(|e| e.event_type == "heartbeat"),
+        "routine liveness checks must not write heartbeat spam rows into card_events"
+    );
+
+    // Legacy heartbeat rows (if present in an older DB) must be filtered out of `list_recent_events`.
+    svc.append_event(
+        &card.id,
+        &ActorKind::agent("legacy"),
+        "heartbeat",
+        &serde_json::json!({"legacy": true}),
+    )
+    .unwrap();
+    let recent = svc.list_recent_events(50).unwrap();
+    assert!(
+        !recent.iter().any(|e| e.event_type == "heartbeat"),
+        "list_recent_events must exclude legacy heartbeat spam rows"
+    );
+
+    // 3. When agent stops working (`Idle` after turn 1) past grace: ask status ONCE and mark BLOCKED.
+    launcher.set_state(
+        &sid,
+        SessionState::Idle {
+            turn: 1,
+            reason: Some("Waiting for user input (agent idle after turn 1)".into()),
+        },
+    );
+    let rec1 = dispatcher
+        .reconcile_active_sessions_at(t0 + 42, Duration::from_millis(20))
+        .unwrap();
+    assert!(rec1.status_checked.is_empty());
+    assert!(rec1.blocked.is_empty());
+
+    thread::sleep(Duration::from_millis(30));
+    let rec2 = dispatcher
+        .reconcile_active_sessions_at(t0 + 43, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec2.status_checked, vec![card.id.clone()]);
+    assert_eq!(rec2.blocked, vec![card.id.clone()]);
+    assert_eq!(launcher.followups().len(), 1);
+    assert!(launcher.followups()[0].1.contains("Status check for card"));
+    assert!(launcher.followups()[0].1.contains("board review"));
+    assert!(launcher.followups()[0].1.contains("board block"));
+
+    let blocked_card = svc.get_card(&card.id).unwrap();
+    assert!(blocked_card.is_blocked);
+    assert_eq!(blocked_card.blocked_kind.as_deref(), Some("waiting_input"));
+
+    // 4. Anti-loop guarantee:
+    //    (a) Staying Idle on turn 1 sends NO second check-in.
+    let rec3 = dispatcher
+        .reconcile_active_sessions_at(t0 + 46, Duration::from_millis(20))
+        .unwrap();
+    assert!(rec3.status_checked.is_empty());
+    assert_eq!(launcher.followups().len(), 1);
+
+    //    (b) Agent wakes up to reply to our status check (`Running`) -> auto-unblocks ->
+    //        then returns to `Idle` on `turn = 2` (`asked_at_turn + 1`) without calling review/block ->
+    //        must mark BLOCKED again WITHOUT sending a second status check-in!
+    launcher.set_state(&sid, SessionState::Running);
+    let rec_run = dispatcher
+        .reconcile_active_sessions_at(t0 + 48, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec_run.unblocked, vec![card.id.clone()]);
+    assert!(!svc.get_card(&card.id).unwrap().is_blocked);
+
+    launcher.set_state(
+        &sid,
+        SessionState::Idle {
+            turn: 2,
+            reason: Some("Waiting for user input (agent idle after turn 2)".into()),
+        },
+    );
+    let _ = dispatcher
+        .reconcile_active_sessions_at(t0 + 50, Duration::from_millis(20))
+        .unwrap();
+    thread::sleep(Duration::from_millis(30));
+    let rec_idle_t2 = dispatcher
+        .reconcile_active_sessions_at(t0 + 51, Duration::from_millis(20))
+        .unwrap();
+    assert!(
+        rec_idle_t2.status_checked.is_empty(),
+        "reply turn (asked_at_turn + 1) must NOT trigger another automatic status check"
+    );
+    assert_eq!(rec_idle_t2.blocked, vec![card.id.clone()]);
+    assert_eq!(launcher.followups().len(), 1);
+    assert!(svc.get_card(&card.id).unwrap().is_blocked);
+
+    // 5. Explicit operator `ask_status` works on demand and records `status_check_sent`.
+    let sent = dispatcher
+        .ask_status(&card.id, &ActorKind::human("davor"))
+        .unwrap();
+    assert!(sent);
+    assert_eq!(launcher.followups().len(), 2);
+    let events_final = svc.list_card_events(&card.id).unwrap();
+    let status_checks: Vec<_> = events_final
+        .iter()
+        .filter(|e| e.event_type == "status_check_sent")
+        .collect();
+    assert_eq!(status_checks.len(), 2);
+    assert!(status_checks[0].payload_json.contains("\"auto\":true"));
+    assert!(status_checks[1].payload_json.contains("\"auto\":false"));
 }
