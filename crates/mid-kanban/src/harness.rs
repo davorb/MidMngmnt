@@ -10,7 +10,7 @@ pub enum PromptDelivery {
     /// Pass `<flag> <prompt_file_path>` to the executable (e.g. `--prompt-file /path/to/prompt.md`).
     FlagFile { flag: String },
     /// Pass optional `<flag>` followed by the prompt text inline as an argv element
-    /// (e.g. `agy --mode auto --dangerously-skip-permissions -i "<prompt>"`).
+    /// (e.g. `agy --mode auto --dangerously-skip-permissions --settings '{"trustedWorkspaces":["/path"]}' -i "<prompt>"`).
     ArgInline { flag: Option<String> },
     /// Pipe the generated prompt file into the executable's stdin.
     StdinFile,
@@ -89,12 +89,22 @@ impl ConfigurableHarness {
             .branch_name
             .as_deref()
             .unwrap_or(card.base_branch.as_str());
+        let agy_trust_settings = self
+            .config
+            .args_template
+            .iter()
+            .any(|tok| tok.contains("{agy_trust_settings}"))
+            .then(|| agy_trust_settings_json(workdir));
 
         self.config
             .args_template
             .iter()
             .map(|tok| {
-                tok.replace("{workdir}", &workdir_s)
+                let mut expanded = tok.replace("{workdir}", &workdir_s);
+                if let Some(ref settings) = agy_trust_settings {
+                    expanded = expanded.replace("{agy_trust_settings}", settings);
+                }
+                expanded
                     .replace("{card_id}", &card.id)
                     .replace("{branch}", branch)
                     .replace("{prompt_file}", &prompt_file_s)
@@ -210,6 +220,21 @@ impl HarnessAdapter for ConfigurableHarness {
     }
 }
 
+/// Build an inline `agy --settings` JSON payload that trusts `workdir` (including its
+/// canonicalized path when it differs, such as through symlinks) for the session only,
+/// without modifying `~/.gemini/antigravity-cli/settings.json`.
+pub fn agy_trust_settings_json(workdir: &Path) -> String {
+    let mut workspaces = Vec::new();
+    if let Ok(canonical) = std::fs::canonicalize(workdir) {
+        workspaces.push(canonical.to_string_lossy().into_owned());
+    }
+    let raw = workdir.to_string_lossy().into_owned();
+    if !workspaces.iter().any(|p| p == &raw) {
+        workspaces.push(raw);
+    }
+    serde_json::json!({ "trustedWorkspaces": workspaces }).to_string()
+}
+
 /// Built-in harness presets (running in auto mode by default): `agy` (default, verified against
 /// `agy --help`), `claude`, `codex`, and `mock`.
 pub fn default_harnesses() -> BTreeMap<String, HarnessConfig> {
@@ -224,6 +249,8 @@ pub fn default_harnesses() -> BTreeMap<String, HarnessConfig> {
                 "--mode".into(),
                 "auto".into(),
                 "--dangerously-skip-permissions".into(),
+                "--settings".into(),
+                "{agy_trust_settings}".into(),
             ],
             prompt_delivery: PromptDelivery::ArgInline {
                 flag: Some("-i".into()),

@@ -19,7 +19,7 @@ pub use dispatcher::{
 };
 pub use harness::{
     ConfigurableHarness, DispatchCommand, HarnessAdapter, HarnessConfig, PromptDelivery,
-    default_harnesses, render_card_prompt,
+    agy_trust_settings_json, default_harnesses, render_card_prompt,
 };
 pub use model::{
     ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, KanbanError, KanbanSummary,

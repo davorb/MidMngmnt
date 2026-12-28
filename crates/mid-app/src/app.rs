@@ -17,9 +17,10 @@ use mid_core::{
     WorkerSimEventKind,
 };
 use mid_kanban::{
-    ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent,
-    DEFAULT_IDLE_BLOCK_GRACE, FactoryConfig, FactoryDispatcher, HerdrLauncherConfig,
-    MonitorHandle, NewCardRequest, SessionLauncher, format_blocked_reason, now_epoch_secs,
+    ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent, CardStatus,
+    DEFAULT_IDLE_BLOCK_GRACE, DispatchOutcome, FactoryConfig, FactoryDispatcher,
+    HerdrLauncherConfig, KanbanError, MonitorHandle, NewCardRequest, SessionLauncher,
+    format_blocked_reason, now_epoch_secs,
 };
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
@@ -246,6 +247,9 @@ struct KanbanBgMessage {
     selected_events: Vec<CardEvent>,
     swept_count: usize,
     attention_flagged: usize,
+    auto_dispatched: Option<(DispatchOutcome, Option<MonitorHandle>)>,
+    auto_dispatch_deferred: Option<String>,
+    auto_dispatch_error: Option<String>,
 }
 
 /// Core interactive state shared between windowed mode and headless `--screenshot` verification.
@@ -273,6 +277,9 @@ pub struct MidMngmntCore {
     pub kanban_ui: KanbanUiState,
     kanban_refresh_timer: f32,
     kanban_sweep_timer: f32,
+    pub allow_kanban_auto_dispatch: bool,
+    kanban_auto_dispatch_cooldown: f32,
+    kanban_last_auto_defer_reason: Option<String>,
     kanban_bg_tx: Sender<KanbanBgMessage>,
     kanban_bg_rx: Receiver<KanbanBgMessage>,
     kanban_bg_in_flight: Arc<AtomicBool>,
@@ -385,6 +392,9 @@ impl MidMngmntCore {
             kanban_ui: KanbanUiState::default(),
             kanban_refresh_timer: 0.0,
             kanban_sweep_timer: 0.0,
+            allow_kanban_auto_dispatch: true,
+            kanban_auto_dispatch_cooldown: 0.0,
+            kanban_last_auto_defer_reason: None,
             kanban_bg_tx,
             kanban_bg_rx,
             kanban_bg_in_flight: Arc::new(AtomicBool::new(false)),
@@ -418,7 +428,7 @@ impl MidMngmntCore {
 
         core.refresh_kanban_now();
         if core.adapter.status().is_live() {
-            core.spawn_kanban_bg_refresh(true);
+            core.spawn_kanban_bg_refresh(true, false);
         }
 
         if core.cfg.start_kanban {
@@ -504,12 +514,12 @@ impl MidMngmntCore {
             .unwrap_or_default();
     }
 
-    fn spawn_kanban_bg_refresh(&self, run_sweep: bool) {
+    fn spawn_kanban_bg_refresh(&self, run_sweep: bool, try_auto_dispatch: bool) -> bool {
         let (Some(svc), Some(disp)) = (&self.kanban_service, &self.kanban_dispatcher) else {
-            return;
+            return false;
         };
         if self.kanban_bg_in_flight.swap(true, Ordering::AcqRel) {
-            return;
+            return false;
         }
         let svc = Arc::clone(svc);
         let disp = Arc::clone(disp);
@@ -524,6 +534,46 @@ impl MidMngmntCore {
                 swept_count = outcomes.len();
                 attention_flagged = outcomes.iter().filter(|o| o.needs_human_attention).count();
             }
+
+            let mut auto_dispatched = None;
+            let mut auto_dispatch_deferred = None;
+            let mut auto_dispatch_error = None;
+            if try_auto_dispatch && svc.auto_dispatch().unwrap_or(false) {
+                let should_attempt = svc.list_cards(None).ok().is_some_and(|cards| {
+                    let active_wip = cards
+                        .iter()
+                        .filter(|c| c.status == CardStatus::InProgress)
+                        .count();
+                    let has_eligible_todo = cards
+                        .iter()
+                        .any(|c| c.status == CardStatus::Todo && !c.needs_human_attention);
+                    active_wip < svc.config().max_wip && has_eligible_todo
+                });
+                if should_attempt {
+                    const OWNER: &str = "midmngmnt-ui";
+                    match disp.dispatch_next(OWNER) {
+                        Ok(outcome) => {
+                            let monitor = outcome.session.herdr_session_id.clone().map(|sid| {
+                                disp.spawn_monitor(
+                                    outcome.card.id.clone(),
+                                    OWNER.to_string(),
+                                    sid,
+                                    None,
+                                )
+                            });
+                            auto_dispatched = Some((outcome, monitor));
+                        }
+                        Err(KanbanError::NothingToClaim | KanbanError::WipLimitReached { .. }) => {}
+                        Err(KanbanError::ResourceGateDenied(reason)) => {
+                            auto_dispatch_deferred = Some(reason);
+                        }
+                        Err(e) => {
+                            auto_dispatch_error = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+
             let snapshot = svc.snapshot(30).ok();
             let selected_events = sel_id
                 .as_deref()
@@ -535,9 +585,13 @@ impl MidMngmntCore {
                 selected_events,
                 swept_count,
                 attention_flagged,
+                auto_dispatched,
+                auto_dispatch_deferred,
+                auto_dispatch_error,
             });
             flag.store(false, Ordering::Release);
         });
+        true
     }
 
     /// Walk the manager to the physical Wall Kanban Board and select it in the 3D office.
@@ -805,8 +859,35 @@ impl MidMngmntCore {
         self.adapter.tick(dt);
         self.sync_hosts_and_sessions();
 
-        // Apply any completed background Kanban snapshot/sweep update without hitching the render loop.
+        // Apply any completed background Kanban snapshot/sweep/auto-dispatch update without hitching the render loop.
         while let Ok(msg) = self.kanban_bg_rx.try_recv() {
+            if let Some((outcome, monitor)) = msg.auto_dispatched {
+                self.kanban_auto_dispatch_cooldown = 0.0;
+                self.kanban_last_auto_defer_reason = None;
+                if let Some(handle) = monitor {
+                    self.kanban_monitors.insert(outcome.card.id.clone(), handle);
+                }
+                self.kanban_status_feedback(
+                    format!(
+                        "AUTO-DISPATCHED {} ({}) -> {:?}",
+                        outcome.card.id, outcome.card.harness, outcome.session.herdr_session_id
+                    ),
+                    false,
+                );
+            }
+            if let Some(reason) = msg.auto_dispatch_deferred {
+                self.kanban_auto_dispatch_cooldown = 8.0;
+                if self.kanban_last_auto_defer_reason.as_deref() != Some(reason.as_str()) {
+                    self.kanban_last_auto_defer_reason = Some(reason.clone());
+                    self.kanban_ui.last_status_banner =
+                        Some(format!("AUTO-DISPATCH PAUSED: {reason}"));
+                }
+            }
+            if let Some(err) = msg.auto_dispatch_error {
+                self.kanban_auto_dispatch_cooldown = 8.0;
+                self.kanban_last_auto_defer_reason = None;
+                self.kanban_status_feedback(format!("Auto-dispatch failed: {err}"), true);
+            }
             if let Some(snap) = msg.snapshot {
                 self.prune_inactive_kanban_monitors(&snap);
                 self.kanban_snapshot = Some(snap);
@@ -831,17 +912,24 @@ impl MidMngmntCore {
         // Automatically sync blocked status on IN_PROGRESS cards from live agent sessions.
         self.sync_kanban_blocked_states(dt);
 
-        // Periodic background Kanban refresh (every 2.5s) & lease sweep (every 10s).
+        // Periodic background Kanban refresh & auto-dispatch (every 2.5s) + lease sweep (every 10s).
         if self.kanban_service.is_some() {
             self.kanban_refresh_timer += dt;
             self.kanban_sweep_timer += dt;
+            if self.kanban_auto_dispatch_cooldown > 0.0 {
+                self.kanban_auto_dispatch_cooldown =
+                    (self.kanban_auto_dispatch_cooldown - dt).max(0.0);
+            }
             let due_sweep = self.kanban_sweep_timer >= 10.0;
             if due_sweep || self.kanban_refresh_timer >= 2.5 {
-                self.kanban_refresh_timer = 0.0;
-                if due_sweep {
-                    self.kanban_sweep_timer = 0.0;
+                let try_auto_dispatch =
+                    self.allow_kanban_auto_dispatch && self.kanban_auto_dispatch_cooldown <= 0.0;
+                if self.spawn_kanban_bg_refresh(due_sweep, try_auto_dispatch) {
+                    self.kanban_refresh_timer = 0.0;
+                    if due_sweep {
+                        self.kanban_sweep_timer = 0.0;
+                    }
                 }
-                self.spawn_kanban_bg_refresh(due_sweep);
             }
         }
 
@@ -1220,6 +1308,9 @@ impl MidMngmntCore {
                 HudAction::KanbanDispatchCard(card_id) => {
                     self.kanban_dispatch_card(&card_id);
                 }
+                HudAction::KanbanSetAutoDispatch(enabled) => {
+                    self.kanban_set_auto_dispatch(enabled);
+                }
                 HudAction::KanbanClaimCard(card_id) => {
                     self.kanban_claim_card(&card_id);
                 }
@@ -1301,6 +1392,38 @@ impl MidMngmntCore {
                 .iter()
                 .any(|c| c.id == *card_id && c.status == mid_kanban::CardStatus::InProgress)
         });
+    }
+
+    fn kanban_set_auto_dispatch(&mut self, enabled: bool) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        match svc.set_auto_dispatch(enabled) {
+            Ok(val) => {
+                self.kanban_auto_dispatch_cooldown = 0.0;
+                self.kanban_last_auto_defer_reason = None;
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    if val {
+                        "AUTO-DISPATCH: ENABLED"
+                    } else {
+                        "AUTO-DISPATCH: DISABLED"
+                    },
+                    false,
+                );
+                if val && self.allow_kanban_auto_dispatch {
+                    if self.spawn_kanban_bg_refresh(false, true) {
+                        self.kanban_refresh_timer = 0.0;
+                    } else {
+                        self.kanban_refresh_timer = 2.5;
+                    }
+                }
+            }
+            Err(e) => {
+                self.kanban_status_feedback(format!("Auto-dispatch toggle failed: {e}"), true);
+            }
+        }
     }
 
     fn kanban_dispatch_next(&mut self) {
@@ -2799,6 +2922,7 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
     let sim_secs = cfg.sim_secs.unwrap_or(0.4).clamp(0.05, 600.0);
     let (device, queue) = create_headless_device()?;
     let mut core = MidMngmntCore::new(cfg);
+    core.allow_kanban_auto_dispatch = false;
 
     // Advance simulation frames (default 0.4s, or `--sim-secs <SECS>`) so animations,
     // camera damping, and worker break-room routines settle deterministically.
@@ -4140,5 +4264,150 @@ mod tests {
         core.handle_hud_actions(vec![HudAction::KanbanUnblockCard(card.id.clone())]);
         assert!(!svc.get_card(&card.id).unwrap().is_blocked);
         assert_eq!(core.kanban_board_visual().blocked, 0);
+    }
+
+    #[test]
+    fn kanban_auto_dispatch_toggle_dispatches_respects_wip_and_stops_when_disabled() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        let mut fcfg = FactoryConfig::for_dir(
+            core.cfg.kanban_state_dir.clone().unwrap(),
+            "ui-auto-dispatch-host",
+        );
+        fcfg.max_wip = 1;
+        fcfg.harnesses.insert(
+            "ui-sleep".to_string(),
+            mid_kanban::HarnessConfig {
+                name: "ui-sleep".to_string(),
+                executable: "sh".to_string(),
+                args_template: vec!["-c".into(), "sleep 30".into()],
+                prompt_delivery: mid_kanban::PromptDelivery::StdinFile,
+                resume_flag: None,
+                cooldown_secs: 0,
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let svc = Arc::new(
+            BoardService::with_probe(fcfg, Arc::new(mid_kanban::StaticResourceProbe::healthy()))
+                .unwrap(),
+        );
+        let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
+        let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
+        core.kanban_service = Some(Arc::clone(&svc));
+        core.kanban_dispatcher = Some(disp);
+        core.refresh_kanban_now();
+
+        // Auto-dispatch defaults to OFF.
+        assert!(!core.kanban_snapshot.as_ref().unwrap().auto_dispatch);
+
+        // Create two TODO cards.
+        for title in ["Auto Card 1", "Auto Card 2"] {
+            let mut req = NewCardRequest::new(title, "Run automatically", "/tmp");
+            req.use_worktree = Some(false);
+            req.harness = Some("ui-sleep".to_string());
+            core.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
+        }
+        let cards = svc.list_cards(None).unwrap();
+        assert_eq!(cards.len(), 2);
+        let cid1 = cards[0].id.clone();
+        let cid2 = cards[1].id.clone();
+
+        // Render full-screen board and wall board menu while OFF.
+        core.open_kanban_board(false);
+        let (mut d1, _) = core.run_egui_frame(1280, 720, 1.0);
+        d1.clear();
+        core.close_kanban_board();
+        core.selected_kanban_board = true;
+        let (mut d2, _) = core.run_egui_frame(1280, 720, 1.0);
+        d2.clear();
+
+        // Tick well past the 2.5s refresh cadence while OFF -> neither card is dispatched.
+        for _ in 0..35 {
+            core.update(0.1);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        core.update(0.05);
+        assert_eq!(svc.get_card(&cid1).unwrap().status, CardStatus::Todo);
+        assert_eq!(svc.get_card(&cid2).unwrap().status, CardStatus::Todo);
+
+        // Toggle Auto-Dispatch ON -> card 1 is automatically dispatched; card 2 stays TODO due to max_wip = 1.
+        core.handle_hud_actions(vec![HudAction::KanbanSetAutoDispatch(true)]);
+        assert!(svc.auto_dispatch().unwrap());
+        assert!(core.kanban_snapshot.as_ref().unwrap().auto_dispatch);
+
+        let mut card1_dispatched = false;
+        for _ in 0..40 {
+            core.update(0.05);
+            if svc.get_card(&cid1).unwrap().status == CardStatus::InProgress
+                && core.kanban_monitors.contains_key(&cid1)
+            {
+                card1_dispatched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            card1_dispatched,
+            "enabling auto-dispatch should dispatch the first eligible TODO card and track its monitor"
+        );
+        assert_eq!(
+            svc.get_card(&cid2).unwrap().status,
+            CardStatus::Todo,
+            "max_wip=1 must prevent dispatching the second card while card 1 is IN_PROGRESS"
+        );
+
+        // Render full-screen board and wall board menu while ON.
+        core.open_kanban_board(false);
+        let (mut d3, _) = core.run_egui_frame(1280, 720, 1.0);
+        d3.clear();
+        core.close_kanban_board();
+        core.selected_kanban_board = true;
+        let (mut d4, _) = core.run_egui_frame(1280, 720, 1.0);
+        d4.clear();
+
+        // Free the WIP slot by submitting card 1 for review, and toggle auto-dispatch OFF first.
+        let sid1 = svc.get_card(&cid1).unwrap().herdr_session_id.clone();
+        svc.submit_review(&cid1, &ActorKind::agent("midmngmnt-ui"), "Ready", None)
+            .unwrap();
+        core.handle_hud_actions(vec![HudAction::KanbanSetAutoDispatch(false)]);
+        assert!(!svc.auto_dispatch().unwrap());
+
+        for _ in 0..35 {
+            core.update(0.1);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        core.update(0.05);
+        assert_eq!(
+            svc.get_card(&cid2).unwrap().status,
+            CardStatus::Todo,
+            "disabling auto-dispatch must prevent card 2 from auto-dispatching even with a free WIP slot"
+        );
+
+        // Toggle Auto-Dispatch ON again -> card 2 is now dispatched into the free WIP slot!
+        core.handle_hud_actions(vec![HudAction::KanbanSetAutoDispatch(true)]);
+        let mut card2_dispatched = false;
+        for _ in 0..40 {
+            core.update(0.05);
+            if svc.get_card(&cid2).unwrap().status == CardStatus::InProgress
+                && core.kanban_monitors.contains_key(&cid2)
+            {
+                card2_dispatched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            card2_dispatched,
+            "re-enabling auto-dispatch should dispatch card 2 once a WIP slot is available"
+        );
+
+        // Clean up background processes and monitor threads cleanly.
+        let sid2 = svc.get_card(&cid2).unwrap().herdr_session_id.clone();
+        core.kanban_monitors.clear();
+        if let Some(s) = sid1 {
+            let _ = launcher.terminate(&s);
+        }
+        if let Some(s) = sid2 {
+            let _ = launcher.terminate(&s);
+        }
     }
 }

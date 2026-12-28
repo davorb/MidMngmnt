@@ -463,6 +463,23 @@ fn context_preserving_reject_resume_and_history_fallback() {
     let first = dispatcher.dispatch_card(&card.id, "worker-1").unwrap();
     let sid1 = first.session.herdr_session_id.clone().unwrap();
     assert_eq!(sid1, "mock-t1");
+    let first_cmd = launcher.launched_cmds()[0].clone();
+    let expected_wt = std::fs::canonicalize(&first.workdir).unwrap_or_else(|_| first.workdir.clone());
+    let first_settings_idx = first_cmd
+        .args
+        .iter()
+        .position(|a| a == "--settings")
+        .expect("agy dispatch must pass --settings to auto-trust workspace");
+    let first_settings: serde_json::Value =
+        serde_json::from_str(&first_cmd.args[first_settings_idx + 1]).unwrap();
+    assert!(
+        first_settings["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(expected_wt.to_string_lossy().as_ref())),
+        "dispatched agy command must auto-trust prepared worktree: {first_settings}"
+    );
 
     // Link a harness conversation ID too.
     svc.set_session_ids(
@@ -510,6 +527,21 @@ fn context_preserving_reject_resume_and_history_fallback() {
     let resume_cmd = cmds.last().unwrap();
     assert_eq!(resume_cmd.program, "agy");
     assert!(resume_cmd.args.windows(2).any(|w| w == ["--resume", "conv-abc-123"]));
+    let resume_settings_idx = resume_cmd
+        .args
+        .iter()
+        .position(|a| a == "--settings")
+        .expect("resumed agy command must also pass --settings to auto-trust workspace");
+    let resume_settings: serde_json::Value =
+        serde_json::from_str(&resume_cmd.args[resume_settings_idx + 1]).unwrap();
+    assert!(
+        resume_settings["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(expected_wt.to_string_lossy().as_ref())),
+        "resumed agy command must auto-trust prepared worktree: {resume_settings}"
+    );
 
     // Case 3: Submit again, kill session AND clear harness_session_id -> must fall back to fresh dispatch with full card_events history & log `resume_fallback`!
     let sid2 = res2.session.herdr_session_id.clone().unwrap();
@@ -705,6 +737,8 @@ fn harness_presets_and_herdr_structured_params() {
             "--mode",
             "auto",
             "--dangerously-skip-permissions",
+            "--settings",
+            r#"{"trustedWorkspaces":["/tmp/wt"]}"#,
             "-i",
             "PROMPT"
         ]
@@ -726,6 +760,8 @@ fn harness_presets_and_herdr_structured_params() {
             "--mode",
             "auto",
             "--dangerously-skip-permissions",
+            "--settings",
+            r#"{"trustedWorkspaces":["/tmp/wt"]}"#,
             "--resume",
             "conv-1",
             "-i",
@@ -779,11 +815,73 @@ fn harness_presets_and_herdr_structured_params() {
             "--mode",
             "auto",
             "--dangerously-skip-permissions",
+            "--settings",
+            r#"{"trustedWorkspaces":["/tmp/wt"]}"#,
             "-i",
             "PROMPT"
         ])
     );
     assert_eq!(params["labels"]["mid_card_id"], "card-123456");
+
+    // Verify JSON escaping for paths with spaces/quotes and canonicalization for symlinks.
+    let special_dir = Path::new(r#"/tmp/wt "quoted" \dir"#);
+    let special_cmd = agy
+        .build_start_command(
+            &card,
+            special_dir,
+            Path::new("/tmp/p.md"),
+            "Prompt mentioning {agy_trust_settings}",
+        )
+        .unwrap();
+    let settings_idx = special_cmd
+        .args
+        .iter()
+        .position(|a| a == "--settings")
+        .expect("agy args must include --settings");
+    let parsed: serde_json::Value = serde_json::from_str(&special_cmd.args[settings_idx + 1])
+        .expect("--settings value must be valid JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!({ "trustedWorkspaces": [r#"/tmp/wt "quoted" \dir"#] })
+    );
+    assert_eq!(
+        special_cmd.args.last().map(String::as_str),
+        Some("Prompt mentioning {agy_trust_settings}")
+    );
+
+    #[cfg(unix)]
+    {
+        let tmp = TempDir::new("agy-trust-symlink");
+        let real_wt = tmp.path().join("real wt");
+        let link_wt = tmp.path().join("link-wt");
+        std::fs::create_dir_all(&real_wt).unwrap();
+        std::os::unix::fs::symlink(&real_wt, &link_wt).unwrap();
+
+        let canonical_real = std::fs::canonicalize(&real_wt).unwrap();
+        let sym_cmd = agy
+            .build_start_command(&card, &link_wt, Path::new("/tmp/p.md"), "PROMPT")
+            .unwrap();
+        let sym_idx = sym_cmd
+            .args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("agy args must include --settings");
+        let sym_parsed: serde_json::Value = serde_json::from_str(&sym_cmd.args[sym_idx + 1])
+            .expect("symlink --settings must be valid JSON");
+        let list = sym_parsed["trustedWorkspaces"]
+            .as_array()
+            .expect("trustedWorkspaces array");
+        assert!(
+            list.iter()
+                .any(|v| v.as_str() == Some(canonical_real.to_string_lossy().as_ref())),
+            "canonical workspace path must be trusted: {list:?}"
+        );
+        assert!(
+            list.iter()
+                .any(|v| v.as_str() == Some(link_wt.to_string_lossy().as_ref())),
+            "raw symlink path must also be trusted: {list:?}"
+        );
+    }
 }
 
 #[test]
@@ -2354,4 +2452,96 @@ fn live_herdr_session_launcher_enrolls_new_and_running_cards_in_herdr_app() {
     }
     let _ = stop_cmd.output();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn auto_dispatch_setting_persists_across_reopens_and_cli_commands() {
+    let tmp = TempDir::new("auto-dispatch-setting");
+    let cfg = test_config(tmp.path());
+
+    // Defaults to false on a fresh board.
+    let svc = BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy()))
+        .unwrap();
+    assert!(!svc.auto_dispatch().unwrap());
+    assert!(!svc.snapshot(10).unwrap().auto_dispatch);
+
+    // Enabling persists across reopening a new SQLite connection.
+    assert!(svc.set_auto_dispatch(true).unwrap());
+    assert!(svc.auto_dispatch().unwrap());
+    assert!(svc.snapshot(10).unwrap().auto_dispatch);
+    drop(svc);
+
+    let reopened = BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy()))
+        .unwrap();
+    assert!(reopened.auto_dispatch().unwrap());
+    assert!(reopened.snapshot(10).unwrap().auto_dispatch);
+    drop(reopened);
+
+    // CLI inspection, toggling, and status integration.
+    let state_str = cfg.state_dir.to_string_lossy().to_string();
+    let status_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "status",
+    ])
+    .unwrap();
+    assert!(status_out.contains("AUTO-DISPATCH=ON"));
+
+    let status_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "status",
+        "--json",
+    ])
+    .unwrap();
+    let parsed_snap: BoardSnapshot = serde_json::from_str(&status_json).unwrap();
+    assert!(parsed_snap.auto_dispatch);
+
+    let off_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-dispatch",
+        "off",
+        "--json",
+    ])
+    .unwrap();
+    let off_val: serde_json::Value = serde_json::from_str(&off_out).unwrap();
+    assert_eq!(off_val["auto_dispatch"], serde_json::json!(false));
+
+    let query_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-dispatch",
+    ])
+    .unwrap();
+    assert_eq!(query_out, "Auto-dispatch: OFF");
+
+    // Invalid state value is cleanly rejected.
+    let invalid = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-dispatch",
+        "maybe",
+    ]);
+    assert!(invalid.is_err());
 }

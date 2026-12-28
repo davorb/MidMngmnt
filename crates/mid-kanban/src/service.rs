@@ -66,6 +66,7 @@ impl BoardService {
         let recent_events = self.store.list_recent_events(recent_events_limit)?;
         let summary = self.store.summary()?;
         let resources = self.probe.sample();
+        let auto_dispatch = self.store.get_auto_dispatch()?;
         Ok(BoardSnapshot {
             host_id: self.config.host_id.clone(),
             db_path: self.store.db_path().to_path_buf(),
@@ -77,7 +78,18 @@ impl BoardService {
             max_cpu_pct: self.config.max_cpu_pct,
             min_free_ram_gb: self.config.min_free_ram_gb,
             min_free_vram_gb: self.config.min_free_vram_gb,
+            auto_dispatch,
         })
+    }
+
+    /// Return whether automatic dispatching of eligible TODO cards is enabled on this board.
+    pub fn auto_dispatch(&self) -> Result<bool, KanbanError> {
+        self.store.get_auto_dispatch()
+    }
+
+    /// Enable or disable automatic dispatching of eligible TODO cards on this board.
+    pub fn set_auto_dispatch(&self, enabled: bool) -> Result<bool, KanbanError> {
+        self.store.set_auto_dispatch(enabled, now_epoch_secs())
     }
 
     pub fn summary(&self) -> Result<KanbanSummary, KanbanError> {

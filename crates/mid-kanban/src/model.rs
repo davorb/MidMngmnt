@@ -339,6 +339,8 @@ pub struct BoardSnapshot {
     pub max_cpu_pct: f64,
     pub min_free_ram_gb: f64,
     pub min_free_vram_gb: f64,
+    #[serde(default)]
+    pub auto_dispatch: bool,
 }
 
 /// Result for each card processed by `sweep_expired_leases`.

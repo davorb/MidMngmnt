@@ -1232,6 +1232,51 @@ impl KanbanStore {
         Ok(s)
     }
 
+    /// Read a persisted board-level setting by key.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, KanbanError> {
+        let conn = self.lock_conn()?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM board_settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// Persist a board-level setting key/value pair.
+    pub fn set_setting(&self, key: &str, value: &str, now: i64) -> Result<(), KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO board_settings (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![key, value, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether automatic dispatching of eligible TODO cards is enabled for this board (defaults to `false`).
+    pub fn get_auto_dispatch(&self) -> Result<bool, KanbanError> {
+        Ok(matches!(
+            self.get_setting(SETTING_AUTO_DISPATCH)?
+                .as_deref()
+                .map(str::trim),
+            Some("true" | "1" | "yes" | "on")
+        ))
+    }
+
+    /// Persist whether automatic dispatching of eligible TODO cards is enabled for this board.
+    pub fn set_auto_dispatch(&self, enabled: bool, now: i64) -> Result<bool, KanbanError> {
+        self.set_setting(SETTING_AUTO_DISPATCH, if enabled { "true" } else { "false" }, now)?;
+        Ok(enabled)
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KanbanError> {
         self.conn
             .lock()
@@ -1411,9 +1456,25 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
         )?;
     }
 
+    if current < 3 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS board_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
+
+const SETTING_AUTO_DISPATCH: &str = "auto_dispatch";
 
 fn generate_card_id() -> String {
     let raw = Uuid::new_v4().simple().to_string();

@@ -398,6 +398,9 @@ fn draw_kanban_header(
                     if header_btn(ui, "[SWEEP]", COL_PROG, COL_PROG) {
                         actions.push(HudAction::KanbanSweep);
                     }
+                    if let Some(snap) = snapshot {
+                        auto_dispatch_toggle(ui, snap.auto_dispatch, actions);
+                    }
                     if header_btn(ui, "[DISPATCH NEXT]", COL_PHOSPHOR, COL_PHOSPHOR) {
                         actions.push(HudAction::KanbanDispatchNext);
                     }
@@ -1364,6 +1367,44 @@ fn mini_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
                     .strong()
                     .color(color),
             );
+        });
+}
+
+fn auto_dispatch_toggle(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<HudAction>) {
+    let mut checked = enabled;
+    let (fill, border, text_col) = if checked {
+        (
+            Color32::from_rgb(18, 40, 30),
+            COL_PHOSPHOR,
+            COL_PHOSPHOR,
+        )
+    } else {
+        (
+            Color32::from_rgb(20, 29, 36),
+            BORDER_SLATE,
+            TEXT_SECONDARY,
+        )
+    };
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            let resp = ui
+                .checkbox(
+                    &mut checked,
+                    RichText::new("AUTO-DISPATCH")
+                        .font(FontId::monospace(10.5))
+                        .strong()
+                        .color(text_col),
+                )
+                .on_hover_text(
+                    "Automatically dispatch eligible TODO cards whenever WIP slots and host resources allow",
+                );
+            if resp.changed() {
+                actions.push(HudAction::KanbanSetAutoDispatch(checked));
+            }
         });
 }
 
