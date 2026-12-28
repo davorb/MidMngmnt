@@ -14,7 +14,7 @@ pub use config::{FactoryConfig, sanitize_host_id};
 pub use db::{KanbanStore, now_epoch_secs};
 pub use dispatcher::{
     ApproveOutcome, AutoSessionLauncher, DEFAULT_HERDR_SPACE_ID, DEFAULT_IDLE_BLOCK_GRACE,
-    DirectProcessLauncher, DispatchOutcome, FactoryDispatcher, HERDR_SPACE_LABEL,
+    DeleteOutcome, DirectProcessLauncher, DispatchOutcome, FactoryDispatcher, HERDR_SPACE_LABEL,
     HerdrLauncherConfig, HerdrSessionLauncher, LaunchedSession, MID_HERDR_ENROLLED_LABEL,
     MonitorHandle, PreReviewBounceOutcome, PreReviewDispatchOutcome, ReconcileOutcome,
     SessionLauncher, SessionState, SubmitReviewOutcome, classify_herdr_terminal_get,
@@ -39,7 +39,7 @@ pub use review::{
     MergeReadiness, ReviewCommit, ReviewFileDiff, ReviewFileStat, ReviewPreview,
     collect_review_preview, format_review_summary_for_prompt,
 };
-pub use service::BoardService;
+pub use service::{BoardService, CardArtifactCleanup};
 pub use verify::{
     DEFAULT_MAX_PRE_REVIEW_ROUNDS, DEFAULT_PRE_REVIEW_ROLE, DEFAULT_VERIFY_TIMEOUT_SECS,
     MAX_VERIFY_OUTPUT_BYTES, PreReviewConfig, REPO_FACTORY_CONFIG_FILE, RepoVerificationOverride,

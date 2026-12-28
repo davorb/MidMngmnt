@@ -407,14 +407,14 @@ impl KanbanStore {
         Ok(updated)
     }
 
-    /// Permanently delete a card currently in `TODO` (and its cascaded `card_events`),
-    /// then densify `sort_order` for the remaining `TODO` cards.
-    /// Requires a human actor and refuses cards in `IN_PROGRESS`, `IN_REVIEW`, or `DONE`.
+    /// Permanently delete a card currently in `TODO` or `IN_PROGRESS` (and its cascaded
+    /// `card_events`), then densify `sort_order` for the remaining cards in that column.
+    /// Requires a human actor and refuses cards in `IN_REVIEW` or `DONE`.
     pub fn delete_card(&self, card_id: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
         if !actor.is_human() {
             return Err(KanbanError::HumanApprovalRequired {
                 actor: actor.as_db_string(),
-                action: "delete (TODO card)".to_string(),
+                action: "delete card".to_string(),
             });
         }
 
@@ -422,23 +422,24 @@ impl KanbanStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let card = get_card_in_tx(&tx, card_id)?;
 
-        if card.status != CardStatus::Todo {
+        if !matches!(card.status, CardStatus::Todo | CardStatus::InProgress) {
             return Err(KanbanError::Validation(format!(
-                "only TODO cards can be deleted (card {} is {})",
+                "only TODO or IN_PROGRESS cards can be deleted (card {} is {})",
                 card.id, card.status
             )));
         }
 
+        let deleted_status = card.status.as_str();
         tx.execute("DELETE FROM cards WHERE id = ?1", params![card_id])?;
 
-        // Densify sort_order for remaining TODO cards so priority ranks remain 0..N-1.
+        // Densify sort_order for remaining cards in the same column so priority ranks remain 0..N-1.
         let remaining_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM cards
-                 WHERE status = 'TODO'
+                 WHERE status = ?1
                  ORDER BY sort_order ASC, created_at ASC, id ASC",
             )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![deleted_status], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);

@@ -12,9 +12,20 @@ use crate::verify::{
     run_verification,
 };
 use crate::worktree::{MergeResult, WorktreeManager};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Summary of git worktree, branch, and per-card prompt/log artifacts cleaned up after deletion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardArtifactCleanup {
+    pub worktree_removed: bool,
+    pub worktree_cleanup_error: Option<String>,
+    pub branch_deleted: bool,
+    pub branch_delete_error: Option<String>,
+    pub removed_files: Vec<PathBuf>,
+}
 
 /// High-level typed Rust service for the host-local Kanban Software Factory.
 pub struct BoardService {
@@ -366,18 +377,110 @@ impl BoardService {
             .reorder_card(card_id, target_index, actor, now_epoch_secs())
     }
 
-    /// Permanently delete a card currently in `TODO` (human-only).
-    /// Also removes any leftover git worktree directory attached to the card (best-effort)
+    /// Permanently delete a card currently in `TODO` or `IN_PROGRESS` (human-only).
+    /// Also cleans up any attached git worktree, factory-owned branch, prompt files, and log files
     /// once the database row has been atomically removed.
+    ///
+    /// Note: callers that also manage live agent sessions (CLI, UI, factory runtime) should call
+    /// `FactoryDispatcher::delete_card` so running agent sessions are terminated *before*
+    /// cleaning up the worktree.
     pub fn delete_card(&self, card_id: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
         let deleted = self.store.delete_card(card_id, actor)?;
-        if let Some(wt_path) = deleted.worktree_path.as_deref() {
-            let wt = Path::new(wt_path);
-            if wt.exists() {
-                let _ = WorktreeManager::remove_worktree(Path::new(&deleted.repo_path), wt);
+        let _ = self.cleanup_deleted_card_artifacts(&deleted);
+        Ok(deleted)
+    }
+
+    /// Best-effort cleanup of local git worktree, factory-owned `factory/<card_id>` branch,
+    /// prompt files, and log files belonging to an already-deleted card.
+    pub fn cleanup_deleted_card_artifacts(&self, card: &Card) -> CardArtifactCleanup {
+        let mut out = CardArtifactCleanup::default();
+        let repo_path = Path::new(&card.repo_path);
+        let worktrees_dir = self.config.worktrees_dir();
+
+        // 1. Remove card worktree directory (never touching `repo_path` itself).
+        let candidate_wt: Option<PathBuf> = card
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                if card.use_worktree {
+                    let expected = WorktreeManager::worktree_path_for(&worktrees_dir, &card.id);
+                    expected.exists().then_some(expected)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(wt) = candidate_wt
+            && !paths_refer_to_same_dir(&wt, repo_path)
+        {
+            let wt_existed = wt.exists();
+            match WorktreeManager::remove_worktree(repo_path, &wt) {
+                Ok(removed) => {
+                    out.worktree_removed = removed;
+                }
+                Err(e) => {
+                    // Fallback: if the directory lives inside our managed `worktrees_dir`
+                    // (e.g. an orphaned/corrupted worktree git refuses to unregister), remove it
+                    // directly and prune git worktree metadata.
+                    if wt.exists() && is_strictly_inside_dir(&wt, &worktrees_dir) {
+                        match std::fs::remove_dir_all(&wt) {
+                            Ok(()) => {
+                                let _ = WorktreeManager::remove_worktree(repo_path, &wt);
+                                out.worktree_removed = true;
+                            }
+                            Err(fs_err) => {
+                                out.worktree_cleanup_error =
+                                    Some(format!("{e}; fallback remove_dir_all failed: {fs_err}"));
+                            }
+                        }
+                    } else if wt_existed {
+                        out.worktree_cleanup_error = Some(e.to_string());
+                    }
+                }
             }
         }
-        Ok(deleted)
+
+        // 2. Delete the factory-owned branch (`factory/<card_id>`) if present and distinct from `base_branch`.
+        let expected_branch = WorktreeManager::branch_name_for(&card.id);
+        let candidate_branch: Option<&str> = card
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && *b == expected_branch && *b != card.base_branch.trim())
+            .or_else(|| {
+                (card.use_worktree && expected_branch != card.base_branch.trim())
+                    .then_some(expected_branch.as_str())
+            });
+
+        if let Some(branch) = candidate_branch {
+            match WorktreeManager::delete_branch(repo_path, branch) {
+                Ok(deleted) => {
+                    out.branch_deleted = deleted;
+                }
+                Err(e) => {
+                    out.branch_delete_error = Some(e.to_string());
+                }
+            }
+        }
+
+        // 3. Remove per-card prompt and log files (primary and QA pre-review rounds).
+        remove_card_files(
+            &self.config.prompts_dir(),
+            &card.id,
+            ".md",
+            &mut out.removed_files,
+        );
+        remove_card_files(
+            &self.config.logs_dir(),
+            &card.id,
+            ".log",
+            &mut out.removed_files,
+        );
+
+        out
     }
 
     /// Atomically claim the next eligible `TODO` card under WIP and live resource gating.
@@ -871,5 +974,50 @@ impl BoardService {
     ) -> Result<CardEvent, KanbanError> {
         self.store
             .append_event(card_id, actor, event_type, payload, now_epoch_secs())
+    }
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_strictly_inside_dir(path: &Path, base: &Path) -> bool {
+    let Ok(c_base) = std::fs::canonicalize(base) else {
+        return false;
+    };
+    let Ok(c_path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    c_path != c_base && c_path.starts_with(&c_base)
+}
+
+fn remove_card_files(dir: &Path, card_id: &str, ext: &str, removed: &mut Vec<PathBuf>) {
+    if !dir.exists() {
+        return;
+    }
+    let primary = dir.join(format!("{card_id}{ext}"));
+    if primary.is_file() && std::fs::remove_file(&primary).is_ok() {
+        removed.push(primary);
+    }
+    let qa_prefix = format!("{card_id}-qa-r");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with(&qa_prefix) && name_str.ends_with(ext) {
+                let path = entry.path();
+                if path.is_file() && std::fs::remove_file(&path).is_ok() {
+                    removed.push(path);
+                }
+            }
+        }
     }
 }

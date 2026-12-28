@@ -575,12 +575,12 @@ pub fn draw_fullscreen_kanban_workspace(
                 return;
             };
 
-            // Clear pending delete confirmation if the card vanished or left TODO.
+            // Clear pending delete confirmation if the card vanished or moved to a non-deletable status.
             if let Some(del_id) = ui_state.confirm_delete_card_id.as_deref()
-                && !snap
-                    .cards
-                    .iter()
-                    .any(|c| c.id == del_id && c.status == CardStatus::Todo)
+                && !snap.cards.iter().any(|c| {
+                    c.id == del_id
+                        && matches!(c.status, CardStatus::Todo | CardStatus::InProgress)
+                })
             {
                 ui_state.confirm_delete_card_id = None;
             }
@@ -1252,7 +1252,11 @@ fn draw_kanban_column(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if status == CardStatus::Todo && !is_being_dragged {
+                                            if matches!(
+                                                status,
+                                                CardStatus::Todo | CardStatus::InProgress
+                                            ) && !is_being_dragged
+                                            {
                                                 let (del_r, _) = ui.allocate_exact_size(
                                                     Vec2::new(16.0, 15.0),
                                                     egui::Sense::hover(),
@@ -1450,8 +1454,8 @@ fn draw_kanban_column(
                             },
                         );
 
-                        // Interactive quick-delete [×] button on TODO cards (registered after
-                        // `card_rect` so clicks hit the button without triggering card drag).
+                        // Interactive quick-delete [×] button on TODO and IN_PROGRESS cards
+                        // (registered after `card_rect` so clicks hit the button without triggering card drag).
                         let mut delete_btn_interacted = false;
                         if let Some(del_rect) = delete_btn_rect {
                             #[cfg(test)]
@@ -1459,13 +1463,18 @@ fn draw_kanban_column(
                                 .last_delete_btn_rects
                                 .insert(card.id.clone(), del_rect);
 
+                            let hover_tip = if status == CardStatus::InProgress {
+                                "Stop agent & delete card"
+                            } else {
+                                "Delete card from TODO"
+                            };
                             let hovered = if ui_state.active_drag.is_none() {
                                 let del_id =
                                     ui.make_persistent_id(("kanban_card_delete_btn", &card.id));
                                 let del_resp = ui
                                     .interact(del_rect, del_id, egui::Sense::click())
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Delete card from TODO");
+                                    .on_hover_text(hover_tip);
                                 delete_btn_interacted = del_resp.hovered()
                                     || del_resp.is_pointer_button_down_on()
                                     || del_resp.clicked();
@@ -2209,9 +2218,14 @@ fn draw_card_inspector(
                         ui.add_space(4.0);
                     }
 
-                    // Permanent Delete (strictly TODO cards only; opens confirmation modal).
-                    if card.status == CardStatus::Todo {
-                        if action_btn(ui, "[DELETE CARD]", COL_RED) {
+                    // Permanent Delete (TODO and IN_PROGRESS cards; opens confirmation modal).
+                    if matches!(card.status, CardStatus::Todo | CardStatus::InProgress) {
+                        let del_label = if card.status == CardStatus::InProgress {
+                            "[STOP & DELETE CARD]"
+                        } else {
+                            "[DELETE CARD]"
+                        };
+                        if action_btn(ui, del_label, COL_RED) {
                             ui_state.confirm_delete_card_id = Some(card.id.clone());
                         }
                         ui.add_space(4.0);
@@ -2646,6 +2660,19 @@ fn draw_delete_card_modal(
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
 ) {
+    let is_in_progress = card.status == CardStatus::InProgress;
+    let heading = if is_in_progress {
+        "DELETE IN-PROGRESS CARD"
+    } else {
+        "DELETE TODO CARD"
+    };
+    let status_col = if is_in_progress { COL_PROG } else { COL_TODO };
+    let confirm_label = if is_in_progress {
+        "[STOP AGENT & DELETE]"
+    } else {
+        "[DELETE CARD]"
+    };
+
     egui::Area::new(egui::Id::unique("kanban_delete_card_modal"))
         .fade_in(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -2657,10 +2684,10 @@ fn draw_delete_card_modal(
                 .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_width(430.0);
+                    ui.set_width(450.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("DELETE TODO CARD")
+                            RichText::new(heading)
                                 .font(FontId::monospace(13.5))
                                 .strong()
                                 .color(COL_RED),
@@ -2682,7 +2709,7 @@ fn draw_delete_card_modal(
                     ui.add_space(6.0);
 
                     ui.horizontal(|ui| {
-                        badge_pill(ui, card.status.display_label(), COL_TODO);
+                        badge_pill(ui, card.status.display_label(), status_col);
                         ui.label(
                             RichText::new(&card.id)
                                 .font(FontId::monospace(10.5))
@@ -2697,27 +2724,91 @@ fn draw_delete_card_modal(
                             .color(TEXT_BRIGHT),
                     );
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "This permanently removes the card and its event log from TODO. This action cannot be undone.",
-                        )
-                        .font(FontId::monospace(10.5))
-                        .color(COL_RED_SOFT),
-                    );
-                    if card.worktree_path.is_some() {
-                        ui.add_space(4.0);
+                    if is_in_progress {
                         ui.label(
                             RichText::new(
-                                "Any leftover git worktree directory attached to this card will also be cleaned up.",
+                                "This permanently deletes the in-progress card and its event log, stops any running agent session(s), and removes its git worktree, branch, and prompt/log files. Any uncommitted or unmerged changes in the worktree will be lost. This action cannot be undone.",
                             )
-                            .font(FontId::monospace(10.0))
-                            .color(TEXT_SECONDARY),
+                            .font(FontId::monospace(10.5))
+                            .color(COL_RED_SOFT),
                         );
+                        let mut active_sessions = Vec::new();
+                        if let Some(sid) = card
+                            .herdr_session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            active_sessions.push(format!("agent:{sid}"));
+                        }
+                        if let Some(rsid) = card
+                            .reviewer_session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            active_sessions.push(format!("qa:{rsid}"));
+                        }
+                        if !active_sessions.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Sessions to stop: {}",
+                                    active_sessions.join(", ")
+                                ))
+                                .font(FontId::monospace(10.0))
+                                .color(COL_PROG),
+                            );
+                        }
+                        if let Some(wt) = card
+                            .worktree_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("Worktree to remove: {wt}"))
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                        if let Some(br) = card
+                            .branch_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("Branch to delete: {br}"))
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "This permanently removes the card and its event log from TODO. This action cannot be undone.",
+                            )
+                            .font(FontId::monospace(10.5))
+                            .color(COL_RED_SOFT),
+                        );
+                        if card.worktree_path.is_some() || card.branch_name.is_some() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Any leftover git worktree directory, factory branch, and prompt/log files attached to this card will also be cleaned up.",
+                                )
+                                .font(FontId::monospace(10.0))
+                                .color(TEXT_SECONDARY),
+                            );
+                        }
                     }
 
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if action_btn(ui, "[DELETE CARD]", COL_RED) {
+                        if action_btn(ui, confirm_label, COL_RED) {
                             actions.push(HudAction::KanbanDeleteCard(card.id.clone()));
                             ui_state.confirm_delete_card_id = None;
                         }

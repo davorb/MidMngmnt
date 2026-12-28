@@ -168,7 +168,7 @@ mid-factory board sweep
 # Remove the git worktree attached to a completed card
 mid-factory board cleanup-worktree <CARD_ID>
 
-# Permanently delete a card from TODO (human-only)
+# Permanently delete a card from TODO or IN_PROGRESS (human-only; stops active agent sessions and cleans up worktree, branch, and logs)
 mid-factory board delete <CARD_ID>
 ```
 

@@ -333,7 +333,7 @@ pub enum BoardCommand {
         json: bool,
     },
 
-    /// Permanently delete a card from TODO (human-only).
+    /// Permanently delete a card from TODO or IN_PROGRESS (human-only; stops active agent sessions and cleans up worktree, branch, and logs).
     Delete {
         card_id: String,
         #[arg(long)]
@@ -1120,14 +1120,54 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             json,
         } => {
             let actor = parse_or_default_human(actor.as_deref())?;
-            let deleted = service.delete_card(&card_id, &actor)?;
+            let outcome = dispatcher.delete_card(&card_id, &actor)?;
             if json {
-                Ok(serde_json::to_string_pretty(&deleted)?)
+                Ok(serde_json::to_string_pretty(&outcome.card)?)
             } else {
-                Ok(format!(
-                    "Deleted {} [{}] \"{}\" by {}",
-                    deleted.id, deleted.status, deleted.title, actor
-                ))
+                let mut details = Vec::new();
+                if !outcome.closed_session_ids.is_empty() {
+                    details.push(format!(
+                        "stopped session {}",
+                        outcome.closed_session_ids.join(", ")
+                    ));
+                }
+                if outcome.worktree_removed {
+                    details.push("removed worktree".to_string());
+                }
+                if outcome.branch_deleted
+                    && let Some(branch) = outcome.card.branch_name.as_deref()
+                {
+                    details.push(format!("deleted branch {branch}"));
+                } else if outcome.branch_deleted {
+                    details.push("deleted branch".to_string());
+                }
+                if !outcome.session_close_errors.is_empty() {
+                    details.push(format!(
+                        "warning: failed stopping session: {}",
+                        outcome.session_close_errors.join("; ")
+                    ));
+                }
+                if let Some(err) = &outcome.worktree_cleanup_error {
+                    details.push(format!("warning: worktree cleanup failed: {err}"));
+                }
+                if let Some(err) = &outcome.branch_delete_error {
+                    details.push(format!("warning: branch delete failed: {err}"));
+                }
+                if details.is_empty() {
+                    Ok(format!(
+                        "Deleted {} [{}] \"{}\" by {}",
+                        outcome.card.id, outcome.card.status, outcome.card.title, actor
+                    ))
+                } else {
+                    Ok(format!(
+                        "Deleted {} [{}] \"{}\" by {} ({})",
+                        outcome.card.id,
+                        outcome.card.status,
+                        outcome.card.title,
+                        actor,
+                        details.join(", ")
+                    ))
+                }
             }
         }
 

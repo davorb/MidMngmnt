@@ -1147,6 +1147,29 @@ pub struct ApproveOutcome {
     pub session_close_error: Option<String>,
 }
 
+/// Outcome of permanently deleting a `TODO` or `IN_PROGRESS` card, including stopped agent
+/// sessions and cleaned-up git worktree, branch, prompt, and log artifacts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeleteOutcome {
+    pub card: Card,
+    pub closed_session_ids: Vec<String>,
+    pub session_close_errors: Vec<String>,
+    pub worktree_removed: bool,
+    pub worktree_cleanup_error: Option<String>,
+    pub branch_deleted: bool,
+    pub branch_delete_error: Option<String>,
+    pub removed_files: Vec<PathBuf>,
+}
+
+impl DeleteOutcome {
+    /// Returns `true` if any post-delete cleanup step reported a non-fatal warning.
+    pub fn has_warnings(&self) -> bool {
+        !self.session_close_errors.is_empty()
+            || self.worktree_cleanup_error.is_some()
+            || self.branch_delete_error.is_some()
+    }
+}
+
 /// Outcome of dispatching or context-preservingly resuming a card.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DispatchOutcome {
@@ -1309,7 +1332,7 @@ fn enforce_guardrail_trip(
     let sys = ActorKind::system("guardrail");
     match service.trip_guardrail_at(card_id, &sys, trip, now) {
         Ok(_) => {}
-        Err(KanbanError::InvalidTransition { .. }) => return Ok(false),
+        Err(KanbanError::InvalidTransition { .. } | KanbanError::NotFound(_)) => return Ok(false),
         Err(e) => return Err(e),
     }
 
@@ -1973,6 +1996,78 @@ impl FactoryDispatcher {
         }
     }
 
+    /// **Mandatory human-only** permanent deletion of a `TODO` or `IN_PROGRESS` card:
+    /// 1. Atomically deletes the card (and cascaded `card_events`) from SQLite and densifies
+    ///    remaining column `sort_order` so no concurrent reconcile/monitor/heartbeat can revive it.
+    /// 2. Terminates any active primary agent session (`herdr_session_id`) and/or automated QA
+    ///    reviewer session (`reviewer_session_id`) before touching the worktree.
+    /// 3. Removes the card's git worktree, deletes its `factory/<card_id>` branch, and removes
+    ///    per-card prompt and log files.
+    ///
+    /// Cleanup failures after the database row has been deleted are recorded in `DeleteOutcome`
+    /// warnings rather than failing the already-committed deletion.
+    pub fn delete_card(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+    ) -> Result<DeleteOutcome, KanbanError> {
+        let deleted = self.service.store().delete_card(card_id, actor)?;
+
+        if let Ok(mut idle) = self.idle_since.lock() {
+            idle.remove(&deleted.id);
+        }
+        if let Ok(mut auto) = self.auto_blocked.lock() {
+            auto.remove(&deleted.id);
+        }
+
+        // Stop active agent sessions (primary + optional pre-human QA reviewer) before removing worktree.
+        let mut session_ids: Vec<String> = Vec::new();
+        for sid_opt in [
+            deleted.herdr_session_id.as_deref(),
+            deleted.reviewer_session_id.as_deref(),
+        ] {
+            if let Some(sid) = sid_opt.map(str::trim).filter(|s| !s.is_empty())
+                && !session_ids.iter().any(|existing| existing == sid)
+            {
+                session_ids.push(sid.to_string());
+            }
+        }
+
+        let mut closed_session_ids = Vec::new();
+        let mut session_close_errors = Vec::new();
+        for sid in session_ids {
+            match self.launcher.terminate_for_card(&sid, &deleted.id, false) {
+                Ok(true) => closed_session_ids.push(sid),
+                Ok(false) => {
+                    // Session address already belonged to a different card; leave untouched.
+                }
+                Err(e) => {
+                    let msg = format!("{sid}: {e}");
+                    tracing::warn!(
+                        "card {} deleted, but failed stopping session '{}': {}",
+                        deleted.id,
+                        sid,
+                        e
+                    );
+                    session_close_errors.push(msg);
+                }
+            }
+        }
+
+        let cleanup = self.service.cleanup_deleted_card_artifacts(&deleted);
+
+        Ok(DeleteOutcome {
+            card: deleted,
+            closed_session_ids,
+            session_close_errors,
+            worktree_removed: cleanup.worktree_removed,
+            worktree_cleanup_error: cleanup.worktree_cleanup_error,
+            branch_deleted: cleanup.branch_deleted,
+            branch_delete_error: cleanup.branch_delete_error,
+            removed_files: cleanup.removed_files,
+        })
+    }
+
     /// **Mandatory human-only** approval (`IN_REVIEW -> DONE`):
     /// 1. Merges the card's worktree branch into `base_branch` (committing any uncommitted
     ///    worktree changes first). If merging fails (e.g. conflict), the card remains in
@@ -2281,6 +2376,7 @@ impl FactoryDispatcher {
                             .tick_card_telemetry_at(&card.id, tel_state, now)
                         {
                             Ok(u) => u,
+                            Err(KanbanError::NotFound(_)) => continue,
                             Err(e) => {
                                 tracing::warn!(
                                     "reconcile_active_sessions telemetry tick failed for {}: {}",
@@ -2358,9 +2454,10 @@ impl FactoryDispatcher {
                                 }
                                 Err(
                                     KanbanError::InvalidTransition { .. }
-                                    | KanbanError::LeaseConflict { .. },
+                                    | KanbanError::LeaseConflict { .. }
+                                    | KanbanError::NotFound(_),
                                 ) => {
-                                    // Card transitioned concurrently (e.g. submitted for review).
+                                    // Card transitioned or was deleted concurrently.
                                     continue;
                                 }
                                 Err(e) => {
@@ -2477,8 +2574,12 @@ impl FactoryDispatcher {
                     if let Ok(mut auto) = self.auto_blocked.lock() {
                         auto.remove(&card.id);
                     }
-                    // Re-read card in case the process transitioned out of IN_PROGRESS right before exit.
-                    let latest = self.service.get_card(&card.id)?;
+                    // Re-read card in case the process transitioned out of IN_PROGRESS or was deleted right before exit.
+                    let latest = match self.service.get_card(&card.id) {
+                        Ok(c) => c,
+                        Err(KanbanError::NotFound(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if is_reviewer {
                         if latest.status == CardStatus::InProgress
                             && latest.review_stage == ReviewStage::AutoReviewing
@@ -2527,7 +2628,11 @@ impl FactoryDispatcher {
                     if let Ok(mut auto) = self.auto_blocked.lock() {
                         auto.remove(&card.id);
                     }
-                    let latest = self.service.get_card(&card.id)?;
+                    let latest = match self.service.get_card(&card.id) {
+                        Ok(c) => c,
+                        Err(KanbanError::NotFound(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if is_reviewer {
                         if latest.status == CardStatus::InProgress
                             && latest.review_stage == ReviewStage::AutoReviewing
@@ -2748,7 +2853,11 @@ fn monitor_loop(
     let sys = ActorKind::system("dispatcher");
 
     while !stop.load(Ordering::Relaxed) {
-        let card = service.get_card(card_id)?;
+        let card = match service.get_card(card_id) {
+            Ok(c) => c,
+            Err(KanbanError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         if card.status != CardStatus::InProgress || card.lease_owner.as_deref() != Some(owner) {
             return Ok(());
         }
@@ -2858,8 +2967,12 @@ fn monitor_loop(
                 }
             }
             SessionState::Exited { code } => {
-                // Re-read card state in case the process transitioned the card right before exiting.
-                let latest = service.get_card(card_id)?;
+                // Re-read card state in case the process transitioned or deleted the card right before exiting.
+                let latest = match service.get_card(card_id) {
+                    Ok(c) => c,
+                    Err(KanbanError::NotFound(_)) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
                 if latest.status == CardStatus::InProgress {
                     let reason = match code {
                         Some(0) => {
@@ -2875,7 +2988,11 @@ fn monitor_loop(
                 return Ok(());
             }
             SessionState::NotFound => {
-                let latest = service.get_card(card_id)?;
+                let latest = match service.get_card(card_id) {
+                    Ok(c) => c,
+                    Err(KanbanError::NotFound(_)) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
                 if latest.status == CardStatus::InProgress {
                     let _ = service.record_failure(
                         card_id,
@@ -3000,6 +3117,30 @@ fn terminate_external_direct_session(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        for _ in 0..25 {
+            if !linux_pid_is_alive_non_zombie(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Escalate to SIGKILL if the process ignored SIGTERM and still belongs to this card.
+        if linux_pid_is_alive_non_zombie(pid)
+            && linux_pid_card_id(pid).is_some_and(|cid| {
+                expected_card_id.is_none_or(|expected| cid == expected)
+            })
+        {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            for _ in 0..10 {
+                if !linux_pid_is_alive_non_zombie(pid) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         true
     }
     #[cfg(not(target_os = "linux"))]

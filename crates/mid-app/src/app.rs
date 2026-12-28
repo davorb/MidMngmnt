@@ -1996,14 +1996,23 @@ impl MidMngmntCore {
     }
 
     fn kanban_delete_card(&mut self, card_id: &str) {
-        let Some(svc) = self.kanban_service.clone() else {
-            self.kanban_status_feedback("Kanban DB unavailable", true);
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
         let actor = Self::default_human_actor();
         self.kanban_ui.confirm_delete_card_id = None;
-        match svc.delete_card(card_id, &actor) {
-            Ok(deleted) => {
+        match disp.delete_card(card_id, &actor) {
+            Ok(outcome) => {
+                for sid in &outcome.closed_session_ids {
+                    self.clear_closed_session_selection(sid);
+                }
+                if let Some(sid) = outcome.card.herdr_session_id.as_deref() {
+                    self.clear_closed_session_selection(sid);
+                }
+                if let Some(rsid) = outcome.card.reviewer_session_id.as_deref() {
+                    self.clear_closed_session_selection(rsid);
+                }
                 if self.kanban_ui.selected_card_id.as_deref() == Some(card_id) {
                     self.kanban_ui.selected_card_id = None;
                     self.kanban_selected_events.clear();
@@ -2014,10 +2023,42 @@ impl MidMngmntCore {
                     self.kanban_ui.review_expanded_verify_step = None;
                 }
                 self.refresh_kanban_now();
-                self.kanban_status_feedback(
-                    format!("DELETED CARD {} \"{}\"", deleted.id, deleted.title),
-                    false,
-                );
+                let mut details = Vec::new();
+                if !outcome.closed_session_ids.is_empty() {
+                    details.push(format!(
+                        "stopped session {}",
+                        outcome.closed_session_ids.join(", ")
+                    ));
+                }
+                if outcome.worktree_removed {
+                    details.push("removed worktree".to_string());
+                }
+                if outcome.branch_deleted {
+                    details.push("deleted branch".to_string());
+                }
+                if !outcome.session_close_errors.is_empty() {
+                    details.push(format!(
+                        "session stop warning: {}",
+                        outcome.session_close_errors.join("; ")
+                    ));
+                }
+                if let Some(err) = &outcome.worktree_cleanup_error {
+                    details.push(format!("worktree cleanup warning: {err}"));
+                }
+                if let Some(err) = &outcome.branch_delete_error {
+                    details.push(format!("branch delete warning: {err}"));
+                }
+                let banner = if details.is_empty() {
+                    format!("DELETED CARD {} \"{}\"", outcome.card.id, outcome.card.title)
+                } else {
+                    format!(
+                        "DELETED CARD {} \"{}\" — {}",
+                        outcome.card.id,
+                        outcome.card.title,
+                        details.join(", ")
+                    )
+                };
+                self.kanban_status_feedback(banner, outcome.has_warnings());
             }
             Err(e) => {
                 self.refresh_kanban_now();
@@ -3676,10 +3717,13 @@ impl MidMngmntCore {
             {
                 if let Some(sel_id) = self.kanban_ui.selected_card_id.as_deref()
                     && let Some(snap) = self.kanban_snapshot.as_ref()
-                    && snap
-                        .cards
-                        .iter()
-                        .any(|c| c.id == sel_id && c.status == mid_kanban::CardStatus::Todo)
+                    && snap.cards.iter().any(|c| {
+                        c.id == sel_id
+                            && matches!(
+                                c.status,
+                                mid_kanban::CardStatus::Todo | mid_kanban::CardStatus::InProgress
+                            )
+                    })
                 {
                     self.kanban_ui.confirm_delete_card_id = Some(sel_id.to_string());
                 }
@@ -7000,64 +7044,122 @@ mod tests {
     }
 
     #[test]
-    fn kanban_todo_card_delete_button_modal_shortcuts_and_state_cleanup() {
-        let tmp_state = std::env::temp_dir().join(format!(
+    fn kanban_todo_and_in_progress_card_delete_button_modal_shortcuts_and_cleanup() {
+        let tmp_root = std::env::temp_dir().join(format!(
             "mid-app-kanban-delete-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        let tmp_state = tmp_root.join("state");
+        let tmp_repo = tmp_root.join("repo");
+        std::fs::create_dir_all(&tmp_repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tmp_repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test User"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(tmp_repo.join("README.md"), "# test\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "initial"]);
+
         let mut cfg = test_mock_cfg(false, false, false);
         cfg.kanban_state_dir = Some(tmp_state.clone());
         let mut core = MidMngmntCore::new(cfg);
         core.allow_kanban_auto_dispatch = false;
 
-        let svc = core.kanban_service.clone().unwrap();
+        // Wire a deterministic direct-launcher dispatcher with a sleeper harness so the test
+        // verifies live process termination + worktree/branch cleanup in mid-app.
+        let mut fcfg = FactoryConfig::for_dir(tmp_state.clone(), "ui-delete-host");
+        fcfg.max_wip = 4;
+        fcfg.harnesses.insert(
+            "sleeper".to_string(),
+            mid_kanban::HarnessConfig {
+                name: "sleeper".to_string(),
+                executable: "sh".to_string(),
+                args_template: vec!["-c".into(), "exec sleep 30".into()],
+                prompt_delivery: mid_kanban::PromptDelivery::StdinFile,
+                resume_flag: None,
+                cooldown_secs: 0,
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let svc = Arc::new(
+            BoardService::with_probe(
+                fcfg,
+                Arc::new(mid_kanban::StaticResourceProbe::healthy()),
+            )
+            .unwrap(),
+        );
+        let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
+        let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
+        core.kanban_service = Some(Arc::clone(&svc));
+        core.kanban_dispatcher = Some(Arc::clone(&disp));
+
         let human = ActorKind::human("davor");
         let agent = ActorKind::agent("worker-ui-del");
 
-        let mut req1 = NewCardRequest::new("Delete Me First", "spec 1", "/tmp");
+        let mut req1 = NewCardRequest::new("Delete Me First", "spec 1", tmp_repo.to_string_lossy());
         req1.use_worktree = Some(false);
         let c1 = svc.create_card(req1, &human).unwrap();
 
-        let mut req2 = NewCardRequest::new("Keep Me Second", "spec 2", "/tmp");
+        let mut req2 = NewCardRequest::new("Keep Me Second", "spec 2", tmp_repo.to_string_lossy());
         req2.use_worktree = Some(false);
         let c2 = svc.create_card(req2, &human).unwrap();
 
-        let mut req3 = NewCardRequest::new("Active In Progress", "spec 3", "/tmp");
-        req3.use_worktree = Some(false);
+        let mut req3 = NewCardRequest::new("Active In Progress", "spec 3", tmp_repo.to_string_lossy());
+        req3.use_worktree = Some(true);
+        req3.harness = Some("sleeper".to_string());
         let c3 = svc.create_card(req3, &human).unwrap();
-        svc.claim_card(&c3.id, "worker-ui-del", &agent).unwrap();
+        let d3 = disp.dispatch_card(&c3.id, "worker-ui-del").unwrap();
+        let c3_sid = d3.session.herdr_session_id.clone().unwrap();
+        let c3_wt = d3.workdir.clone();
+        let c3_branch = d3.card.branch_name.clone().unwrap();
+
+        let mut req4 = NewCardRequest::new("Protected In Review", "spec 4", tmp_repo.to_string_lossy());
+        req4.use_worktree = Some(false);
+        let c4 = svc.create_card(req4, &human).unwrap();
+        svc.claim_card(&c4.id, "worker-ui-rev", &agent).unwrap();
+        svc.submit_review(&c4.id, &agent, "ready for review", None)
+            .unwrap();
 
         core.open_kanban_board(false);
         step_ui(&mut core);
         step_ui(&mut core);
 
-        // Quick-delete [×] buttons appear ONLY for TODO cards, never for IN_PROGRESS cards.
+        // Quick-delete [×] buttons appear for TODO AND IN_PROGRESS cards, never for IN_REVIEW cards.
         assert!(core.kanban_ui.last_delete_btn_rects.contains_key(&c1.id));
         assert!(core.kanban_ui.last_delete_btn_rects.contains_key(&c2.id));
-        assert!(!core.kanban_ui.last_delete_btn_rects.contains_key(&c3.id));
+        assert!(core.kanban_ui.last_delete_btn_rects.contains_key(&c3.id));
+        assert!(!core.kanban_ui.last_delete_btn_rects.contains_key(&c4.id));
 
-        // 1. Clicking the [×] button on a TODO card opens the delete confirmation modal
+        // 1. Clicking the [×] button on an IN_PROGRESS card opens the delete confirmation modal
         //    without starting a drag or immediately deleting the card.
-        let del_pos = core.kanban_ui.last_delete_btn_rects[&c1.id].center();
-        click_at(&mut core, del_pos);
+        let del_pos_c3 = core.kanban_ui.last_delete_btn_rects[&c3.id].center();
+        click_at(&mut core, del_pos_c3);
         assert_eq!(
             core.kanban_ui.confirm_delete_card_id.as_deref(),
-            Some(c1.id.as_str())
+            Some(c3.id.as_str())
         );
         assert!(core.kanban_ui.active_drag.is_none());
-        assert!(svc.get_card(&c1.id).is_ok());
+        assert!(svc.get_card(&c3.id).is_ok());
 
         // 2. Pressing Escape closes the delete confirmation modal without closing the board.
         core.handle_shortcut_key(KeyCode::Escape);
         assert!(core.kanban_ui.confirm_delete_card_id.is_none());
         assert!(core.kanban_open);
-        assert!(svc.get_card(&c1.id).is_ok());
+        assert!(svc.get_card(&c3.id).is_ok());
 
-        // 3. Pressing Delete key with a TODO card selected opens the confirmation modal,
-        //    whereas pressing Delete with an IN_PROGRESS card selected does nothing.
+        // 3. Pressing Delete key opens the confirmation modal for TODO and IN_PROGRESS cards,
+        //    whereas pressing Delete with an IN_REVIEW card selected does nothing.
         core.kanban_ui.selected_card_id = Some(c1.id.clone());
         step_ui(&mut core);
         core.handle_shortcut_key(KeyCode::Delete);
@@ -7070,10 +7172,18 @@ mod tests {
         core.kanban_ui.selected_card_id = Some(c3.id.clone());
         step_ui(&mut core);
         core.handle_shortcut_key(KeyCode::Delete);
+        assert_eq!(
+            core.kanban_ui.confirm_delete_card_id.as_deref(),
+            Some(c3.id.as_str())
+        );
+
+        core.kanban_ui.confirm_delete_card_id = None;
+        core.kanban_ui.selected_card_id = Some(c4.id.clone());
+        step_ui(&mut core);
+        core.handle_shortcut_key(KeyCode::Delete);
         assert!(core.kanban_ui.confirm_delete_card_id.is_none());
 
-        // 4. Confirming deletion via HudAction removes the TODO card, densifies remaining TODO
-        //    sort_order, and clears stale selection/events state.
+        // 4. Confirming deletion of the TODO card removes it, densifies sort_order, and clears selection.
         core.kanban_ui.selected_card_id = Some(c1.id.clone());
         core.refresh_selected_kanban_events();
         assert!(!core.kanban_selected_events.is_empty());
@@ -7107,9 +7217,51 @@ mod tests {
         assert_eq!(todo_after[0].id, c2.id);
         assert_eq!(todo_after[0].sort_order, 0);
 
-        // 5. Attempting HudAction::KanbanDeleteCard on an IN_PROGRESS card is refused safely.
+        // 5. Confirming deletion of the IN_PROGRESS card stops its live agent session, cleans up
+        //    its worktree & branch, clears any matching selected_agent_id, and removes it from DB.
+        assert!(launcher.session_state(&c3_sid).unwrap().is_live());
+        assert!(c3_wt.exists());
+        core.kanban_ui.selected_card_id = Some(c3.id.clone());
+        core.selected_agent_id = Some(c3_sid.clone());
+        core.refresh_selected_kanban_events();
+
         core.handle_hud_actions(vec![HudAction::KanbanDeleteCard(c3.id.clone())]);
-        assert_eq!(svc.get_card(&c3.id).unwrap().status, CardStatus::InProgress);
+        assert!(matches!(
+            svc.get_card(&c3.id),
+            Err(mid_kanban::KanbanError::NotFound(_))
+        ));
+        assert!(!launcher.session_state(&c3_sid).unwrap().is_live());
+        assert!(!c3_wt.exists(), "IN_PROGRESS worktree should be cleaned up");
+        assert!(
+            core.selected_agent_id.is_none(),
+            "stale selected_agent_id for stopped session should be cleared"
+        );
+        assert!(
+            core.kanban_ui.last_status_banner.as_deref().is_some_and(|s| {
+                s.contains("DELETED CARD")
+                    && s.contains("stopped session")
+                    && s.contains("removed worktree")
+            }),
+            "expected IN_PROGRESS deletion summary banner, got {:?}",
+            core.kanban_ui.last_status_banner
+        );
+        let branch_exists = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&tmp_repo)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{c3_branch}"),
+            ])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!branch_exists, "factory branch {c3_branch} should be deleted");
+
+        // 6. Attempting HudAction::KanbanDeleteCard on an IN_REVIEW card is refused safely.
+        core.handle_hud_actions(vec![HudAction::KanbanDeleteCard(c4.id.clone())]);
+        assert_eq!(svc.get_card(&c4.id).unwrap().status, CardStatus::InReview);
         assert!(
             core.kanban_ui
                 .last_status_banner
@@ -7119,6 +7271,6 @@ mod tests {
             core.kanban_ui.last_status_banner
         );
 
-        let _ = std::fs::remove_dir_all(&tmp_state);
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
