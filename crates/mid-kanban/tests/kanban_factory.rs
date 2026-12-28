@@ -2040,3 +2040,95 @@ fn herdr_terminal_classification_and_monitor_auto_block_unblock() {
 
     handle.stop();
 }
+
+#[test]
+fn auto_dispatch_setting_persists_across_reopens_and_cli_commands() {
+    let tmp = TempDir::new("auto-dispatch-setting");
+    let cfg = test_config(tmp.path());
+
+    // Defaults to false on a fresh board.
+    let svc = BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy()))
+        .unwrap();
+    assert!(!svc.auto_dispatch().unwrap());
+    assert!(!svc.snapshot(10).unwrap().auto_dispatch);
+
+    // Enabling persists across reopening a new SQLite connection.
+    assert!(svc.set_auto_dispatch(true).unwrap());
+    assert!(svc.auto_dispatch().unwrap());
+    assert!(svc.snapshot(10).unwrap().auto_dispatch);
+    drop(svc);
+
+    let reopened = BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy()))
+        .unwrap();
+    assert!(reopened.auto_dispatch().unwrap());
+    assert!(reopened.snapshot(10).unwrap().auto_dispatch);
+    drop(reopened);
+
+    // CLI inspection, toggling, and status integration.
+    let state_str = cfg.state_dir.to_string_lossy().to_string();
+    let status_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "status",
+    ])
+    .unwrap();
+    assert!(status_out.contains("AUTO-DISPATCH=ON"));
+
+    let status_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "status",
+        "--json",
+    ])
+    .unwrap();
+    let parsed_snap: BoardSnapshot = serde_json::from_str(&status_json).unwrap();
+    assert!(parsed_snap.auto_dispatch);
+
+    let off_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-dispatch",
+        "off",
+        "--json",
+    ])
+    .unwrap();
+    let off_val: serde_json::Value = serde_json::from_str(&off_out).unwrap();
+    assert_eq!(off_val["auto_dispatch"], serde_json::json!(false));
+
+    let query_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-dispatch",
+    ])
+    .unwrap();
+    assert_eq!(query_out, "Auto-dispatch: OFF");
+
+    // Invalid state value is cleanly rejected.
+    let invalid = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-dispatch",
+        "maybe",
+    ]);
+    assert!(invalid.is_err());
+}

@@ -234,6 +234,14 @@ pub enum BoardCommand {
         #[arg(long)]
         json: bool,
     },
+
+    /// Inspect or toggle automatic dispatching of eligible TODO cards (`on` | `off`).
+    AutoDispatch {
+        /// Optional target state (`on`/`true` or `off`/`false`); omit to display current setting.
+        state: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Parse an iterator of CLI args (like `["mid-factory", "board", "status", "--json"]`) and execute.
@@ -616,11 +624,12 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     _ => "n/a".to_string(),
                 };
                 Ok(format!(
-                    "Host: {} | DB: {}\nWIP: {}/{} | TODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
+                    "Host: {} | DB: {}\nWIP: {}/{} | AUTO-DISPATCH={} | TODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
                     snap.host_id,
                     snap.db_path.display(),
                     snap.summary.in_progress,
                     snap.max_wip,
+                    if snap.auto_dispatch { "ON" } else { "OFF" },
                     snap.summary.todo,
                     snap.summary.in_progress,
                     snap.summary.in_review,
@@ -680,6 +689,34 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                 Ok(format!("Removed worktree for {card_id}."))
             } else {
                 Ok(format!("No active worktree to remove for {card_id}."))
+            }
+        }
+
+        BoardCommand::AutoDispatch { state, json } => {
+            let enabled = match state.as_deref() {
+                Some(raw) => {
+                    let parsed = match raw.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" | "yes" | "enable" | "enabled" => true,
+                        "off" | "false" | "0" | "no" | "disable" | "disabled" => false,
+                        other => {
+                            anyhow::bail!(
+                                "invalid auto-dispatch state '{other}'; expected 'on' or 'off'"
+                            );
+                        }
+                    };
+                    service.set_auto_dispatch(parsed)?
+                }
+                None => service.auto_dispatch()?,
+            };
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "auto_dispatch": enabled,
+                }))?)
+            } else {
+                Ok(format!(
+                    "Auto-dispatch: {}",
+                    if enabled { "ON" } else { "OFF" }
+                ))
             }
         }
     }

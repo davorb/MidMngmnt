@@ -59,6 +59,7 @@ pub enum HudAction {
     KanbanCreateCard(NewCardRequest),
     KanbanDispatchNext,
     KanbanDispatchCard(String),
+    KanbanSetAutoDispatch(bool),
     KanbanClaimCard(String),
     KanbanApproveCard {
         card_id: String,
@@ -420,6 +421,7 @@ fn draw_kanban_world_label(ctx: &Context, state: &HudState<'_>, actions: &mut Ve
     let done = summary.map(|s| s.done).unwrap_or(0);
     let blocked = summary.map(|s| s.blocked).unwrap_or(0);
     let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
+    let auto_dispatch = state.kanban_snapshot.is_some_and(|s| s.auto_dispatch);
     let alert = attn > 0 || blocked > 0;
 
     let border_col = if alert {
@@ -512,6 +514,14 @@ fn draw_kanban_world_label(ctx: &Context, state: &HudState<'_>, actions: &mut Ve
                                         .font(FontId::monospace(9.5))
                                         .strong()
                                         .color(COL_BLOCKED),
+                                );
+                            }
+                            if auto_dispatch {
+                                ui.label(
+                                    RichText::new("AUTO")
+                                        .font(FontId::monospace(9.5))
+                                        .strong()
+                                        .color(COL_PHOSPHOR),
                                 );
                             }
                         });
@@ -1173,6 +1183,28 @@ fn draw_top_right_action_menu(
                         }
                         if menu_row(ui, "[DISPATCH NEXT]", COL_IDLE) {
                             actions.push(HudAction::KanbanDispatchNext);
+                        }
+                        if let Some(snap) = state.kanban_snapshot {
+                            let mut auto_dispatch = snap.auto_dispatch;
+                            let lbl_col = if auto_dispatch {
+                                COL_PHOSPHOR
+                            } else {
+                                TEXT_MUTED
+                            };
+                            let resp = ui
+                                .checkbox(
+                                    &mut auto_dispatch,
+                                    RichText::new("AUTO-DISPATCH")
+                                        .font(FontId::monospace(11.0))
+                                        .strong()
+                                        .color(lbl_col),
+                                )
+                                .on_hover_text(
+                                    "Automatically dispatch eligible TODO cards when WIP slots and host resources allow",
+                                );
+                            if resp.changed() {
+                                actions.push(HudAction::KanbanSetAutoDispatch(auto_dispatch));
+                            }
                         }
                         if menu_row(ui, "[SWEEP]", COL_WORKING) {
                             actions.push(HudAction::KanbanSweep);
