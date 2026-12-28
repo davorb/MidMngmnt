@@ -15,9 +15,9 @@ use crate::renderer::egui_wgpu::EguiWgpuRenderer;
 pub use crate::renderer::mesh::{CfoOfficeVisual, KanbanBoardVisual};
 use crate::renderer::mesh::{
     MeshBuilder, Vertex3D, build_decal_mesh_full, build_dynamic_mesh_full,
-    build_static_office_mesh,
+    build_room_banners_mesh, build_static_office_mesh,
 };
-use crate::renderer::textures::build_office_atlas;
+use crate::renderer::textures::{build_office_atlas, build_room_banner_atlas};
 
 const MAX_LIGHTS: usize = 16;
 
@@ -59,6 +59,8 @@ pub struct OfficeRenderer {
     depth_view: wgpu::TextureView,
     opaque_pipeline: wgpu::RenderPipeline,
     decal_pipeline: wgpu::RenderPipeline,
+    scene_bgl: wgpu::BindGroupLayout,
+    atlas_sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     scene_bg: wgpu::BindGroup,
 
@@ -66,6 +68,11 @@ pub struct OfficeRenderer {
     static_vb: wgpu::Buffer,
     static_ib: wgpu::Buffer,
     static_index_count: u32,
+
+    banner_bg: wgpu::BindGroup,
+    banner_vb: wgpu::Buffer,
+    banner_ib: wgpu::Buffer,
+    banner_index_count: u32,
 
     dynamic_mesh: MeshBuilder,
     dynamic_vb: wgpu::Buffer,
@@ -292,6 +299,14 @@ impl OfficeRenderer {
         });
 
         let (static_vb, static_ib, static_index_count) = upload_static_mesh(&device, layout);
+        let (banner_bg, banner_vb, banner_ib, banner_index_count) = upload_room_banners(
+            &device,
+            &queue,
+            &scene_bgl,
+            &uniform_buf,
+            &atlas_sampler,
+            layout,
+        );
 
         let dynamic_vb_cap = 16_384;
         let dynamic_ib_cap = 32_768;
@@ -335,12 +350,18 @@ impl OfficeRenderer {
             depth_view,
             opaque_pipeline,
             decal_pipeline,
+            scene_bgl,
+            atlas_sampler,
             uniform_buf,
             scene_bg,
             layout_signature: layout.layout_signature(),
             static_vb,
             static_ib,
             static_index_count,
+            banner_bg,
+            banner_vb,
+            banner_ib,
+            banner_index_count,
             dynamic_mesh: MeshBuilder::default(),
             dynamic_vb,
             dynamic_ib,
@@ -378,13 +399,25 @@ impl OfficeRenderer {
         self.layout_signature
     }
 
-    /// Rebuild static office shell, cubicle partitions, furniture, and dynamic fluorescent lights
-    /// whenever the active host pods or pod sizes change.
+    /// Rebuild static office shell, cubicle partitions, furniture, per-room slogan banners,
+    /// and dynamic fluorescent lights whenever the active host pods or pod sizes change.
     pub fn rebuild_static_mesh(&mut self, layout: &OfficeLayout) {
         let (vb, ib, count) = upload_static_mesh(&self.device, layout);
         self.static_vb = vb;
         self.static_ib = ib;
         self.static_index_count = count;
+        let (banner_bg, banner_vb, banner_ib, banner_count) = upload_room_banners(
+            &self.device,
+            &self.queue,
+            &self.scene_bgl,
+            &self.uniform_buf,
+            &self.atlas_sampler,
+            layout,
+        );
+        self.banner_bg = banner_bg;
+        self.banner_vb = banner_vb;
+        self.banner_ib = banner_ib;
+        self.banner_index_count = banner_count;
         self.lights = pack_lights(layout);
         self.layout_signature = layout.layout_signature();
     }
@@ -560,6 +593,13 @@ impl OfficeRenderer {
                 pass.draw_indexed(0..self.dynamic_mesh.indices.len() as u32, 0, 0..1);
             }
 
+            if self.banner_index_count > 0 {
+                pass.set_bind_group(0, &self.banner_bg, &[]);
+                pass.set_vertex_buffer(0, self.banner_vb.slice(..));
+                pass.set_index_buffer(self.banner_ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.banner_index_count, 0, 0..1);
+            }
+
             // Pass B: Translucent floor decals (alpha blending, depth write disabled).
             if !self.decal_mesh.indices.is_empty() {
                 pass.set_pipeline(&self.decal_pipeline);
@@ -725,6 +765,80 @@ fn upload_static_mesh(
         usage: wgpu::BufferUsages::INDEX,
     });
     (vb, ib, static_mesh.indices.len() as u32)
+}
+
+fn upload_room_banners(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene_bgl: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    atlas_sampler: &wgpu::Sampler,
+    layout: &OfficeLayout,
+) -> (wgpu::BindGroup, wgpu::Buffer, wgpu::Buffer, u32) {
+    let slogans: Vec<&str> = layout.host_pods.iter().map(|p| p.slogan).collect();
+    let (banner_img, banner_uvs) = build_room_banner_atlas(&slogans);
+    let tex_size = wgpu::Extent3d {
+        width: banner_img.width(),
+        height: banner_img.height(),
+        depth_or_array_layers: 1,
+    };
+    let banner_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("room_banner_atlas"),
+        size: tex_size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &banner_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        banner_img.as_raw(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * banner_img.width()),
+            rows_per_image: Some(banner_img.height()),
+        },
+        tex_size,
+    );
+    let banner_view = banner_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let banner_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("room_banner_bg"),
+        layout: scene_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&banner_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(atlas_sampler),
+            },
+        ],
+    });
+
+    let banner_mesh = build_room_banners_mesh(layout, &banner_uvs);
+    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("room_banners_vb"),
+        contents: bytemuck::cast_slice(&banner_mesh.vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("room_banners_ib"),
+        contents: bytemuck::cast_slice(&banner_mesh.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    (banner_bg, vb, ib, banner_mesh.indices.len() as u32)
 }
 
 #[allow(clippy::too_many_arguments)]

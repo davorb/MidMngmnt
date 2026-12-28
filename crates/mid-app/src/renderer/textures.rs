@@ -4,6 +4,10 @@ use image::{Rgba, RgbaImage};
 pub const ATLAS_SIZE: u32 = 512;
 pub const CELL_PX: u32 = 64;
 
+/// Individual procedural room-slogan banner pixel dimensions (matching the original 512x64 sign).
+pub const BANNER_TEX_W: u32 = ATLAS_SIZE;
+pub const BANNER_TEX_H: u32 = CELL_PX;
+
 /// UV rectangle `[u0, v0, u1, v1]` inside the procedural texture atlas.
 #[derive(Debug, Clone, Copy)]
 pub struct AtlasUv {
@@ -67,7 +71,6 @@ pub mod tiles {
 
     // Wide signage banners:
     pub const CFO_SIGN: AtlasUv = AtlasUv::span(4, 3, 4, 1);
-    pub const WALL_BANNER: AtlasUv = AtlasUv::span(0, 4, 8, 1);
     pub const BREAK_SIGN: AtlasUv = AtlasUv::span(0, 5, 4, 1);
     pub const COFFEE_SIGN: AtlasUv = AtlasUv::span(4, 5, 4, 1);
 
@@ -696,10 +699,82 @@ fn paint_walk_reticle(img: &mut RgbaImage, col: u32, row: u32) {
     }
 }
 
+/// Build a dedicated procedural pixel-art banner atlas containing one crisp institutional
+/// wall sign per host room slogan, plus each banner's inset UV rectangle.
+pub fn build_room_banner_atlas(slogans: &[&str]) -> (RgbaImage, Vec<AtlasUv>) {
+    let count = slogans.len().max(1);
+    let max_rows_per_col = 32usize;
+    let cols = count.div_ceil(max_rows_per_col).max(1) as u32;
+    let rows = count.min(max_rows_per_col).max(1) as u32;
+    let tex_w = cols * BANNER_TEX_W;
+    let tex_h = rows * BANNER_TEX_H;
+
+    let mut img = RgbaImage::from_pixel(tex_w, tex_h, Rgba([234, 231, 220, 255]));
+    let mut uvs = Vec::with_capacity(slogans.len());
+
+    if slogans.is_empty() {
+        paint_slogan_banner(&mut img, 0, 0, "THE WORK IS IMPORTANT");
+        return (img, uvs);
+    }
+
+    let pad_u = 0.5 / tex_w as f32;
+    let pad_v = 0.5 / tex_h as f32;
+    for (i, &slogan) in slogans.iter().enumerate() {
+        let col = (i / rows as usize) as u32;
+        let row = (i % rows as usize) as u32;
+        let ox = col * BANNER_TEX_W;
+        let oy = row * BANNER_TEX_H;
+        paint_slogan_banner(&mut img, ox, oy, slogan);
+        uvs.push(AtlasUv {
+            u0: ox as f32 / tex_w as f32 + pad_u,
+            v0: oy as f32 / tex_h as f32 + pad_v,
+            u1: (ox + BANNER_TEX_W) as f32 / tex_w as f32 - pad_u,
+            v1: (oy + BANNER_TEX_H) as f32 / tex_h as f32 - pad_v,
+        });
+    }
+
+    (img, uvs)
+}
+
 fn paint_work_is_important_banner(img: &mut RgbaImage, col: u32, row: u32) {
     let (ox, oy) = cell_origin(col, row);
-    let w = ATLAS_SIZE;
-    let h = CELL_PX;
+    paint_slogan_banner(img, ox, oy, "THE WORK IS IMPORTANT");
+}
+
+fn text_pixel_width(text: &str, scale: u32) -> u32 {
+    let len = text.chars().count() as u32;
+    if len == 0 {
+        0
+    } else {
+        len * 6 * scale - scale
+    }
+}
+
+/// Split a long slogan into two visually balanced uppercase lines at a word boundary.
+fn split_two_balanced_lines(text: &str) -> (String, String) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= 1 {
+        return (text.trim().to_string(), String::new());
+    }
+    let mut best_split = 1usize;
+    let mut best_score = (usize::MAX, usize::MAX);
+    for split in 1..words.len() {
+        let l1: usize = words[..split].iter().map(|w| w.len()).sum::<usize>() + (split - 1);
+        let l2: usize =
+            words[split..].iter().map(|w| w.len()).sum::<usize>() + (words.len() - split - 1);
+        let score = (l1.max(l2), l1.abs_diff(l2));
+        if score < best_score {
+            best_score = score;
+            best_split = split;
+        }
+    }
+    (words[..best_split].join(" "), words[best_split..].join(" "))
+}
+
+/// Paint one 512x64 framed institutional wall banner with crisp centered 1-line or 2-line lettering.
+fn paint_slogan_banner(img: &mut RgbaImage, ox: u32, oy: u32, text: &str) {
+    let w = BANNER_TEX_W;
+    let h = BANNER_TEX_H;
     for y in 0..h {
         for x in 0..w {
             let border = y < 4 || y >= h - 4 || x < 4 || x >= w - 4;
@@ -714,13 +789,45 @@ fn paint_work_is_important_banner(img: &mut RgbaImage, col: u32, row: u32) {
             img.put_pixel(ox + x, oy + y, c);
         }
     }
-    // Bold crisp institutional lettering centered across the 512x64 banner!
-    let text = "THE WORK IS IMPORTANT";
-    let scale = 3u32;
-    let text_w = (text.len() as u32) * 6 * scale;
-    let start_x = ox + (w.saturating_sub(text_w)) / 2;
-    let start_y = oy + (h.saturating_sub(7 * scale)) / 2;
-    draw_text_5x7(img, start_x, start_y, text, Rgba([40, 44, 42, 255]), scale);
+
+    let ink = Rgba([40, 44, 42, 255]);
+    let usable_w = w - 24;
+    let cleaned = text.trim();
+
+    if text_pixel_width(cleaned, 3) <= usable_w {
+        let scale = 3u32;
+        let tw = text_pixel_width(cleaned, scale);
+        let start_x = ox + (w.saturating_sub(tw)) / 2;
+        let start_y = oy + (h.saturating_sub(7 * scale)) / 2;
+        draw_text_5x7(img, start_x, start_y, cleaned, ink, scale);
+        return;
+    }
+
+    let (line1, line2) = split_two_balanced_lines(cleaned);
+    let max_line_w_2 = text_pixel_width(&line1, 2).max(text_pixel_width(&line2, 2));
+    if !line2.is_empty() && max_line_w_2 <= usable_w {
+        let scale = 2u32;
+        let x1 = ox + (w.saturating_sub(text_pixel_width(&line1, scale))) / 2;
+        let x2 = ox + (w.saturating_sub(text_pixel_width(&line2, scale))) / 2;
+        draw_text_5x7(img, x1, oy + 15, &line1, ink, scale);
+        draw_text_5x7(img, x2, oy + 35, &line2, ink, scale);
+    } else if text_pixel_width(cleaned, 2) <= usable_w {
+        let scale = 2u32;
+        let tw = text_pixel_width(cleaned, scale);
+        let start_x = ox + (w.saturating_sub(tw)) / 2;
+        let start_y = oy + (h.saturating_sub(7 * scale)) / 2;
+        draw_text_5x7(img, start_x, start_y, cleaned, ink, scale);
+    } else {
+        let scale = 1u32;
+        let x1 = ox + (w.saturating_sub(text_pixel_width(&line1, scale))) / 2;
+        if line2.is_empty() {
+            draw_text_5x7(img, x1, oy + (h - 7) / 2, &line1, ink, scale);
+        } else {
+            let x2 = ox + (w.saturating_sub(text_pixel_width(&line2, scale))) / 2;
+            draw_text_5x7(img, x1, oy + 21, &line1, ink, scale);
+            draw_text_5x7(img, x2, oy + 35, &line2, ink, scale);
+        }
+    }
 }
 
 fn paint_break_room_sign(img: &mut RgbaImage, col: u32, row: u32) {
@@ -1154,7 +1261,47 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
         '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
         _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_banner_atlas_paints_all_slogans_with_distinct_textures_and_valid_uvs() {
+        let (img, uvs) = build_room_banner_atlas(mid_core::WALL_SLOGANS);
+        assert_eq!(uvs.len(), mid_core::WALL_SLOGANS.len());
+        assert!(img.width() >= BANNER_TEX_W);
+        assert!(img.height() >= BANNER_TEX_H);
+
+        for uv in &uvs {
+            assert!(uv.u0 >= 0.0 && uv.u0 < uv.u1 && uv.u1 <= 1.0);
+            assert!(uv.v0 >= 0.0 && uv.v0 < uv.v1 && uv.v1 <= 1.0);
+        }
+
+        // Verify two different slogans produce distinct rendered pixel data (not identical tiles).
+        let (pair_img, pair_uvs) = build_room_banner_atlas(&[
+            "THE WORK IS IMPORTANT",
+            "THE BEATINGS WILL CONTINUE UNTIL MORALE IMPROVES",
+        ]);
+        assert_eq!(pair_uvs.len(), 2);
+        let top_row: Vec<u8> = pair_img
+            .pixels()
+            .take((BANNER_TEX_W * BANNER_TEX_H) as usize)
+            .flat_map(|p| p.0)
+            .collect();
+        let bot_row: Vec<u8> = pair_img
+            .pixels()
+            .skip((BANNER_TEX_W * BANNER_TEX_H) as usize)
+            .take((BANNER_TEX_W * BANNER_TEX_H) as usize)
+            .flat_map(|p| p.0)
+            .collect();
+        assert_ne!(top_row, bot_row, "distinct slogans must render distinct banners");
     }
 }

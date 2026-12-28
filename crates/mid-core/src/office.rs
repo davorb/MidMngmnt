@@ -1,3 +1,4 @@
+use crate::dialogue::assign_host_wall_slogans;
 use crate::model::{AgentSession, HostInfo};
 use glam::{Vec2, Vec3};
 use std::cmp::Reverse;
@@ -168,6 +169,14 @@ impl HostPodSpec {
     }
 }
 
+/// Wall-mounted institutional slogan banner centered on a host office's North back wall.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomBanner {
+    pub center: Vec3,
+    pub half_width: f32,
+    pub half_height: f32,
+}
+
 /// A dedicated private office room (with its own connecting corridor) for a single machine/host.
 #[derive(Debug, Clone)]
 pub struct HostPod {
@@ -179,6 +188,10 @@ pub struct HostPod {
     /// Dedicated corridor connecting the central hallway spine to this host's office.
     pub corridor: HostCorridor,
     pub sign_pos: Vec3,
+    /// Wall-mounted ironic corporate slogan banner on this room's North interior wall.
+    pub banner: RoomBanner,
+    /// Deterministic unique wall slogan assigned to this machine/room.
+    pub slogan: &'static str,
     pub cubicle_indices: Vec<usize>,
     pub accent_color: [f32; 4],
 }
@@ -1078,6 +1091,9 @@ impl OfficeLayout {
             );
         }
 
+        let pod_slogans =
+            assign_host_wall_slogans(placed.iter().map(|po| po.spec.host_name.as_str()));
+
         let mut remote_palette_idx = 0usize;
         let mut pod_light_positions: Vec<(Vec3, f32)> = Vec::new();
         let mut corridor_light_positions: Vec<(Vec3, f32)> = Vec::new();
@@ -1351,6 +1367,24 @@ impl OfficeLayout {
                 doorway_wall_height: po.wall_height,
             };
 
+            // Prominent institutional wall slogan banner centered on every host office's North wall.
+            let room_w = po.office_max_x - po.office_min_x;
+            let banner_mid_x = (po.office_min_x + po.office_max_x) * 0.5;
+            let (banner_y, banner_hw, banner_hh) = if pod_idx == 0 {
+                let hw = ((room_w - 0.90) * 0.5).clamp(1.60, 2.65);
+                (2.15, hw, 0.56)
+            } else {
+                // Secondary host rooms have a 2.45m north back wall (clear above 1.38m dividers
+                // & 1.36m filing cabinets, cleanly below the 2.45m wall trim cap).
+                let hw = ((room_w - 1.20) * 0.5).clamp(1.60, 2.25);
+                (1.94, hw, 0.44)
+            };
+            let banner = RoomBanner {
+                center: Vec3::new(banner_mid_x, banner_y, po.office_min_z + 0.03),
+                half_width: banner_hw,
+                half_height: banner_hh,
+            };
+
             host_pods.push(HostPod {
                 host_name: po.spec.host_name,
                 is_local: po.spec.is_local,
@@ -1358,15 +1392,17 @@ impl OfficeLayout {
                 bounds: office_bounds,
                 corridor,
                 sign_pos: Vec3::new(corr_mid_x, 2.10, po.corr_min_z),
+                banner,
+                slogan: pod_slogans[pod_idx],
                 cubicle_indices,
                 accent_color,
             });
         }
 
-        // "THE WORK IS IMPORTANT" banner centered on the flagship local host office's North back wall.
+        // Flagship banner anchor (kept in sync with host_pods[0].banner for legacy callers/tests).
         let banner_x = host_pods
             .first()
-            .map(|p| (p.bounds.min_x + p.bounds.max_x) * 0.5)
+            .map(|p| p.banner.center.x)
             .unwrap_or(4.5);
         let banner_center = Vec3::new(banner_x, 2.15, min_z + 0.05);
 
@@ -2237,6 +2273,41 @@ mod tests {
                     other.host_name
                 );
             }
+
+            // Every host room must have a non-empty slogan and a wall banner fitted cleanly inside its North wall.
+            assert!(
+                !pod.slogan.trim().is_empty(),
+                "[{label}] pod '{}' has an empty slogan",
+                pod.host_name
+            );
+            let wall_h = pod.corridor.doorway_wall_height;
+            assert!(
+                pod.banner.center.x - pod.banner.half_width >= pod.bounds.min_x + 0.25
+                    && pod.banner.center.x + pod.banner.half_width <= pod.bounds.max_x - 0.25,
+                "[{label}] pod '{}' banner X [{}, {}] exceeds room north wall [{}, {}]",
+                pod.host_name,
+                pod.banner.center.x - pod.banner.half_width,
+                pod.banner.center.x + pod.banner.half_width,
+                pod.bounds.min_x,
+                pod.bounds.max_x
+            );
+            assert!(
+                pod.banner.center.y - pod.banner.half_height >= 1.44
+                    && pod.banner.center.y + pod.banner.half_height <= wall_h - 0.05,
+                "[{label}] pod '{}' banner Y [{}, {}] outside north wall safe band [1.44, {}]",
+                pod.host_name,
+                pod.banner.center.y - pod.banner.half_height,
+                pod.banner.center.y + pod.banner.half_height,
+                wall_h - 0.05
+            );
+        }
+        if layout.host_pods.len() <= crate::dialogue::WALL_SLOGANS.len() {
+            let unique_slogans: HashSet<&str> = layout.host_pods.iter().map(|p| p.slogan).collect();
+            assert_eq!(
+                unique_slogans.len(),
+                layout.host_pods.len(),
+                "[{label}] every host room must receive a unique wall slogan"
+            );
         }
 
         // 3. Banner and Wall Kanban Board must fit cleanly on the back wall without overlapping.

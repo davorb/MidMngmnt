@@ -21,10 +21,11 @@ pub use model::{
     AdapterStatus, AgentCounts, AgentSession, AgentSource, AgentState, HostInfo, SendOutcome,
     TerminalSnapshot, derive_hosts_from_sessions, parse_host_from_address,
 };
+pub use dialogue::{WALL_SLOGANS, assign_host_wall_slogans};
 pub use office::{
     BreakRoomSpot, BreakRoomSpotKind, CfoCorridor, CfoOffice, ColliderAabb, CubicleSlot,
     FilingCabinet, FloorZone, FloorZoneKind, HostCorridor, HostPod, HostPodSpec, LightFixture,
-    OfficeLayout, PlayerState, WallKanbanBoard, WallKind, WallRect,
+    OfficeLayout, PlayerState, RoomBanner, WallKanbanBoard, WallKind, WallRect,
 };
 pub use workers::{
     BreakSimConfig, WorkerBreakPhase, WorkerBreakSim, WorkerMotionState, WorkerSimEvent,
