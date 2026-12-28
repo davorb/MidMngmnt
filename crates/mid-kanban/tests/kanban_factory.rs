@@ -691,17 +691,63 @@ fn harness_presets_and_herdr_structured_params() {
         .build_start_command(&card, Path::new("/tmp/wt"), Path::new("/tmp/p.md"), "PROMPT")
         .unwrap();
     assert_eq!(start_cmd.program, "agy");
+    assert_eq!(start_cmd.args, vec!["--mode", "auto", "-i", "PROMPT"]);
+
+    let agy_resume = agy
+        .build_resume_command(
+            &card,
+            Path::new("/tmp/wt"),
+            "conv-1",
+            Path::new("/tmp/p.md"),
+            "PROMPT",
+        )
+        .unwrap()
+        .expect("agy supports resume");
     assert_eq!(
-        start_cmd.args,
-        vec!["--mode", "accept-edits", "-i", "PROMPT"]
+        agy_resume.args,
+        vec!["--mode", "auto", "--resume", "conv-1", "-i", "PROMPT"]
     );
+
+    let claude_cfg = cfg.harness_config("claude").expect("claude preset must exist");
+    let claude = ConfigurableHarness::new(claude_cfg.clone());
+    let claude_start = claude
+        .build_start_command(&card, Path::new("/tmp/wt"), Path::new("/tmp/p.md"), "PROMPT")
+        .unwrap();
+    assert_eq!(claude_start.program, "claude");
+    assert_eq!(
+        claude_start.args,
+        vec!["--permission-mode", "auto", "PROMPT"]
+    );
+    let claude_resume = claude
+        .build_resume_command(
+            &card,
+            Path::new("/tmp/wt"),
+            "sess-1",
+            Path::new("/tmp/p.md"),
+            "PROMPT",
+        )
+        .unwrap()
+        .expect("claude supports resume");
+    assert_eq!(
+        claude_resume.args,
+        vec!["--permission-mode", "auto", "--resume", "sess-1", "PROMPT"]
+    );
+
+    let codex_cfg = cfg.harness_config("codex").expect("codex preset must exist");
+    let codex = ConfigurableHarness::new(codex_cfg.clone());
+    let codex_start = codex
+        .build_start_command(&card, Path::new("/tmp/wt"), Path::new("/tmp/p.md"), "PROMPT")
+        .unwrap();
+    assert_eq!(codex_start.program, "codex");
+    assert_eq!(codex_start.args, vec!["exec", "--approve-for-me"]);
+    assert_eq!(codex_start.stdin_file, Some(PathBuf::from("/tmp/p.md")));
 
     let params = HerdrSessionLauncher::build_terminal_run_params("factory-123456", &card.id, &start_cmd);
     assert_eq!(params["name"], "factory-123456");
     assert_eq!(params["cwd"], "/tmp/wt");
     assert_eq!(params["no_parent"], true);
     assert_eq!(params["outlive_parent"], true);
-    assert_eq!(params["argv"][0], "agy");
+    assert_eq!(params["argv"], serde_json::json!(["agy", "--mode", "auto", "-i", "PROMPT"]));
     assert_eq!(params["labels"]["mid_card_id"], "card-123456");
 }
 
