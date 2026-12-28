@@ -291,7 +291,22 @@ impl ActiveTerminalView {
     }
 }
 
+/// Exclusive per-machine Kanban Software Factory runtime state.
+pub struct HostKanbanBoard {
+    pub host_name: String,
+    pub is_local: bool,
+    pub service: Arc<BoardService>,
+    pub dispatcher: Arc<FactoryDispatcher>,
+    pub snapshot_epoch: u64,
+    pub auto_dispatch_cooldown: f32,
+    pub last_auto_defer_reason: Option<String>,
+    pub bg_in_flight: Arc<AtomicBool>,
+    pub idle_timers: HashMap<String, f32>,
+    pub auto_blocked_cards: HashSet<String>,
+}
+
 struct KanbanBgMessage {
+    host_name: String,
     epoch: u64,
     snapshot: Option<BoardSnapshot>,
     selected_card_id: Option<String>,
@@ -307,10 +322,12 @@ struct KanbanBgMessage {
 }
 
 struct ReviewBgMessage {
+    host_name: String,
     preview: ReviewPreview,
 }
 
 struct VerifyBgMessage {
+    host_name: String,
     card_id: String,
     result: Result<VerificationReport, String>,
 }
@@ -330,7 +347,7 @@ pub struct MidMngmntCore {
     pub selected_agent_id: Option<String>,
     pub selected_host: Option<String>,
     pub selected_cubicle_slot: Option<usize>,
-    pub selected_kanban_board: bool,
+    pub selected_kanban_host: Option<String>,
     pub selected_cfo_office: bool,
     pub inspect_open: bool,
     pub kanban_open: bool,
@@ -341,29 +358,25 @@ pub struct MidMngmntCore {
     cfo_bg_tx: Sender<CfoReport>,
     cfo_bg_rx: Receiver<CfoReport>,
     cfo_bg_in_flight: Arc<AtomicBool>,
-    pub kanban_service: Option<Arc<BoardService>>,
-    pub kanban_dispatcher: Option<Arc<FactoryDispatcher>>,
-    pub kanban_snapshot: Option<BoardSnapshot>,
+    /// Exclusive Kanban board runtime (DB + dispatcher + timers) per machine/host.
+    pub kanban_boards: HashMap<String, HostKanbanBoard>,
+    /// Latest per-machine Kanban board snapshots (borrowed zero-copy by HUD & renderer).
+    pub kanban_snapshots: HashMap<String, BoardSnapshot>,
+    kanban_resource_probe: Arc<dyn mid_kanban::ResourceProbe>,
     pub kanban_selected_events: Vec<CardEvent>,
     pub kanban_review_preview: Option<ReviewPreview>,
     pub kanban_ui: KanbanUiState,
-    kanban_snapshot_epoch: u64,
     kanban_refresh_timer: f32,
     kanban_sweep_timer: f32,
     pub allow_kanban_auto_dispatch: bool,
-    kanban_auto_dispatch_cooldown: f32,
-    kanban_last_auto_defer_reason: Option<String>,
     kanban_bg_tx: Sender<KanbanBgMessage>,
     kanban_bg_rx: Receiver<KanbanBgMessage>,
-    kanban_bg_in_flight: Arc<AtomicBool>,
     review_bg_tx: Sender<ReviewBgMessage>,
     review_bg_rx: Receiver<ReviewBgMessage>,
     review_bg_in_flight: Arc<AtomicBool>,
     verify_bg_tx: Sender<VerifyBgMessage>,
     verify_bg_rx: Receiver<VerifyBgMessage>,
     verify_bg_in_flight: Arc<AtomicBool>,
-    kanban_idle_timers: HashMap<String, f32>,
-    kanban_auto_blocked_cards: HashSet<String>,
     pub terminal_view: Option<ActiveTerminalView>,
     pub term_ui: FullscreenTerminalUiState,
     pub last_viewport_logical: (f32, f32),
@@ -421,34 +434,21 @@ impl MidMngmntCore {
         configure_retro_style(&egui_ctx);
         let init_viewport = (cfg.width as f32, cfg.height as f32);
 
-        // Initialize per-host SQLite Kanban Software Factory service & dispatcher.
-        let mut factory_cfg = FactoryConfig::default();
-        if let Some(dir) = &cfg.kanban_state_dir {
-            factory_cfg.state_dir = dir.clone();
-        }
-        let (kanban_service, kanban_dispatcher) = match BoardService::open(factory_cfg) {
-            Ok(svc) => {
-                let svc = Arc::new(svc);
-                let launcher: Arc<dyn SessionLauncher> = Arc::new(AutoSessionLauncher::new(
-                    HerdrLauncherConfig {
-                        binary_path: cfg.herdr_bin.clone(),
-                        session: cfg.herdr_session.clone(),
-                        env_overrides: Vec::new(),
-                    },
-                ));
-                let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher));
-                (Some(svc), Some(disp))
-            }
-            Err(e) => {
-                warn!("Failed opening host-local Kanban SQLite DB: {e}");
-                (None, None)
-            }
-        };
         let (kanban_bg_tx, kanban_bg_rx) = mpsc::channel();
         let (review_bg_tx, review_bg_rx) = mpsc::channel();
         let (verify_bg_tx, verify_bg_rx) = mpsc::channel();
         let (cfo_bg_tx, cfo_bg_rx) = mpsc::channel();
         let initial_cfo_tab = cfg.initial_cfo_tab;
+
+        #[cfg(test)]
+        let kanban_resource_probe: Arc<dyn mid_kanban::ResourceProbe> = if cfg.force_mock {
+            Arc::new(mid_kanban::StaticResourceProbe::healthy())
+        } else {
+            Arc::new(mid_kanban::SystemResourceProbe::new())
+        };
+        #[cfg(not(test))]
+        let kanban_resource_probe: Arc<dyn mid_kanban::ResourceProbe> =
+            Arc::new(mid_kanban::SystemResourceProbe::new());
 
         let mut core = Self {
             cfg,
@@ -464,7 +464,7 @@ impl MidMngmntCore {
             selected_agent_id,
             selected_host: None,
             selected_cubicle_slot: None,
-            selected_kanban_board: false,
+            selected_kanban_host: None,
             selected_cfo_office: false,
             inspect_open: false,
             kanban_open: false,
@@ -478,29 +478,23 @@ impl MidMngmntCore {
             cfo_bg_tx,
             cfo_bg_rx,
             cfo_bg_in_flight: Arc::new(AtomicBool::new(false)),
-            kanban_service,
-            kanban_dispatcher,
-            kanban_snapshot: None,
+            kanban_boards: HashMap::new(),
+            kanban_snapshots: HashMap::new(),
+            kanban_resource_probe,
             kanban_selected_events: Vec::new(),
             kanban_review_preview: None,
             kanban_ui: KanbanUiState::default(),
-            kanban_snapshot_epoch: 0,
             kanban_refresh_timer: 0.0,
             kanban_sweep_timer: 0.0,
             allow_kanban_auto_dispatch: true,
-            kanban_auto_dispatch_cooldown: 0.0,
-            kanban_last_auto_defer_reason: None,
             kanban_bg_tx,
             kanban_bg_rx,
-            kanban_bg_in_flight: Arc::new(AtomicBool::new(false)),
             review_bg_tx,
             review_bg_rx,
             review_bg_in_flight: Arc::new(AtomicBool::new(false)),
             verify_bg_tx,
             verify_bg_rx,
             verify_bg_in_flight: Arc::new(AtomicBool::new(false)),
-            kanban_idle_timers: HashMap::new(),
-            kanban_auto_blocked_cards: HashSet::new(),
             terminal_view: None,
             term_ui: FullscreenTerminalUiState::default(),
             last_viewport_logical: init_viewport,
@@ -528,14 +522,15 @@ impl MidMngmntCore {
             pending_pty_resize: None,
         };
 
-        core.refresh_kanban_now();
+        core.sync_kanban_boards_for_hosts();
+        core.refresh_all_kanban_now();
         if core.cfg.start_cfo || core.cfg.select_cfo {
             core.refresh_cfo_now();
         } else {
             core.spawn_cfo_bg_refresh();
         }
         if core.adapter.status().is_live() {
-            core.spawn_kanban_bg_refresh(true, false);
+            core.spawn_all_kanban_bg_refresh(true, false);
         }
 
         if core.cfg.start_cfo {
@@ -554,28 +549,228 @@ impl MidMngmntCore {
         core
     }
 
+    /// Ensure every real machine/host in `self.hosts` has its own exclusive SQLite Kanban board
+    /// (`<state_dir>/kanban-<host_id>.db`) and machine-targeted dispatcher.
+    pub fn sync_kanban_boards_for_hosts(&mut self) {
+        let state_dir = self
+            .cfg
+            .kanban_state_dir
+            .clone()
+            .unwrap_or_else(FactoryConfig::resolve_state_dir);
+
+        let mut desired: Vec<(String, bool)> = self
+            .hosts
+            .iter()
+            .filter(|h| !mid_core::is_swarm_host_name(&h.name))
+            .map(|h| (h.name.clone(), h.is_local))
+            .collect();
+        if desired.is_empty() {
+            desired.push((FactoryConfig::resolve_host_id(), true));
+        }
+
+        for (host_name, is_local) in &desired {
+            if let Some(existing) = self.kanban_boards.get_mut(host_name) {
+                existing.is_local = *is_local;
+                continue;
+            }
+            let factory_cfg = FactoryConfig::for_dir(state_dir.clone(), host_name.clone());
+            match BoardService::with_probe(factory_cfg, Arc::clone(&self.kanban_resource_probe)) {
+                Ok(svc) => {
+                    let svc = Arc::new(svc);
+                    let target_machine = (!*is_local).then(|| host_name.clone());
+                    let launcher: Arc<dyn SessionLauncher> = Arc::new(AutoSessionLauncher::new(
+                        HerdrLauncherConfig {
+                            binary_path: self.cfg.herdr_bin.clone(),
+                            session: self.cfg.herdr_session.clone(),
+                            env_overrides: Vec::new(),
+                            target_machine,
+                        },
+                    ));
+                    let dispatcher = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher));
+                    let snapshot = svc.snapshot(30).ok();
+                    self.kanban_boards.insert(
+                        host_name.clone(),
+                        HostKanbanBoard {
+                            host_name: host_name.clone(),
+                            is_local: *is_local,
+                            service: svc,
+                            dispatcher,
+                            snapshot_epoch: 0,
+                            auto_dispatch_cooldown: 0.0,
+                            last_auto_defer_reason: None,
+                            bg_in_flight: Arc::new(AtomicBool::new(false)),
+                            idle_timers: HashMap::new(),
+                            auto_blocked_cards: HashSet::new(),
+                        },
+                    );
+                    if let Some(snap) = snapshot {
+                        self.kanban_snapshots.insert(host_name.clone(), snap);
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed opening per-machine Kanban SQLite DB for '{host_name}': {e}");
+                }
+            }
+        }
+
+        // If the currently selected Kanban host vanished from the layout, clear selection cleanly.
+        if let Some(sel) = self.selected_kanban_host.clone()
+            && !self.kanban_boards.contains_key(&sel)
+        {
+            self.selected_kanban_host = None;
+            if self.kanban_open {
+                self.close_kanban_board();
+            }
+        }
+    }
+
+    /// Resolve which machine's exclusive Kanban board should be targeted when no explicit host is named.
+    pub fn resolve_default_kanban_host(&self) -> Option<String> {
+        if let Some(h) = self
+            .selected_kanban_host
+            .as_deref()
+            .filter(|h| self.kanban_boards.contains_key(*h))
+        {
+            return Some(h.to_string());
+        }
+        if let Some(h) = self
+            .selected_host
+            .as_deref()
+            .filter(|h| self.kanban_boards.contains_key(*h))
+        {
+            return Some(h.to_string());
+        }
+        if let Some(sel_id) = self.selected_agent_id.as_deref()
+            && let Some(sess) = self.sessions.iter().find(|s| s.id == sel_id)
+            && self.kanban_boards.contains_key(&sess.host)
+        {
+            return Some(sess.host.clone());
+        }
+        if let Some(h) = self
+            .layout
+            .machine_host_at_point(Vec2::new(self.player.pos.x, self.player.pos.z))
+            .filter(|h| self.kanban_boards.contains_key(*h))
+        {
+            return Some(h.to_string());
+        }
+        if let Some((pod, _)) = self.layout.primary_kanban_board()
+            && self.kanban_boards.contains_key(&pod.host_name)
+        {
+            return Some(pod.host_name.clone());
+        }
+        self.kanban_boards
+            .values()
+            .find(|b| b.is_local)
+            .or_else(|| self.kanban_boards.values().next())
+            .map(|b| b.host_name.clone())
+    }
+
+    /// Return the currently active machine's Kanban board host name.
+    pub fn active_kanban_host(&self) -> Option<String> {
+        self.resolve_default_kanban_host()
+    }
+
+    pub fn kanban_service_for_host(&self, host_name: &str) -> Option<Arc<BoardService>> {
+        self.kanban_boards
+            .get(host_name)
+            .map(|b| Arc::clone(&b.service))
+    }
+
+    pub fn kanban_dispatcher_for_host(&self, host_name: &str) -> Option<Arc<FactoryDispatcher>> {
+        self.kanban_boards
+            .get(host_name)
+            .map(|b| Arc::clone(&b.dispatcher))
+    }
+
+    pub fn active_kanban_service(&self) -> Option<Arc<BoardService>> {
+        let host = self.active_kanban_host()?;
+        self.kanban_service_for_host(&host)
+    }
+
+    pub fn active_kanban_dispatcher(&self) -> Option<Arc<FactoryDispatcher>> {
+        let host = self.active_kanban_host()?;
+        self.kanban_dispatcher_for_host(&host)
+    }
+
+    pub fn active_kanban_snapshot(&self) -> Option<&BoardSnapshot> {
+        let host = self.active_kanban_host()?;
+        self.kanban_snapshots.get(&host)
+    }
+
+    /// Replace the `BoardService` & `FactoryDispatcher` for a specific machine's exclusive board.
+    #[cfg(test)]
+    pub fn set_kanban_board_for_host(
+        &mut self,
+        host_name: &str,
+        service: Arc<BoardService>,
+        dispatcher: Arc<FactoryDispatcher>,
+    ) {
+        let is_local = self
+            .hosts
+            .iter()
+            .find(|h| h.name == host_name)
+            .map(|h| h.is_local)
+            .unwrap_or(true);
+        self.kanban_boards.insert(
+            host_name.to_string(),
+            HostKanbanBoard {
+                host_name: host_name.to_string(),
+                is_local,
+                service,
+                dispatcher,
+                snapshot_epoch: 0,
+                auto_dispatch_cooldown: 0.0,
+                last_auto_defer_reason: None,
+                bg_in_flight: Arc::new(AtomicBool::new(false)),
+                idle_timers: HashMap::new(),
+                auto_blocked_cards: HashSet::new(),
+            },
+        );
+        self.refresh_kanban_for_host_now(host_name);
+    }
+
     pub fn cfo_office_visual(&self) -> CfoOfficeVisual {
         let has_alerts = self
-            .kanban_snapshot
-            .as_ref()
-            .is_some_and(|s| s.summary.blocked > 0 || s.summary.needs_attention > 0);
+            .kanban_snapshots
+            .values()
+            .any(|s| s.summary.blocked > 0 || s.summary.needs_attention > 0);
         CfoOfficeVisual {
             selected: self.selected_cfo_office,
             has_alerts,
         }
     }
 
+    /// Collect cards & lifecycle events across all per-machine Kanban boards for CFO analytics.
+    fn collect_all_kanban_for_cfo(
+        services: &[(String, Arc<BoardService>)],
+    ) -> (String, Vec<mid_kanban::Card>, Vec<CardEvent>) {
+        if services.is_empty() {
+            return ("local".to_string(), Vec::new(), Vec::new());
+        }
+        let mut cards = Vec::new();
+        let mut events = Vec::new();
+        for (_, svc) in services {
+            cards.extend(svc.list_cards(None).unwrap_or_default());
+            events.extend(svc.list_lifecycle_events().unwrap_or_default());
+        }
+        let label = if services.len() == 1 {
+            services[0].0.clone()
+        } else {
+            format!("{} MACHINES", services.len())
+        };
+        (label, cards, events)
+    }
+
     /// Synchronously compute the CFO analytics report (used on `--cfo` launch & headless screenshots).
     pub fn refresh_cfo_now(&mut self) {
         let now_epoch = now_epoch_secs();
         let fallback = std::env::current_dir().ok();
-        let (host_id, cards, events) = if let Some(svc) = &self.kanban_service {
-            let cards = svc.list_cards(None).unwrap_or_default();
-            let events = svc.list_lifecycle_events().unwrap_or_default();
-            (svc.config().host_id.clone(), cards, events)
-        } else {
-            ("local".to_string(), Vec::new(), Vec::new())
-        };
+        let services: Vec<(String, Arc<BoardService>)> = self
+            .kanban_boards
+            .iter()
+            .map(|(h, b)| (h.clone(), Arc::clone(&b.service)))
+            .collect();
+        let (host_id, cards, events) = Self::collect_all_kanban_for_cfo(&services);
         self.cfo_report = Some(collect_cfo_report(
             &host_id,
             &cards,
@@ -593,19 +788,17 @@ impl MidMngmntCore {
             return false;
         }
         self.cfo_ui.refreshing = true;
-        let svc = self.kanban_service.clone();
+        let services: Vec<(String, Arc<BoardService>)> = self
+            .kanban_boards
+            .iter()
+            .map(|(h, b)| (h.clone(), Arc::clone(&b.service)))
+            .collect();
         let tx = self.cfo_bg_tx.clone();
         let flag = Arc::clone(&self.cfo_bg_in_flight);
         let fallback = std::env::current_dir().ok();
         std::thread::spawn(move || {
             let now_epoch = now_epoch_secs();
-            let (host_id, cards, events) = if let Some(svc) = svc {
-                let cards = svc.list_cards(None).unwrap_or_default();
-                let events = svc.list_lifecycle_events().unwrap_or_default();
-                (svc.config().host_id.clone(), cards, events)
-            } else {
-                ("local".to_string(), Vec::new(), Vec::new())
-            };
+            let (host_id, cards, events) = Self::collect_all_kanban_for_cfo(&services);
             let report = collect_cfo_report(
                 &host_id,
                 &cards,
@@ -624,7 +817,7 @@ impl MidMngmntCore {
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
-        self.selected_kanban_board = false;
+        self.selected_kanban_host = None;
         if self.inspect_open {
             self.close_inspect();
         }
@@ -659,7 +852,7 @@ impl MidMngmntCore {
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
-        self.selected_kanban_board = false;
+        self.selected_kanban_host = None;
         self.selected_cfo_office = true;
         self.cfo_open = true;
         self.voice.play_chime(ChimeKind::Select);
@@ -680,8 +873,10 @@ impl MidMngmntCore {
         self.cfo_open = false;
     }
 
-    pub fn kanban_board_visual(&self) -> KanbanBoardVisual {
-        if let Some(snap) = &self.kanban_snapshot {
+    /// Build the live 3D visual summary for a single machine's exclusive Wall Kanban Board.
+    pub fn kanban_board_visual_for_host(&self, host_name: &str) -> KanbanBoardVisual {
+        let selected = self.selected_kanban_host.as_deref() == Some(host_name);
+        if let Some(snap) = self.kanban_snapshots.get(host_name) {
             KanbanBoardVisual {
                 todo: snap.summary.todo,
                 in_progress: snap.summary.in_progress,
@@ -689,14 +884,35 @@ impl MidMngmntCore {
                 done: snap.summary.done,
                 blocked: snap.summary.blocked,
                 attention: snap.summary.needs_attention,
-                selected: self.selected_kanban_board,
+                selected,
             }
         } else {
             KanbanBoardVisual {
-                selected: self.selected_kanban_board,
+                selected,
                 ..Default::default()
             }
         }
+    }
+
+    /// Build live 3D visual summaries for EVERY machine's exclusive Wall Kanban Board.
+    pub fn kanban_board_visuals(&self) -> HashMap<String, KanbanBoardVisual> {
+        let mut out = HashMap::with_capacity(self.layout.host_pods.len());
+        for (pod, _) in self.layout.kanban_boards() {
+            out.insert(
+                pod.host_name.clone(),
+                self.kanban_board_visual_for_host(&pod.host_name),
+            );
+        }
+        out
+    }
+
+    /// Convenience accessor returning the active machine's 3D Wall Kanban Board visual summary.
+    #[cfg(test)]
+    pub fn kanban_board_visual(&self) -> KanbanBoardVisual {
+        let Some(host) = self.active_kanban_host() else {
+            return KanbanBoardVisual::default();
+        };
+        self.kanban_board_visual_for_host(&host)
     }
 
     fn default_human_actor() -> ActorKind {
@@ -706,41 +922,71 @@ impl MidMngmntCore {
         ActorKind::human(user)
     }
 
-    /// Synchronously refresh the Kanban board snapshot and selected card's audit trail.
-    pub fn refresh_kanban_now(&mut self) {
-        self.kanban_snapshot_epoch = self.kanban_snapshot_epoch.wrapping_add(1);
-        let Some(svc) = &self.kanban_service else {
-            return;
-        };
-        if let Ok(snap) = svc.snapshot(30) {
-            if self
-                .kanban_ui
-                .selected_card_id
-                .as_deref()
-                .is_none_or(|id| !snap.cards.iter().any(|c| c.id == id))
-            {
-                self.kanban_ui.selected_card_id = snap
-                    .cards
-                    .iter()
-                    .find(|c| c.is_blocked)
-                    .or_else(|| snap.cards.iter().find(|c| c.status == mid_kanban::CardStatus::InReview))
-                    .or_else(|| snap.cards.iter().find(|c| c.needs_human_attention))
-                    .or_else(|| snap.cards.iter().find(|c| c.status == mid_kanban::CardStatus::InProgress))
-                    .or_else(|| snap.cards.first())
-                    .map(|c| c.id.clone());
+    /// Synchronously refresh a single machine's Kanban board snapshot (and selected card's audit
+    /// trail when that machine is the active board).
+    pub fn refresh_kanban_for_host_now(&mut self, host_name: &str) {
+        let svc = match self.kanban_boards.get_mut(host_name) {
+            Some(board) => {
+                board.snapshot_epoch = board.snapshot_epoch.wrapping_add(1);
+                Arc::clone(&board.service)
             }
-            self.kanban_selected_events = self
-                .kanban_ui
-                .selected_card_id
-                .as_deref()
-                .and_then(|cid| svc.list_card_events(cid).ok())
-                .unwrap_or_default();
-            self.kanban_snapshot = Some(snap);
+            None => return,
+        };
+        let is_active = self.active_kanban_host().as_deref() == Some(host_name);
+        if let Ok(snap) = svc.snapshot(30) {
+            if is_active {
+                if self
+                    .kanban_ui
+                    .selected_card_id
+                    .as_deref()
+                    .is_none_or(|id| !snap.cards.iter().any(|c| c.id == id))
+                {
+                    self.kanban_ui.selected_card_id = snap
+                        .cards
+                        .iter()
+                        .find(|c| c.is_blocked)
+                        .or_else(|| {
+                            snap.cards
+                                .iter()
+                                .find(|c| c.status == mid_kanban::CardStatus::InReview)
+                        })
+                        .or_else(|| snap.cards.iter().find(|c| c.needs_human_attention))
+                        .or_else(|| {
+                            snap.cards
+                                .iter()
+                                .find(|c| c.status == mid_kanban::CardStatus::InProgress)
+                        })
+                        .or_else(|| snap.cards.first())
+                        .map(|c| c.id.clone());
+                }
+                self.kanban_selected_events = self
+                    .kanban_ui
+                    .selected_card_id
+                    .as_deref()
+                    .and_then(|cid| svc.list_card_events(cid).ok())
+                    .unwrap_or_default();
+            }
+            self.kanban_snapshots.insert(host_name.to_string(), snap);
+        }
+    }
+
+    /// Synchronously refresh the active machine's Kanban board snapshot.
+    pub fn refresh_kanban_now(&mut self) {
+        if let Some(host) = self.active_kanban_host() {
+            self.refresh_kanban_for_host_now(&host);
+        }
+    }
+
+    /// Synchronously refresh every machine's Kanban board snapshot.
+    pub fn refresh_all_kanban_now(&mut self) {
+        let hosts: Vec<String> = self.kanban_boards.keys().cloned().collect();
+        for host in hosts {
+            self.refresh_kanban_for_host_now(&host);
         }
     }
 
     fn refresh_selected_kanban_events(&mut self) {
-        let Some(svc) = &self.kanban_service else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_selected_events.clear();
             return;
         };
@@ -754,7 +1000,7 @@ impl MidMngmntCore {
 
     /// Synchronously compute the git diff/commit/merge-readiness preview for `card_id`.
     pub fn refresh_review_preview_now(&mut self, card_id: &str, commit: Option<&str>) {
-        let Some(svc) = &self.kanban_service else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_review_preview = None;
             return;
         };
@@ -763,7 +1009,10 @@ impl MidMngmntCore {
 
     /// Spawn a non-blocking background computation of the git diff/commit/merge preview.
     pub fn spawn_review_preview_bg(&self, card_id: String, commit: Option<String>) -> bool {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(host_name) = self.active_kanban_host() else {
+            return false;
+        };
+        let Some(svc) = self.kanban_service_for_host(&host_name) else {
             return false;
         };
         if self.review_bg_in_flight.swap(true, Ordering::AcqRel) {
@@ -773,14 +1022,14 @@ impl MidMngmntCore {
         let flag = Arc::clone(&self.review_bg_in_flight);
         std::thread::spawn(move || {
             if let Ok(preview) = svc.review_preview(&card_id, commit.as_deref()) {
-                let _ = tx.send(ReviewBgMessage { preview });
+                let _ = tx.send(ReviewBgMessage { host_name, preview });
             }
             flag.store(false, Ordering::Release);
         });
         true
     }
 
-    /// Open the full-width Code Review Surface for `card_id` inside the Kanban overlay.
+    /// Open the full-width Code Review Surface for `card_id` inside the active Kanban overlay.
     pub fn open_kanban_review_surface(&mut self, card_id: &str) {
         if !self.kanban_open {
             self.open_kanban_board(false);
@@ -795,19 +1044,33 @@ impl MidMngmntCore {
         self.refresh_review_preview_now(card_id, None);
     }
 
-    fn spawn_kanban_bg_refresh(&self, run_sweep: bool, try_auto_dispatch: bool) -> bool {
-        let (Some(svc), Some(disp)) = (&self.kanban_service, &self.kanban_dispatcher) else {
+    fn spawn_kanban_bg_refresh_for_host(
+        &self,
+        host_name: &str,
+        run_sweep: bool,
+        try_auto_dispatch: bool,
+    ) -> bool {
+        let Some(board) = self.kanban_boards.get(host_name) else {
             return false;
         };
-        if self.kanban_bg_in_flight.swap(true, Ordering::AcqRel) {
+        if board.bg_in_flight.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let svc = Arc::clone(svc);
-        let disp = Arc::clone(disp);
+        let host_connected = board.is_local
+            || self
+                .hosts
+                .iter()
+                .any(|h| h.name == host_name && h.connected);
+        let svc = Arc::clone(&board.service);
+        let disp = Arc::clone(&board.dispatcher);
         let tx = self.kanban_bg_tx.clone();
-        let flag = Arc::clone(&self.kanban_bg_in_flight);
-        let sel_id = self.kanban_ui.selected_card_id.clone();
-        let epoch = self.kanban_snapshot_epoch;
+        let flag = Arc::clone(&board.bg_in_flight);
+        let is_active = self.active_kanban_host().as_deref() == Some(host_name);
+        let sel_id = is_active
+            .then(|| self.kanban_ui.selected_card_id.clone())
+            .flatten();
+        let epoch = board.snapshot_epoch;
+        let host_owned = host_name.to_string();
 
         std::thread::spawn(move || {
             let mut swept_count = 0usize;
@@ -832,7 +1095,7 @@ impl MidMngmntCore {
             let mut auto_dispatched = None;
             let mut auto_dispatch_deferred = None;
             let mut auto_dispatch_error = None;
-            if try_auto_dispatch && svc.auto_dispatch().unwrap_or(false) {
+            if try_auto_dispatch && host_connected && svc.auto_dispatch().unwrap_or(false) {
                 let max_wip = svc.max_wip().unwrap_or(svc.config().max_wip);
                 let should_attempt = svc.list_cards(None).ok().is_some_and(|cards| {
                     let active_wip = cards
@@ -867,6 +1130,7 @@ impl MidMngmntCore {
                 .and_then(|cid| svc.list_card_events(cid).ok())
                 .unwrap_or_default();
             let _ = tx.send(KanbanBgMessage {
+                host_name: host_owned,
                 epoch,
                 snapshot,
                 selected_card_id: sel_id,
@@ -885,45 +1149,88 @@ impl MidMngmntCore {
         true
     }
 
-    /// Walk the manager to the physical Wall Kanban Board and select it in the 3D office.
-    pub fn select_kanban_board_and_walk(&mut self) {
+    fn spawn_all_kanban_bg_refresh(&self, run_sweep: bool, allow_auto_dispatch: bool) -> bool {
+        let mut any_started = false;
+        for (host_name, board) in &self.kanban_boards {
+            let try_auto = allow_auto_dispatch && board.auto_dispatch_cooldown <= 0.0;
+            if self.spawn_kanban_bg_refresh_for_host(host_name, run_sweep, try_auto) {
+                any_started = true;
+            }
+        }
+        any_started
+    }
+
+    /// Walk the manager to a specific machine's exclusive Wall Kanban Board and select it in 3D.
+    pub fn select_kanban_board_for_host_and_walk(&mut self, host_name: &str) {
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
         self.selected_cfo_office = false;
         if self.inspect_open {
             self.close_inspect();
+        }
+        if self.kanban_open {
+            self.close_kanban_board();
         }
         if self.cfo_open {
             self.close_cfo_office();
         }
         self.kanban_open = false;
-        self.selected_kanban_board = true;
+        self.selected_kanban_host = Some(host_name.to_string());
         self.voice.play_chime(ChimeKind::Select);
-        let stand = self.layout.kanban_board.stand_pos;
-        self.player
-            .set_walk_destination(Vec2::new(stand.x, stand.z), &self.layout);
+        if let Some(board) = self.layout.kanban_board_for_host(host_name) {
+            let stand = board.stand_pos;
+            self.player
+                .set_walk_destination(Vec2::new(stand.x, stand.z), &self.layout);
+        }
     }
 
-    /// Open the full-screen inspected Wall Kanban Board overlay (mutually exclusive with terminal inspect).
-    pub fn open_kanban_board(&mut self, open_create_modal: bool) {
+    /// Walk the manager to the contextual/primary machine's Wall Kanban Board and select it in 3D.
+    pub fn select_kanban_board_and_walk(&mut self) {
+        if let Some(host) = self.resolve_default_kanban_host() {
+            self.select_kanban_board_for_host_and_walk(&host);
+        }
+    }
+
+    /// Open a specific machine's exclusive full-screen Kanban board overlay.
+    pub fn open_kanban_board_for_host(&mut self, host_name: &str, open_create_modal: bool) {
         if self.inspect_open {
             self.close_inspect();
         }
         if self.cfo_open {
             self.close_cfo_office();
         }
+        let switched_host = self.selected_kanban_host.as_deref() != Some(host_name);
+        if switched_host {
+            self.kanban_ui.selected_card_id = None;
+            self.kanban_ui.review_surface_open = false;
+            self.kanban_ui.review_selected_commit = None;
+            self.kanban_ui.review_selected_file = None;
+            self.kanban_ui.review_expanded_verify_step = None;
+            self.kanban_ui.confirm_delete_card_id = None;
+            self.kanban_ui.guardrails_modal_open = false;
+            self.kanban_ui.gate_config_modal_open = false;
+            self.kanban_ui.wip_edit_active = false;
+            self.kanban_ui.wip_edit_just_opened = false;
+            self.kanban_ui.active_drag = None;
+            self.kanban_ui.approve_note.clear();
+            self.kanban_ui.reject_note.clear();
+            self.kanban_ui.reject_validation_error = None;
+            self.kanban_ui.last_status_banner = None;
+            self.kanban_selected_events.clear();
+            self.kanban_review_preview = None;
+        }
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
         self.selected_cfo_office = false;
-        self.selected_kanban_board = true;
+        self.selected_kanban_host = Some(host_name.to_string());
         self.kanban_open = true;
         self.kanban_ui.create_modal_open = open_create_modal;
         if open_create_modal {
             self.kanban_ui.create_form.validation_error = None;
         }
-        self.refresh_kanban_now();
+        self.refresh_kanban_for_host_now(host_name);
         if let Some(cid) = self.kanban_ui.selected_card_id.clone() {
             let commit = self.kanban_ui.review_selected_commit.clone();
             if self.cfg.screenshot_or_sync_preview() {
@@ -933,6 +1240,13 @@ impl MidMngmntCore {
             }
         }
         self.voice.play_chime(ChimeKind::Select);
+    }
+
+    /// Open the contextual/primary machine's full-screen Kanban board overlay.
+    pub fn open_kanban_board(&mut self, open_create_modal: bool) {
+        if let Some(host) = self.resolve_default_kanban_host() {
+            self.open_kanban_board_for_host(&host, open_create_modal);
+        }
     }
 
     /// Close the full-screen Kanban overlay cleanly back to the 3D office.
@@ -1017,7 +1331,7 @@ impl MidMngmntCore {
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
-        self.selected_kanban_board = false;
+        self.selected_kanban_host = None;
         self.selected_cfo_office = false;
         if self.inspect_open {
             self.close_inspect();
@@ -1033,7 +1347,7 @@ impl MidMngmntCore {
     /// Select a host pod (and optional specific vacant cubicle slot) and walk the manager there.
     pub fn select_host_and_walk(&mut self, host_name: &str, cubicle_slot: Option<usize>) {
         self.selected_agent_id = None;
-        self.selected_kanban_board = false;
+        self.selected_kanban_host = None;
         self.selected_cfo_office = false;
         if self.inspect_open {
             self.close_inspect();
@@ -1122,6 +1436,7 @@ impl MidMngmntCore {
             self.player.walk_target = None;
         }
         self.hosts = hosts;
+        self.sync_kanban_boards_for_hosts();
 
         let mut sessions = self.adapter.poll_sessions();
         self.layout.assign_cubicle_slots(&mut sessions);
@@ -1183,83 +1498,111 @@ impl MidMngmntCore {
 
         // Apply any completed background Kanban snapshot/sweep/auto-dispatch update without hitching the render loop.
         while let Ok(msg) = self.kanban_bg_rx.try_recv() {
+            let host_tag = msg.host_name.to_ascii_uppercase();
+            let is_active = self.active_kanban_host().as_deref() == Some(msg.host_name.as_str());
             if let Some(outcome) = msg.auto_dispatched {
-                self.kanban_auto_dispatch_cooldown = 0.0;
-                self.kanban_last_auto_defer_reason = None;
+                if let Some(board) = self.kanban_boards.get_mut(&msg.host_name) {
+                    board.auto_dispatch_cooldown = 0.0;
+                    board.last_auto_defer_reason = None;
+                }
                 self.kanban_status_feedback(
                     format!(
-                        "AUTO-DISPATCHED {} ({}) -> {:?}",
+                        "[{host_tag}] AUTO-DISPATCHED {} ({}) -> {:?}",
                         outcome.card.id, outcome.card.harness, outcome.session.herdr_session_id
                     ),
                     false,
                 );
             }
-            if let Some(reason) = msg.auto_dispatch_deferred {
-                self.kanban_auto_dispatch_cooldown = 8.0;
-                if self.kanban_last_auto_defer_reason.as_deref() != Some(reason.as_str()) {
-                    self.kanban_last_auto_defer_reason = Some(reason.clone());
-                    self.kanban_ui.last_status_banner =
-                        Some(format!("AUTO-DISPATCH PAUSED: {reason}"));
+            if let Some(reason) = msg.auto_dispatch_deferred
+                && let Some(board) = self.kanban_boards.get_mut(&msg.host_name)
+            {
+                board.auto_dispatch_cooldown = 8.0;
+                if board.last_auto_defer_reason.as_deref() != Some(reason.as_str()) {
+                    board.last_auto_defer_reason = Some(reason.clone());
+                    if is_active {
+                        self.kanban_ui.last_status_banner =
+                            Some(format!("AUTO-DISPATCH PAUSED ({host_tag}): {reason}"));
+                    }
                 }
             }
             if let Some(err) = msg.auto_dispatch_error {
-                self.kanban_auto_dispatch_cooldown = 8.0;
-                self.kanban_last_auto_defer_reason = None;
-                self.kanban_status_feedback(format!("Auto-dispatch failed: {err}"), true);
-            }
-            if msg.epoch == self.kanban_snapshot_epoch {
-                if let Some(snap) = msg.snapshot {
-                    self.kanban_snapshot = Some(snap);
+                if let Some(board) = self.kanban_boards.get_mut(&msg.host_name) {
+                    board.auto_dispatch_cooldown = 8.0;
+                    board.last_auto_defer_reason = None;
                 }
-                if msg.selected_card_id == self.kanban_ui.selected_card_id {
+                self.kanban_status_feedback(
+                    format!("[{host_tag}] Auto-dispatch failed: {err}"),
+                    true,
+                );
+            }
+            if let Some(board) = self.kanban_boards.get(&msg.host_name)
+                && msg.epoch == board.snapshot_epoch
+            {
+                if let Some(snap) = msg.snapshot {
+                    self.kanban_snapshots.insert(msg.host_name.clone(), snap);
+                }
+                if is_active && msg.selected_card_id == self.kanban_ui.selected_card_id {
                     self.kanban_selected_events = msg.selected_events;
                 }
             }
             if msg.guardrail_tripped > 0 {
                 let text = format!(
-                    "GUARDRAIL TRIPPED: {} CARD(S) PAUSED FOR HUMAN ATTENTION (NO AUTO-RETRY)",
+                    "[{host_tag}] GUARDRAIL TRIPPED: {} CARD(S) PAUSED FOR HUMAN ATTENTION (NO AUTO-RETRY)",
                     msg.guardrail_tripped
                 );
                 self.kanban_status_feedback(text, true);
             } else if msg.swept_count > 0 {
                 let text = if msg.attention_flagged > 0 {
                     format!(
-                        "KANBAN SWEEP: {} EXPIRED ({} NEED HUMAN ATTENTION)",
+                        "[{host_tag}] KANBAN SWEEP: {} EXPIRED ({} NEED HUMAN ATTENTION)",
                         msg.swept_count, msg.attention_flagged
                     )
                 } else {
-                    format!("KANBAN SWEEP: {} EXPIRED LEASE(S) REQUEUED", msg.swept_count)
+                    format!(
+                        "[{host_tag}] KANBAN SWEEP: {} EXPIRED LEASE(S) REQUEUED",
+                        msg.swept_count
+                    )
                 };
-                self.kanban_ui.last_status_banner = Some(text.clone());
+                if is_active {
+                    self.kanban_ui.last_status_banner = Some(text.clone());
+                }
                 self.set_toast(text, 5.0);
             } else if msg.failed_sessions > 0 {
                 let text = format!(
-                    "KANBAN MONITOR: {} SESSION(S) EXITED -> REQUEUED",
+                    "[{host_tag}] KANBAN MONITOR: {} SESSION(S) EXITED -> REQUEUED",
                     msg.failed_sessions
                 );
-                self.kanban_ui.last_status_banner = Some(text.clone());
+                if is_active {
+                    self.kanban_ui.last_status_banner = Some(text.clone());
+                }
                 self.set_toast(text, 5.0);
             } else if msg.recovered_leases > 0 {
                 let text = format!(
-                    "KANBAN MONITOR: RECOVERED {} LIVE SESSION LEASE(S)",
+                    "[{host_tag}] KANBAN MONITOR: RECOVERED {} LIVE SESSION LEASE(S)",
                     msg.recovered_leases
                 );
-                self.kanban_ui.last_status_banner = Some(text.clone());
+                if is_active {
+                    self.kanban_ui.last_status_banner = Some(text.clone());
+                }
                 self.set_toast(text, 5.0);
             }
         }
 
         // Apply any completed background git review preview without blocking frames.
         while let Ok(msg) = self.review_bg_rx.try_recv() {
-            if self.kanban_ui.selected_card_id.as_deref() == Some(msg.preview.card_id.as_str()) {
+            if self.active_kanban_host().as_deref() == Some(msg.host_name.as_str())
+                && self.kanban_ui.selected_card_id.as_deref() == Some(msg.preview.card_id.as_str())
+            {
                 self.kanban_review_preview = Some(msg.preview);
             }
         }
 
         // Apply any completed background verification gate run.
         while let Ok(msg) = self.verify_bg_rx.try_recv() {
-            self.refresh_kanban_now();
-            if self.kanban_ui.selected_card_id.as_deref() == Some(msg.card_id.as_str()) {
+            self.refresh_kanban_for_host_now(&msg.host_name);
+            if self.active_kanban_host().as_deref() == Some(msg.host_name.as_str())
+                && self.kanban_ui.selected_card_id.as_deref() == Some(msg.card_id.as_str())
+            {
                 let commit = self.kanban_ui.review_selected_commit.clone();
                 self.spawn_review_preview_bg(msg.card_id.clone(), commit);
             }
@@ -1310,24 +1653,23 @@ impl MidMngmntCore {
             self.cfo_refresh_timer = 0.0;
         }
 
-        // Automatically sync blocked status on IN_PROGRESS cards from live agent sessions.
+        // Automatically sync blocked status on IN_PROGRESS cards from live agent sessions across all machines.
         self.sync_kanban_blocked_states(dt);
 
         // Periodic background Kanban refresh & auto-dispatch (every 2.5s) + lease sweep (every 10s).
-        if self.kanban_service.is_some() {
+        if !self.kanban_boards.is_empty() {
             self.kanban_refresh_timer += dt;
             self.kanban_sweep_timer += dt;
-            if self.kanban_auto_dispatch_cooldown > 0.0 {
-                self.kanban_auto_dispatch_cooldown =
-                    (self.kanban_auto_dispatch_cooldown - dt).max(0.0);
+            for board in self.kanban_boards.values_mut() {
+                if board.auto_dispatch_cooldown > 0.0 {
+                    board.auto_dispatch_cooldown = (board.auto_dispatch_cooldown - dt).max(0.0);
+                }
             }
             let due_sweep = self.kanban_sweep_timer >= 10.0;
             if (due_sweep || self.kanban_refresh_timer >= 2.5)
                 && self.kanban_ui.active_drag.is_none()
             {
-                let try_auto_dispatch =
-                    self.allow_kanban_auto_dispatch && self.kanban_auto_dispatch_cooldown <= 0.0;
-                if self.spawn_kanban_bg_refresh(due_sweep, try_auto_dispatch) {
+                if self.spawn_all_kanban_bg_refresh(due_sweep, self.allow_kanban_auto_dispatch) {
                     self.kanban_refresh_timer = 0.0;
                     if due_sweep {
                         self.kanban_sweep_timer = 0.0;
@@ -1707,11 +2049,22 @@ impl MidMngmntCore {
                         Err(e) => self.set_toast(format!("Failed spawning terminal: {e}"), 5.0),
                     }
                 }
-                HudAction::SelectKanbanBoard => {
-                    self.select_kanban_board_and_walk();
+                HudAction::SelectKanbanBoard(host_opt) => {
+                    if let Some(host) = host_opt {
+                        self.select_kanban_board_for_host_and_walk(&host);
+                    } else {
+                        self.select_kanban_board_and_walk();
+                    }
                 }
-                HudAction::OpenKanbanBoard { open_create_modal } => {
-                    self.open_kanban_board(open_create_modal);
+                HudAction::OpenKanbanBoard {
+                    host_name,
+                    open_create_modal,
+                } => {
+                    if let Some(host) = host_name {
+                        self.open_kanban_board_for_host(&host, open_create_modal);
+                    } else {
+                        self.open_kanban_board(open_create_modal);
+                    }
                 }
                 HudAction::CloseKanbanBoard => {
                     self.close_kanban_board();
@@ -1848,7 +2201,11 @@ impl MidMngmntCore {
     }
 
     fn kanban_create_card(&mut self, req: NewCardRequest) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(host) = self.active_kanban_host() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let Some(svc) = self.kanban_service_for_host(&host) else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -1856,7 +2213,7 @@ impl MidMngmntCore {
         match svc.create_card(req, &actor) {
             Ok(card) => {
                 self.kanban_ui.selected_card_id = Some(card.id.clone());
-                self.refresh_kanban_now();
+                self.refresh_kanban_for_host_now(&host);
                 self.kanban_status_feedback(
                     format!("CREATED CARD {} \"{}\"", card.id, card.title),
                     false,
@@ -1867,15 +2224,21 @@ impl MidMngmntCore {
     }
 
     fn kanban_set_auto_dispatch(&mut self, enabled: bool) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(host) = self.active_kanban_host() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let Some(svc) = self.kanban_service_for_host(&host) else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
         match svc.set_auto_dispatch(enabled) {
             Ok(val) => {
-                self.kanban_auto_dispatch_cooldown = 0.0;
-                self.kanban_last_auto_defer_reason = None;
-                self.refresh_kanban_now();
+                if let Some(board) = self.kanban_boards.get_mut(&host) {
+                    board.auto_dispatch_cooldown = 0.0;
+                    board.last_auto_defer_reason = None;
+                }
+                self.refresh_kanban_for_host_now(&host);
                 self.kanban_status_feedback(
                     if val {
                         "AUTO-DISPATCH: ENABLED"
@@ -1885,7 +2248,7 @@ impl MidMngmntCore {
                     false,
                 );
                 if val && self.allow_kanban_auto_dispatch {
-                    if self.spawn_kanban_bg_refresh(false, true) {
+                    if self.spawn_kanban_bg_refresh_for_host(&host, false, true) {
                         self.kanban_refresh_timer = 0.0;
                     } else {
                         self.kanban_refresh_timer = 2.5;
@@ -1899,24 +2262,30 @@ impl MidMngmntCore {
     }
 
     fn kanban_set_max_wip(&mut self, limit: usize) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(host) = self.active_kanban_host() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let Some(svc) = self.kanban_service_for_host(&host) else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
         match svc.set_max_wip(limit) {
             Ok(val) => {
-                self.kanban_auto_dispatch_cooldown = 0.0;
-                self.kanban_last_auto_defer_reason = None;
-                self.refresh_kanban_now();
+                if let Some(board) = self.kanban_boards.get_mut(&host) {
+                    board.auto_dispatch_cooldown = 0.0;
+                    board.last_auto_defer_reason = None;
+                }
+                self.refresh_kanban_for_host_now(&host);
                 let res_note = self
-                    .kanban_snapshot
-                    .as_ref()
+                    .kanban_snapshots
+                    .get(&host)
                     .and_then(|s| s.resource_gate_denial())
                     .map(|r| format!(" (RES CAP ACTIVE: {r})"))
                     .unwrap_or_else(|| " (CPU/RAM/VRAM GATES ACTIVE)".to_string());
                 self.kanban_status_feedback(format!("WIP LIMIT: {val}{res_note}"), false);
                 if svc.auto_dispatch().unwrap_or(false) && self.allow_kanban_auto_dispatch {
-                    if self.spawn_kanban_bg_refresh(false, true) {
+                    if self.spawn_kanban_bg_refresh_for_host(&host, false, true) {
                         self.kanban_refresh_timer = 0.0;
                     } else {
                         self.kanban_refresh_timer = 2.5;
@@ -1930,7 +2299,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_set_guardrails(&mut self, policy: mid_kanban::GuardrailPolicy) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -1957,7 +2326,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_reorder_card(&mut self, card_id: &str, target_index: usize) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -1983,7 +2352,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_delete_card(&mut self, card_id: &str) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2055,7 +2424,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_dispatch_next(&mut self) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2077,7 +2446,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_dispatch_card(&mut self, card_id: &str) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2099,7 +2468,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_claim_card(&mut self, card_id: &str) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -2129,7 +2498,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_approve_card(&mut self, card_id: &str, note: Option<&str>) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2200,7 +2569,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_resolve_conflicts(&mut self, card_id: &str) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2234,7 +2603,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_cancel_auto_merge(&mut self, card_id: &str) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -2258,7 +2627,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_reject_and_resume(&mut self, card_id: &str, note: &str) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2285,7 +2654,11 @@ impl MidMngmntCore {
     }
 
     fn kanban_run_verification_bg(&mut self, card_id: &str) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(host_name) = self.active_kanban_host() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let Some(svc) = self.kanban_service_for_host(&host_name) else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -2301,6 +2674,7 @@ impl MidMngmntCore {
         std::thread::spawn(move || {
             let result = svc.verify_card(&cid, &actor).map_err(|e| e.to_string());
             let _ = tx.send(VerifyBgMessage {
+                host_name,
                 card_id: cid,
                 result,
             });
@@ -2309,7 +2683,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_save_verification_config(&mut self, cfg: VerificationConfig) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -2335,7 +2709,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_dispatch_pre_review(&mut self, card_id: &str) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2357,7 +2731,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_escalate_pre_review(&mut self, card_id: &str) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2382,7 +2756,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_clear_attention(&mut self, card_id: &str) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -2400,15 +2774,21 @@ impl MidMngmntCore {
     }
 
     fn kanban_block_card(&mut self, card_id: &str, reason: &str) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(host) = self.active_kanban_host() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let Some(svc) = self.kanban_service_for_host(&host) else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
         let actor = Self::default_human_actor();
         match svc.block_card(card_id, &actor, reason, Some("manual")) {
             Ok(card) => {
-                self.kanban_auto_blocked_cards.remove(card_id);
-                self.refresh_kanban_now();
+                if let Some(board) = self.kanban_boards.get_mut(&host) {
+                    board.auto_blocked_cards.remove(card_id);
+                }
+                self.refresh_kanban_for_host_now(&host);
                 self.kanban_status_feedback(format!("MARKED {} [BLOCKED]", card.id), true);
             }
             Err(e) => self.kanban_status_feedback(format!("Block failed: {e}"), true),
@@ -2416,19 +2796,23 @@ impl MidMngmntCore {
     }
 
     fn kanban_unblock_card(&mut self, card_id: &str) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(host) = self.active_kanban_host() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let Some(svc) = self.kanban_service_for_host(&host) else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
         let actor = Self::default_human_actor();
         match svc.unblock_card(card_id, &actor, Some("Cleared via Wall Kanban UI")) {
             Ok(card) => {
-                self.kanban_auto_blocked_cards.remove(card_id);
-                self.kanban_idle_timers.remove(card_id);
-                if let Some(disp) = &self.kanban_dispatcher {
-                    disp.reset_status_check(card_id);
+                if let Some(board) = self.kanban_boards.get_mut(&host) {
+                    board.auto_blocked_cards.remove(card_id);
+                    board.idle_timers.remove(card_id);
+                    board.dispatcher.reset_status_check(card_id);
                 }
-                self.refresh_kanban_now();
+                self.refresh_kanban_for_host_now(&host);
                 self.kanban_status_feedback(format!("UNBLOCKED {}", card.id), false);
             }
             Err(e) => self.kanban_status_feedback(format!("Unblock failed: {e}"), true),
@@ -2436,7 +2820,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_ask_status(&mut self, card_id: &str) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2457,156 +2841,140 @@ impl MidMngmntCore {
     }
 
     /// Automatically reflect live agent blocked / waiting-for-input states on linked `IN_PROGRESS`
-    /// Kanban cards (and auto-clear once the agent resumes working).
+    /// Kanban cards across EVERY machine's exclusive board (and auto-clear once the agent resumes).
     pub fn sync_kanban_blocked_states(&mut self, dt: f32) {
-        let (Some(svc), Some(snap)) = (&self.kanban_service, &self.kanban_snapshot) else {
-            return;
-        };
-
-        let mut active_in_progress_ids: HashSet<String> = HashSet::new();
-        let mut to_block: Vec<(String, String, Option<String>)> = Vec::new();
-        let mut to_unblock: Vec<String> = Vec::new();
+        let host_names: Vec<String> = self.kanban_boards.keys().cloned().collect();
         let idle_grace_secs = DEFAULT_IDLE_BLOCK_GRACE.as_secs_f32();
         let now_epoch = now_epoch_secs();
+        let sys = ActorKind::system("midmngmnt-ui");
+        let mut any_newly_blocked = false;
+        let mut changed_hosts = Vec::new();
 
-        for card in &snap.cards {
-            if card.status != mid_kanban::CardStatus::InProgress {
+        for host_name in host_names {
+            let Some(snap) = self.kanban_snapshots.get(&host_name) else {
                 continue;
-            }
-            if card.review_stage.is_auto_review_active() {
-                self.kanban_idle_timers.remove(&card.id);
-                continue;
-            }
-            active_in_progress_ids.insert(card.id.clone());
-
-            let Some(sess) = find_live_terminal_session(card, &self.sessions) else {
-                self.kanban_idle_timers.remove(&card.id);
+            };
+            let Some(board) = self.kanban_boards.get_mut(&host_name) else {
                 continue;
             };
 
-            match sess.state {
-                AgentState::Blocked => {
-                    self.kanban_idle_timers.remove(&card.id);
-                    let kind = sess
-                        .blocked_kind
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            sess.raw_status
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        })
-                        .unwrap_or("blocked")
-                        .to_ascii_lowercase();
-                    let fallback_msg = format!("{} in {}", sess.foreground_app, sess.cwd);
-                    let raw_msg = sess.status_msg.trim();
-                    let detail = (!raw_msg.is_empty() && raw_msg != fallback_msg).then_some(raw_msg);
-                    let reason = format_blocked_reason(Some(&kind), detail);
-                    if !card.is_blocked
-                        || card.blocked_reason.as_deref() != Some(reason.as_str())
-                        || card.blocked_kind.as_deref() != Some(kind.as_str())
-                    {
-                        to_block.push((card.id.clone(), reason, Some(kind)));
-                    }
+            let mut active_in_progress_ids: HashSet<String> = HashSet::new();
+            let mut to_block: Vec<(String, String, Option<String>)> = Vec::new();
+            let mut to_unblock: Vec<String> = Vec::new();
+
+            for card in &snap.cards {
+                if card.status != mid_kanban::CardStatus::InProgress {
+                    continue;
                 }
-                AgentState::Idle => {
-                    // When a dispatcher is active, let `reconcile_active_sessions` own post-turn
-                    // Idle handling so it can perform the one-shot "ask status" check before
-                    // marking the card blocked (without racing with frame-level sync).
-                    if self.kanban_dispatcher.is_some() {
-                        self.kanban_idle_timers.remove(&card.id);
-                    } else {
-                        let raw_idle = sess
-                            .raw_status
+                if card.review_stage.is_auto_review_active() {
+                    board.idle_timers.remove(&card.id);
+                    continue;
+                }
+                active_in_progress_ids.insert(card.id.clone());
+
+                let Some(sess) = find_live_terminal_session(card, &self.sessions) else {
+                    board.idle_timers.remove(&card.id);
+                    continue;
+                };
+
+                match sess.state {
+                    AgentState::Blocked => {
+                        board.idle_timers.remove(&card.id);
+                        let kind = sess
+                            .blocked_kind
                             .as_deref()
-                            .map(|s| s.trim().to_ascii_lowercase());
-                        let post_turn_idle = sess.turn >= 1
-                            && matches!(raw_idle.as_deref(), Some("idle" | "done"));
-                        if post_turn_idle {
-                            let elapsed = self
-                                .kanban_idle_timers
-                                .entry(card.id.clone())
-                                .or_insert(0.0);
-                            *elapsed += dt;
-                            if *elapsed >= idle_grace_secs && !card.is_blocked {
-                                let reason = format!(
-                                    "Waiting for user input (agent idle after turn {})",
-                                    sess.turn
-                                );
-                                to_block.push((
-                                    card.id.clone(),
-                                    reason,
-                                    Some("waiting_input".to_string()),
-                                ));
-                            }
-                        } else {
-                            self.kanban_idle_timers.remove(&card.id);
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                sess.raw_status
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .unwrap_or("blocked")
+                            .to_ascii_lowercase();
+                        let fallback_msg = format!("{} in {}", sess.foreground_app, sess.cwd);
+                        let raw_msg = sess.status_msg.trim();
+                        let detail =
+                            (!raw_msg.is_empty() && raw_msg != fallback_msg).then_some(raw_msg);
+                        let reason = format_blocked_reason(Some(&kind), detail);
+                        if !card.is_blocked
+                            || card.blocked_reason.as_deref() != Some(reason.as_str())
+                            || card.blocked_kind.as_deref() != Some(kind.as_str())
+                        {
+                            to_block.push((card.id.clone(), reason, Some(kind)));
+                        }
+                    }
+                    AgentState::Idle => {
+                        // Let `reconcile_active_sessions` own post-turn Idle handling so it can
+                        // perform the one-shot "ask status" check before marking the card blocked.
+                        let _ = (dt, idle_grace_secs);
+                        board.idle_timers.remove(&card.id);
+                    }
+                    AgentState::Working => {
+                        board.idle_timers.remove(&card.id);
+                        let stale_auto_block = card.is_blocked
+                            && card.blocked_kind.as_deref() != Some("manual")
+                            && card
+                                .blocked_at
+                                .is_some_and(|ts| now_epoch.saturating_sub(ts) >= 5);
+                        if card.is_blocked
+                            && (board.auto_blocked_cards.contains(&card.id) || stale_auto_block)
+                        {
+                            to_unblock.push(card.id.clone());
                         }
                     }
                 }
-                AgentState::Working => {
-                    self.kanban_idle_timers.remove(&card.id);
-                    let stale_auto_block = card.is_blocked
-                        && card.blocked_kind.as_deref() != Some("manual")
-                        && card
-                            .blocked_at
-                            .is_some_and(|ts| now_epoch.saturating_sub(ts) >= 5);
-                    if card.is_blocked
-                        && (self.kanban_auto_blocked_cards.contains(&card.id) || stale_auto_block)
-                    {
-                        to_unblock.push(card.id.clone());
+            }
+
+            board
+                .idle_timers
+                .retain(|id, _| active_in_progress_ids.contains(id));
+            board
+                .auto_blocked_cards
+                .retain(|id| active_in_progress_ids.contains(id));
+
+            if to_block.is_empty() && to_unblock.is_empty() {
+                continue;
+            }
+
+            let svc = Arc::clone(&board.service);
+            let mut changed = false;
+            for (cid, reason, kind) in to_block {
+                if svc
+                    .block_card(&cid, &sys, &reason, kind.as_deref())
+                    .is_ok()
+                {
+                    if board.auto_blocked_cards.insert(cid) {
+                        any_newly_blocked = true;
                     }
+                    changed = true;
                 }
             }
-        }
-
-        self.kanban_idle_timers
-            .retain(|id, _| active_in_progress_ids.contains(id));
-        self.kanban_auto_blocked_cards
-            .retain(|id| active_in_progress_ids.contains(id));
-
-        if to_block.is_empty() && to_unblock.is_empty() {
-            return;
-        }
-
-        let svc = Arc::clone(svc);
-        let sys = ActorKind::system("midmngmnt-ui");
-        let mut changed = false;
-        let mut newly_blocked_count = 0usize;
-
-        for (cid, reason, kind) in to_block {
-            if svc
-                .block_card(&cid, &sys, &reason, kind.as_deref())
-                .is_ok()
-            {
-                if self.kanban_auto_blocked_cards.insert(cid) {
-                    newly_blocked_count += 1;
+            for cid in to_unblock {
+                if svc
+                    .unblock_card(&cid, &sys, Some("Agent resumed working"))
+                    .is_ok()
+                {
+                    board.auto_blocked_cards.remove(&cid);
+                    changed = true;
                 }
-                changed = true;
             }
-        }
-        for cid in to_unblock {
-            if svc
-                .unblock_card(&cid, &sys, Some("Agent resumed working"))
-                .is_ok()
-            {
-                self.kanban_auto_blocked_cards.remove(&cid);
-                changed = true;
+            if changed {
+                changed_hosts.push(host_name);
             }
         }
 
-        if changed {
-            self.refresh_kanban_now();
-            if newly_blocked_count > 0 {
-                self.voice.play_chime(ChimeKind::Alert);
-            }
+        for host_name in changed_hosts {
+            self.refresh_kanban_for_host_now(&host_name);
+        }
+        if any_newly_blocked {
+            self.voice.play_chime(ChimeKind::Alert);
         }
     }
 
     fn kanban_cleanup_worktree(&mut self, card_id: &str) {
-        let Some(svc) = self.kanban_service.clone() else {
+        let Some(svc) = self.active_kanban_service() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
             return;
         };
@@ -2625,7 +2993,7 @@ impl MidMngmntCore {
     }
 
     fn kanban_sweep_now(&mut self) {
-        let Some(disp) = self.kanban_dispatcher.clone() else {
+        let Some(disp) = self.active_kanban_dispatcher() else {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
@@ -2671,7 +3039,7 @@ impl MidMngmntCore {
     pub fn select_agent_and_walk(&mut self, id: &str) {
         self.selected_host = None;
         self.selected_cubicle_slot = None;
-        self.selected_kanban_board = false;
+        self.selected_kanban_host = None;
         self.selected_cfo_office = false;
         if self.kanban_open {
             self.close_kanban_board();
@@ -2710,7 +3078,7 @@ impl MidMngmntCore {
         if self.cfo_open {
             self.close_cfo_office();
         }
-        self.selected_kanban_board = false;
+        self.selected_kanban_host = None;
         self.selected_cfo_office = false;
         // Drop any previous attach pipe cleanly before switching agents.
         self.terminal_view = None;
@@ -3375,12 +3743,19 @@ impl MidMngmntCore {
     }
 
     pub fn handle_world_click(&mut self, sx: f32, sy: f32, w: f32, h: f32) {
-        // 0. Check 3D raycast against the Wall Kanban Board on the North Back Wall first.
-        if self
-            .camera
-            .ray_hits_kanban_board(sx, sy, w, h, &self.layout.kanban_board)
-        {
-            self.select_kanban_board_and_walk();
+        // 0. Check 3D raycast against every machine's exclusive Wall Kanban Board first.
+        let hit_kanban_host = self
+            .layout
+            .kanban_boards()
+            .filter_map(|(pod, board)| {
+                self.camera
+                    .ray_hit_kanban_board_dist(sx, sy, w, h, board)
+                    .map(|t| (pod.host_name.clone(), t))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(host, _)| host);
+        if let Some(host_name) = hit_kanban_host {
+            self.select_kanban_board_for_host_and_walk(&host_name);
             return;
         }
 
@@ -3545,6 +3920,11 @@ impl MidMngmntCore {
             .map(ActiveTerminalView::render_snapshot);
         let terminal_focused = self.is_terminal_focused();
 
+        let active_kanban_host = self.active_kanban_host();
+        let active_kanban_snap = active_kanban_host
+            .as_deref()
+            .and_then(|h| self.kanban_snapshots.get(h));
+
         let mut actions = Vec::new();
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             let mut hud_state = HudState {
@@ -3560,14 +3940,15 @@ impl MidMngmntCore {
                 selected_agent_id: self.selected_agent_id.as_deref(),
                 selected_host: self.selected_host.as_deref(),
                 selected_cubicle_slot: self.selected_cubicle_slot,
-                selected_kanban_board: self.selected_kanban_board,
+                selected_kanban_host: self.selected_kanban_host.as_deref(),
                 selected_cfo_office: self.selected_cfo_office,
                 inspect_open: self.inspect_open,
                 kanban_open: self.kanban_open,
                 cfo_open: self.cfo_open,
                 cfo_report: self.cfo_report.as_ref(),
                 cfo_ui: &mut self.cfo_ui,
-                kanban_snapshot: self.kanban_snapshot.as_ref(),
+                kanban_snapshots: &self.kanban_snapshots,
+                kanban_snapshot: active_kanban_snap,
                 kanban_selected_events: &self.kanban_selected_events,
                 kanban_review_preview: self.kanban_review_preview.as_ref(),
                 kanban_review_loading: self.review_bg_in_flight.load(Ordering::Acquire),
@@ -3840,7 +4221,7 @@ impl MidMngmntCore {
                 && code == KeyCode::Delete
             {
                 if let Some(sel_id) = self.kanban_ui.selected_card_id.as_deref()
-                    && let Some(snap) = self.kanban_snapshot.as_ref()
+                    && let Some(snap) = self.active_kanban_snapshot()
                     && snap.cards.iter().any(|c| {
                         c.id == sel_id
                             && matches!(
@@ -3901,8 +4282,8 @@ impl MidMngmntCore {
         }
         match code {
             KeyCode::KeyB => {
-                if self.selected_kanban_board {
-                    self.open_kanban_board(false);
+                if let Some(host) = self.selected_kanban_host.clone() {
+                    self.open_kanban_board_for_host(&host, false);
                 } else {
                     self.select_kanban_board_and_walk();
                 }
@@ -3917,8 +4298,8 @@ impl MidMngmntCore {
             KeyCode::KeyE => {
                 if self.selected_cfo_office {
                     self.open_cfo_office();
-                } else if self.selected_kanban_board {
-                    self.open_kanban_board(false);
+                } else if let Some(host) = self.selected_kanban_host.clone() {
+                    self.open_kanban_board_for_host(&host, false);
                 } else if let Some(id) = self.selected_agent_id.clone() {
                     self.open_inspect(&id);
                 }
@@ -4001,7 +4382,7 @@ impl MidMngmntCore {
                     self.spawn_open = false;
                 } else if self.selected_agent_id.is_some()
                     || self.selected_host.is_some()
-                    || self.selected_kanban_board
+                    || self.selected_kanban_host.is_some()
                     || self.selected_cfo_office
                 {
                     self.clear_selection();
@@ -4206,7 +4587,7 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
         skip_3d_scene: core.inspect_open || core.kanban_open || core.cfo_open,
     };
 
-    renderer.set_kanban_visual(core.kanban_board_visual());
+    renderer.set_kanban_visuals(core.kanban_board_visuals());
     renderer.set_cfo_visual(core.cfo_office_visual());
     renderer.render_offscreen_png(
         &output_path,
@@ -4531,7 +4912,7 @@ impl ApplicationHandler for WindowedApp {
                                     || self.core.kanban_open
                                     || self.core.cfo_open,
                             };
-                            gpu.renderer.set_kanban_visual(self.core.kanban_board_visual());
+                            gpu.renderer.set_kanban_visuals(self.core.kanban_board_visuals());
                             gpu.renderer.set_cfo_visual(self.core.cfo_office_visual());
                             gpu.renderer.render_to_view(
                                 &view,
@@ -5299,24 +5680,29 @@ mod tests {
     fn wall_kanban_click_hotkeys_mutual_exclusion_and_hud_flow() {
         let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
 
-        // 1. Clicking the 3D Wall Kanban Board raycasts cleanly and walks manager to stand_pos.
-        let kb_center = core.layout.kanban_board.center;
+        // 1. Clicking a machine's 3D Wall Kanban Board raycasts cleanly and walks manager to stand_pos.
+        let (primary_pod, primary_kb) = core
+            .layout
+            .primary_kanban_board()
+            .expect("default office has a primary machine kanban board");
+        let primary_host = primary_pod.host_name.clone();
+        let kb_center = primary_kb.center;
+        let stand_xz = Vec2::new(primary_kb.stand_pos.x, primary_kb.stand_pos.z);
         let sp = core
             .camera
             .world_to_screen(kb_center, 1280.0, 720.0)
             .expect("wall kanban board visible from isometric camera");
         core.handle_world_click(sp.x, sp.y, 1280.0, 720.0);
-        assert!(core.selected_kanban_board);
+        assert_eq!(
+            core.selected_kanban_host.as_deref(),
+            Some(primary_host.as_str())
+        );
         assert!(core.selected_agent_id.is_none());
         assert!(core.selected_host.is_none());
         let walk_goal = core
             .player
             .walk_target
             .expect("clicking wall kanban board should walk manager to stand_pos");
-        let stand_xz = Vec2::new(
-            core.layout.kanban_board.stand_pos.x,
-            core.layout.kanban_board.stand_pos.z,
-        );
         assert!(walk_goal.distance(stand_xz) < 0.25);
 
         // 2. [E] opens full-screen Kanban board when board is selected.
@@ -5334,8 +5720,7 @@ mod tests {
         assert_eq!(vis.done, 0);
 
         let card_id = core
-            .kanban_snapshot
-            .as_ref()
+            .active_kanban_snapshot()
             .unwrap()
             .cards
             .first()
@@ -5356,7 +5741,7 @@ mod tests {
         assert!(core.kanban_open);
 
         // Claim -> Review -> Approve via service/actions.
-        let svc = core.kanban_service.clone().unwrap();
+        let svc = core.active_kanban_service().unwrap();
         let agent = ActorKind::agent("worker-1");
         let _ = svc.claim_card(&card_id, "worker-1", &agent).unwrap();
         let _ = svc
@@ -5389,35 +5774,35 @@ mod tests {
         // Esc closes Kanban board back to 3D office; second Esc unselects board.
         core.handle_shortcut_key(KeyCode::Escape);
         assert!(!core.kanban_open);
-        assert!(core.selected_kanban_board);
+        assert!(core.selected_kanban_host.is_some());
         let (mut d4, _) = core.run_egui_frame(1280, 720, 1.0);
         d4.clear();
 
         core.handle_shortcut_key(KeyCode::Escape);
-        assert!(!core.selected_kanban_board);
+        assert!(core.selected_kanban_host.is_none());
 
         // [B] selects & walks to board, second [B] opens overlay.
         core.handle_shortcut_key(KeyCode::KeyB);
-        assert!(core.selected_kanban_board);
+        assert!(core.selected_kanban_host.is_some());
         assert!(!core.kanban_open);
         core.handle_shortcut_key(KeyCode::KeyB);
         assert!(core.kanban_open);
 
         // 5. UI dispatch persists session & lease state for stateless background reconciliation.
-        let svc = core.kanban_service.clone().unwrap();
+        let active_host = core.active_kanban_host().unwrap();
+        let svc = core.active_kanban_service().unwrap();
         let direct_disp = Arc::new(FactoryDispatcher::new(
             Arc::clone(&svc),
             Arc::new(mid_kanban::DirectProcessLauncher::new()),
         ));
-        core.kanban_dispatcher = Some(direct_disp);
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), direct_disp);
 
         let mut disp_req = NewCardRequest::new("Monitor test card", "Verify heartbeat monitor", "/tmp");
         disp_req.use_worktree = Some(false);
         disp_req.harness = Some("mock".to_string());
         core.handle_hud_actions(vec![HudAction::KanbanCreateCard(disp_req)]);
         let cid2 = core
-            .kanban_snapshot
-            .as_ref()
+            .active_kanban_snapshot()
             .unwrap()
             .cards
             .iter()
@@ -5460,17 +5845,15 @@ mod tests {
         );
         let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
         let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
-        core.kanban_service = Some(Arc::clone(&svc));
-        core.kanban_dispatcher = Some(disp);
-        core.refresh_kanban_now();
+        let active_host = core.active_kanban_host().unwrap();
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), disp);
 
         let mut req = NewCardRequest::new("UI Close Session", "Sleep then approve", "/tmp");
         req.use_worktree = Some(false);
         req.harness = Some("ui-sleep".to_string());
         core.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
         let cid = core
-            .kanban_snapshot
-            .as_ref()
+            .active_kanban_snapshot()
             .unwrap()
             .cards
             .first()
@@ -5517,7 +5900,7 @@ mod tests {
     #[test]
     fn kanban_ui_auto_detects_blocked_agent_and_renders_red_ticket() {
         let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
-        let svc = core.kanban_service.clone().unwrap();
+        let svc = core.active_kanban_service().unwrap();
 
         // Find the mock blocked agent session (mock workforce includes a Blocked agent!).
         let blocked_sess = core
@@ -5615,12 +5998,11 @@ mod tests {
         );
         let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
         let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
-        core.kanban_service = Some(Arc::clone(&svc));
-        core.kanban_dispatcher = Some(disp);
-        core.refresh_kanban_now();
+        let active_host = core.active_kanban_host().unwrap();
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), disp);
 
         // Auto-dispatch defaults to OFF.
-        assert!(!core.kanban_snapshot.as_ref().unwrap().auto_dispatch);
+        assert!(!core.active_kanban_snapshot().unwrap().auto_dispatch);
 
         // Create two TODO cards.
         for title in ["Auto Card 1", "Auto Card 2"] {
@@ -5639,7 +6021,7 @@ mod tests {
         let (mut d1, _) = core.run_egui_frame(1280, 720, 1.0);
         d1.clear();
         core.close_kanban_board();
-        core.selected_kanban_board = true;
+        core.selected_kanban_host = Some(active_host.clone());
         let (mut d2, _) = core.run_egui_frame(1280, 720, 1.0);
         d2.clear();
 
@@ -5655,7 +6037,7 @@ mod tests {
         // Toggle Auto-Dispatch ON -> card 1 is automatically dispatched; card 2 stays TODO due to max_wip = 1.
         core.handle_hud_actions(vec![HudAction::KanbanSetAutoDispatch(true)]);
         assert!(svc.auto_dispatch().unwrap());
-        assert!(core.kanban_snapshot.as_ref().unwrap().auto_dispatch);
+        assert!(core.active_kanban_snapshot().unwrap().auto_dispatch);
 
         let mut card1_dispatched = false;
         for _ in 0..40 {
@@ -5682,7 +6064,7 @@ mod tests {
         let (mut d3, _) = core.run_egui_frame(1280, 720, 1.0);
         d3.clear();
         core.close_kanban_board();
-        core.selected_kanban_board = true;
+        core.selected_kanban_host = Some(active_host.clone());
         let (mut d4, _) = core.run_egui_frame(1280, 720, 1.0);
         d4.clear();
 
@@ -5815,11 +6197,10 @@ mod tests {
         );
         let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
         let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
-        core.kanban_service = Some(Arc::clone(&svc));
-        core.kanban_dispatcher = Some(disp);
-        core.refresh_kanban_now();
+        let active_host = core.active_kanban_host().unwrap();
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), disp);
 
-        assert_eq!(core.kanban_snapshot.as_ref().unwrap().max_wip, 1);
+        assert_eq!(core.active_kanban_snapshot().unwrap().max_wip, 1);
 
         // Create 3 TODO cards.
         for title in ["WIP Card 1", "WIP Card 2", "WIP Card 3"] {
@@ -5853,7 +6234,7 @@ mod tests {
         // Increase WIP limit from 1 -> 2 via Kanban board UI action -> persists and dispatches Card 2.
         core.handle_hud_actions(vec![HudAction::KanbanSetMaxWip(2)]);
         assert_eq!(svc.max_wip().unwrap(), 2);
-        assert_eq!(core.kanban_snapshot.as_ref().unwrap().max_wip, 2);
+        assert_eq!(core.active_kanban_snapshot().unwrap().max_wip, 2);
 
         let mut card2_dispatched = false;
         for _ in 0..40 {
@@ -5899,13 +6280,11 @@ mod tests {
         ));
         let hot_svc = Arc::new(BoardService::with_probe(fcfg, hot_probe).unwrap());
         let hot_disp = Arc::new(FactoryDispatcher::new(Arc::clone(&hot_svc), launcher.clone()));
-        core.kanban_service = Some(Arc::clone(&hot_svc));
-        core.kanban_dispatcher = Some(hot_disp);
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&hot_svc), hot_disp);
         core.handle_hud_actions(vec![HudAction::KanbanSetMaxWip(8)]);
         assert_eq!(hot_svc.max_wip().unwrap(), 8);
         assert!(
-            core.kanban_snapshot
-                .as_ref()
+            core.active_kanban_snapshot()
                 .unwrap()
                 .resource_gate_denial()
                 .is_some(),
@@ -5917,7 +6296,7 @@ mod tests {
         let (mut d_hot_board, _) = core.run_egui_frame(1280, 720, 1.0);
         d_hot_board.clear();
         core.close_kanban_board();
-        core.selected_kanban_board = true;
+        core.selected_kanban_host = Some(active_host.clone());
         let (mut d_hot_menu, _) = core.run_egui_frame(1280, 720, 1.0);
         d_hot_menu.clear();
 
@@ -5976,9 +6355,8 @@ mod tests {
         // 1. UI instance #1 dispatches a card (launching a real OS child process).
         let mut core1 = MidMngmntCore::new(cfg1);
         let (svc1, launcher1, disp1) = make_factory(&state_dir);
-        core1.kanban_service = Some(Arc::clone(&svc1));
-        core1.kanban_dispatcher = Some(disp1);
-        core1.refresh_kanban_now();
+        let host1 = core1.active_kanban_host().unwrap();
+        core1.set_kanban_board_for_host(&host1, Arc::clone(&svc1), disp1);
 
         let mut req = NewCardRequest::new("Survive UI Restart", "Keep running across restart", "/tmp");
         req.use_worktree = Some(false);
@@ -6002,9 +6380,8 @@ mod tests {
         cfg2.kanban_state_dir = Some(state_dir.clone());
         let mut core2 = MidMngmntCore::new(cfg2);
         let (svc2, launcher2, disp2) = make_factory(&state_dir);
-        core2.kanban_service = Some(Arc::clone(&svc2));
-        core2.kanban_dispatcher = Some(disp2);
-        core2.refresh_kanban_now();
+        let host2 = core2.active_kanban_host().unwrap();
+        core2.set_kanban_board_for_host(&host2, Arc::clone(&svc2), disp2);
 
         // Trigger the periodic sweep/reconcile tick on UI #2 (>= 10s).
         core2.kanban_sweep_timer = 10.0;
@@ -6063,7 +6440,7 @@ mod tests {
             core.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
         }
 
-        let svc = core.kanban_service.clone().unwrap();
+        let svc = core.active_kanban_service().unwrap();
         let initial_ids: Vec<String> = svc
             .list_cards(Some(CardStatus::Todo))
             .unwrap()
@@ -6329,7 +6706,12 @@ mod tests {
             BoardService::with_probe(fcfg, Arc::new(mid_kanban::StaticResourceProbe::healthy()))
                 .unwrap(),
         );
-        core.kanban_service = Some(Arc::clone(&svc));
+        let disp = Arc::new(FactoryDispatcher::new(
+            Arc::clone(&svc),
+            Arc::new(mid_kanban::DirectProcessLauncher::new()),
+        ));
+        let active_host = core.active_kanban_host().unwrap();
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), disp);
         let mut todo_ids = Vec::new();
         for idx in 1..=16 {
             let c = svc
@@ -6744,7 +7126,7 @@ mod tests {
         let mut core = MidMngmntCore::new(cfg);
         core.allow_kanban_auto_dispatch = false;
 
-        let svc = core.kanban_service.clone().unwrap();
+        let svc = core.active_kanban_service().unwrap();
         let card = svc
             .create_card(
                 NewCardRequest::new("Review Surface Card", "Update v()", repo.to_string_lossy()),
@@ -7214,8 +7596,8 @@ mod tests {
         );
         let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
         let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
-        core.kanban_service = Some(Arc::clone(&svc));
-        core.kanban_dispatcher = Some(Arc::clone(&disp));
+        let active_host = core.active_kanban_host().unwrap();
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), Arc::clone(&disp));
 
         let human = ActorKind::human("davor");
         let agent = ActorKind::agent("worker-ui-del");
@@ -7455,8 +7837,8 @@ mod tests {
         cfg.kanban_state_dir = Some(tmp_state.clone());
         let mut core = MidMngmntCore::new(cfg);
         core.allow_kanban_auto_dispatch = false;
-        core.kanban_service = Some(Arc::clone(&svc));
-        core.kanban_dispatcher = Some(Arc::clone(&disp));
+        let active_host = core.active_kanban_host().unwrap();
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), Arc::clone(&disp));
         core.open_kanban_board(false);
 
         // 1. Approving conflicting card from UI queues auto-merge and moves card to IN_PROGRESS.
@@ -7636,5 +8018,116 @@ mod tests {
         core.show_speech_bubble(&idle_id, "Overlay silent test", 3.0, !core.kanban_open, false);
         assert!(core.speech_bubbles.contains_key(&idle_id));
         assert_eq!(core.voice.spoken_count(), count_before_overlay);
+    }
+
+    #[test]
+    fn one_exclusive_kanban_board_per_machine_end_to_end() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        core.allow_kanban_auto_dispatch = false;
+
+        // 1. Default 3-machine mock office (`alkonost`, `macbookpro`, `matrix`) must provision
+        //    exactly 3 exclusive Kanban boards backed by 3 separate SQLite DB files.
+        let machine_hosts: Vec<String> = core
+            .hosts
+            .iter()
+            .filter(|h| !mid_core::is_swarm_host_name(&h.name))
+            .map(|h| h.name.clone())
+            .collect();
+        assert_eq!(machine_hosts, vec!["alkonost", "macbookpro", "matrix"]);
+        assert_eq!(core.layout.kanban_boards().count(), 3);
+        assert_eq!(core.kanban_boards.len(), 3);
+
+        let mut db_paths = HashSet::new();
+        for host in &machine_hosts {
+            let svc = core
+                .kanban_service_for_host(host)
+                .expect("every machine must have an exclusive BoardService");
+            assert_eq!(svc.config().host_id, *host);
+            assert!(
+                db_paths.insert(svc.db_path().to_path_buf()),
+                "each machine must have a unique SQLite database file"
+            );
+            assert!(
+                core.layout.kanban_board_for_host(host).is_some(),
+                "each machine office must contain its own physical Wall Kanban Board"
+            );
+        }
+
+        // 2. Clicking each machine's 3D Wall Kanban Board selects THAT machine's board exclusively
+        //    and walks the manager to THAT board's stand_pos inside THAT machine's office.
+        for host in &machine_hosts {
+            let kb = *core.layout.kanban_board_for_host(host).unwrap();
+            let pod = core.layout.pod_for_host(host).unwrap();
+            assert!(pod.bounds.contains_point(Vec2::new(kb.stand_pos.x, kb.stand_pos.z)));
+
+            core.select_kanban_board_for_host_and_walk(host);
+            assert_eq!(core.selected_kanban_host.as_deref(), Some(host.as_str()));
+            let goal = core.player.walk_target.expect("should walk to machine board");
+            assert!(goal.distance(Vec2::new(kb.stand_pos.x, kb.stand_pos.z)) < 0.25);
+
+            // Only the selected machine's 3D visual reports `selected == true`.
+            let visuals = core.kanban_board_visuals();
+            for other in &machine_hosts {
+                assert_eq!(
+                    visuals[other].selected,
+                    other == host,
+                    "only {host}'s wall board should be marked selected"
+                );
+            }
+        }
+
+        // 3. Creating cards & editing WIP/auto-dispatch on `macbookpro` NEVER leaks to `alkonost` or `matrix`.
+        core.open_kanban_board_for_host("macbookpro", false);
+        assert!(core.kanban_open);
+        assert_eq!(core.selected_kanban_host.as_deref(), Some("macbookpro"));
+        let mut mbp_req = NewCardRequest::new("MacBook-only ticket", "Exclusive to macbookpro", "/tmp");
+        mbp_req.use_worktree = Some(false);
+        core.handle_hud_actions(vec![
+            HudAction::KanbanCreateCard(mbp_req),
+            HudAction::KanbanSetMaxWip(4),
+            HudAction::KanbanSetAutoDispatch(true),
+        ]);
+
+        let visuals_after_mbp = core.kanban_board_visuals();
+        assert_eq!(visuals_after_mbp["macbookpro"].todo, 1);
+        assert_eq!(visuals_after_mbp["alkonost"].todo, 0);
+        assert_eq!(visuals_after_mbp["matrix"].todo, 0);
+        assert_eq!(core.kanban_snapshots["macbookpro"].max_wip, 4);
+        assert_eq!(core.kanban_snapshots["alkonost"].max_wip, 2);
+        assert_eq!(core.kanban_snapshots["matrix"].max_wip, 2);
+        assert!(core.kanban_snapshots["macbookpro"].auto_dispatch);
+        assert!(!core.kanban_snapshots["alkonost"].auto_dispatch);
+        assert!(!core.kanban_snapshots["matrix"].auto_dispatch);
+
+        // Render full-screen Kanban overlay with machine switcher bar on `macbookpro`.
+        let (mut d_mbp, _) = core.run_egui_frame(1280, 720, 1.0);
+        d_mbp.clear();
+
+        // 4. Switching to `matrix`'s exclusive board via HudAction clears stale selection & banner
+        //    and displays `matrix`'s isolated cards.
+        core.handle_hud_actions(vec![HudAction::OpenKanbanBoard {
+            host_name: Some("matrix".to_string()),
+            open_create_modal: false,
+        }]);
+        assert_eq!(core.selected_kanban_host.as_deref(), Some("matrix"));
+        assert!(core.kanban_ui.selected_card_id.is_none());
+        assert!(core.active_kanban_snapshot().unwrap().cards.is_empty());
+
+        let mut mtx_req = NewCardRequest::new("Matrix-only ticket", "Exclusive to matrix", "/tmp");
+        mtx_req.use_worktree = Some(false);
+        core.handle_hud_actions(vec![HudAction::KanbanCreateCard(mtx_req)]);
+        assert_eq!(core.kanban_snapshots["matrix"].cards.len(), 1);
+        assert_eq!(core.kanban_snapshots["macbookpro"].cards.len(), 1);
+        assert_eq!(core.kanban_snapshots["alkonost"].cards.len(), 0);
+        assert_eq!(core.kanban_snapshots["matrix"].cards[0].host_id, "matrix");
+        assert_eq!(
+            core.kanban_snapshots["macbookpro"].cards[0].host_id,
+            "macbookpro"
+        );
+
+        // Render 3D office HUD frame showing all 3 machine world labels & minimap board icons.
+        core.close_kanban_board();
+        let (mut d_3d, _) = core.run_egui_frame(1280, 720, 1.0);
+        d_3d.clear();
     }
 }

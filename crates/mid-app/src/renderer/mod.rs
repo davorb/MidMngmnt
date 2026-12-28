@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use egui::{ClippedPrimitive, TexturesDelta};
 use glam::Vec3;
 use mid_core::{AgentSession, OfficeLayout, PlayerState, WorkerBreakSim};
+use std::collections::HashMap;
 use std::path::Path;
 use wgpu::util::DeviceExt;
 
@@ -86,7 +87,7 @@ pub struct OfficeRenderer {
     decal_ib_cap: usize,
 
     lights: [[f32; 4]; MAX_LIGHTS],
-    kanban_visual: KanbanBoardVisual,
+    kanban_visuals: HashMap<String, KanbanBoardVisual>,
     cfo_visual: CfoOfficeVisual,
     egui_renderer: EguiWgpuRenderer,
 }
@@ -372,14 +373,14 @@ impl OfficeRenderer {
             decal_vb_cap,
             decal_ib_cap,
             lights,
-            kanban_visual: KanbanBoardVisual::default(),
+            kanban_visuals: HashMap::new(),
             cfo_visual: CfoOfficeVisual::default(),
             egui_renderer,
         }
     }
 
-    pub fn set_kanban_visual(&mut self, visual: KanbanBoardVisual) {
-        self.kanban_visual = visual;
+    pub fn set_kanban_visuals(&mut self, visuals: HashMap<String, KanbanBoardVisual>) {
+        self.kanban_visuals = visuals;
     }
 
     pub fn set_cfo_visual(&mut self, visual: CfoOfficeVisual) {
@@ -507,7 +508,7 @@ impl OfficeRenderer {
                 sessions,
                 worker_sim,
                 player,
-                self.kanban_visual,
+                &self.kanban_visuals,
                 self.cfo_visual,
                 params.time_secs,
             );
@@ -520,7 +521,7 @@ impl OfficeRenderer {
                 selected_agent_id,
                 selected_host,
                 selected_cubicle_slot,
-                self.kanban_visual,
+                &self.kanban_visuals,
                 self.cfo_visual,
                 params.time_secs,
             );

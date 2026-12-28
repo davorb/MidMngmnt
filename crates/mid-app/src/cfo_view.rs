@@ -243,6 +243,7 @@ fn draw_cfo_header(
                     }
                     if header_btn(ui, "[KANBAN (B)]", COL_CYAN, BORDER_SLATE) {
                         actions.push(HudAction::OpenKanbanBoard {
+                            host_name: None,
                             open_create_modal: false,
                         });
                     }
@@ -814,6 +815,7 @@ fn draw_pipeline_and_latency_panel(
                     "Click to open Wall Kanban Board",
                 ) {
                     actions.push(HudAction::OpenKanbanBoard {
+                        host_name: None,
                         open_create_modal: false,
                     });
                 }
@@ -1027,6 +1029,7 @@ fn draw_executive_insights_panel(
                         && header_btn(ui, "[OPEN KANBAN BOARD ->]", COL_AMBER, COL_AMBER)
                     {
                         actions.push(HudAction::OpenKanbanBoard {
+                            host_name: None,
                             open_create_modal: false,
                         });
                     }
@@ -1616,6 +1619,7 @@ fn draw_delivery_quality_tab(
                         if resp.clicked() {
                             actions.push(HudAction::KanbanSelectCard(row.id.clone()));
                             actions.push(HudAction::OpenKanbanBoard {
+                                host_name: None,
                                 open_create_modal: false,
                             });
                         }

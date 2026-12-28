@@ -1,7 +1,7 @@
 use crate::camera::{CameraMode, OfficeCamera};
 use crate::cfo_metrics::{CfoReport, format_duration_compact};
 use crate::cfo_view::{CfoUiState, draw_fullscreen_cfo_workspace};
-use crate::kanban_view::{KanbanUiState, draw_fullscreen_kanban_workspace};
+use crate::kanban_view::{KanbanUiState, MachineBoardTab, draw_fullscreen_kanban_workspace};
 use crate::terminal_view::{
     FullscreenTerminalUiState, TerminalRenderSnapshot, draw_fullscreen_terminal_workspace,
 };
@@ -54,8 +54,9 @@ pub enum HudAction {
         command: String,
         host: Option<String>,
     },
-    SelectKanbanBoard,
+    SelectKanbanBoard(Option<String>),
     OpenKanbanBoard {
+        host_name: Option<String>,
         open_create_modal: bool,
     },
     CloseKanbanBoard,
@@ -130,13 +131,14 @@ pub struct HudState<'a> {
     pub selected_agent_id: Option<&'a str>,
     pub selected_host: Option<&'a str>,
     pub selected_cubicle_slot: Option<usize>,
-    pub selected_kanban_board: bool,
+    pub selected_kanban_host: Option<&'a str>,
     pub selected_cfo_office: bool,
     pub inspect_open: bool,
     pub kanban_open: bool,
     pub cfo_open: bool,
     pub cfo_report: Option<&'a CfoReport>,
     pub cfo_ui: &'a mut CfoUiState,
+    pub kanban_snapshots: &'a HashMap<String, BoardSnapshot>,
     pub kanban_snapshot: Option<&'a BoardSnapshot>,
     pub kanban_selected_events: &'a [CardEvent],
     pub kanban_review_preview: Option<&'a ReviewPreview>,
@@ -236,11 +238,35 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
     // When full-screen Kanban overlay is open, render the corporate-slate board workspace
     // cleanly without any 3D office HUD clutter bleeding through.
     if state.kanban_open {
+        let active_host = state
+            .selected_kanban_host
+            .or_else(|| state.kanban_snapshot.map(|s| s.host_id.as_str()));
+        let machine_tabs: Vec<MachineBoardTab> = state
+            .layout
+            .kanban_boards()
+            .map(|(pod, _)| {
+                let snap = state.kanban_snapshots.get(&pod.host_name);
+                let total_cards = snap.map(|s| s.cards.len()).unwrap_or(0);
+                let alerts = snap
+                    .map(|s| s.summary.blocked + s.summary.needs_attention)
+                    .unwrap_or(0);
+                MachineBoardTab {
+                    host_name: pod.host_name.clone(),
+                    is_local: pod.is_local,
+                    connected: pod.connected,
+                    accent_color: accent_to_color32(pod.accent_color),
+                    total_cards,
+                    alerts,
+                    is_active: active_host == Some(pod.host_name.as_str()),
+                }
+            })
+            .collect();
         draw_fullscreen_kanban_workspace(
             ctx,
             state.viewport_w,
             state.viewport_h,
             state.kanban_snapshot,
+            &machine_tabs,
             state.kanban_selected_events,
             state.kanban_review_preview,
             state.kanban_review_loading,
@@ -268,17 +294,15 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
     // 1. Floating World-Space Host Pod Banners (clickable to select a host/machine).
     draw_host_pod_banners(ctx, state, &mut actions);
 
-    // 1b. Clickable World-Space Wall Kanban Board Nameplate.
-    let kb_rect = draw_kanban_world_label(ctx, state, &mut actions);
+    // 1b. Clickable World-Space Wall Kanban Board Nameplates (one exclusive board per machine).
+    let kb_rects = draw_kanban_world_labels(ctx, state, &mut actions);
 
     // 1c. Clickable World-Space CFO Office Nameplate + Greeting Speech Bubble.
     let cfo_rect = draw_cfo_world_label(ctx, state, &mut actions);
 
     // 2. Diegetic World-Space Cubicle Agent Labels + Speech Bubbles (avoiding Kanban & CFO labels).
-    let mut reserved_world_rects = Vec::with_capacity(2);
-    if let Some(r) = kb_rect {
-        reserved_world_rects.push(r);
-    }
+    let mut reserved_world_rects = Vec::with_capacity(kb_rects.len() + 1);
+    reserved_world_rects.extend(kb_rects);
     if let Some(r) = cfo_rect {
         reserved_world_rects.push(r);
     }
@@ -466,151 +490,160 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<
     }
 }
 
-fn draw_kanban_world_label(
+fn draw_kanban_world_labels(
     ctx: &Context,
     state: &HudState<'_>,
     actions: &mut Vec<HudAction>,
-) -> Option<egui::Rect> {
-    let kb = state.layout.kanban_board;
-    let screen_pos =
-        state
-            .camera
-            .world_to_screen(kb.label_anchor, state.viewport_w, state.viewport_h)?;
-    if screen_pos.x < 40.0
-        || screen_pos.x > state.viewport_w - 40.0
-        || screen_pos.y < 24.0
-        || screen_pos.y > state.viewport_h - 60.0
-    {
-        return None;
-    }
-
-    let summary = state.kanban_snapshot.map(|s| &s.summary);
-    let todo = summary.map(|s| s.todo).unwrap_or(0);
-    let prog = summary.map(|s| s.in_progress).unwrap_or(0);
-    let rev = summary.map(|s| s.in_review).unwrap_or(0);
-    let done = summary.map(|s| s.done).unwrap_or(0);
-    let blocked = summary.map(|s| s.blocked).unwrap_or(0);
-    let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
-    let auto_dispatch = state.kanban_snapshot.is_some_and(|s| s.auto_dispatch);
-    let alert = attn > 0 || blocked > 0;
-
-    let border_col = if alert {
-        COL_BLOCKED
-    } else if state.selected_kanban_board {
-        COL_PHOSPHOR
-    } else {
-        Color32::from_rgb(96, 165, 250)
-    };
-    let stroke_w = if state.selected_kanban_board || alert {
-        2.0
-    } else {
-        1.4
-    };
-
+) -> Vec<egui::Rect> {
     let hud_exclusions = build_hud_exclusion_rects(
         state.viewport_w,
         state.viewport_h,
         state.selected_agent_id.is_some()
             || state.selected_host.is_some()
-            || state.selected_kanban_board
+            || state.selected_kanban_host.is_some()
             || state.selected_cfo_office,
         state.memo_toast.is_some(),
     );
-    let (label_pos, kb_label_rect) = place_world_rect(
-        Pos2::new(screen_pos.x, screen_pos.y - 4.0),
-        Vec2::new(194.0, 44.0),
-        state.viewport_w,
-        state.viewport_h,
-        &hud_exclusions,
-        &[],
-        &[],
-        &LABEL_CANDIDATE_OFFSETS,
-    );
+    let mut placed_rects = Vec::new();
 
-    egui::Area::new(egui::Id::unique("kanban_wall_world_label"))
-        .fade_in(false)
-        .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(label_pos)
-        .order(egui::Order::Background)
-        .show(ctx, |ui| {
-            let resp = Frame::new()
-                .fill(if state.selected_kanban_board {
-                    Color32::from_rgba_premultiplied(20, 34, 42, 244)
-                } else {
-                    Color32::from_rgba_premultiplied(13, 21, 28, 228)
-                })
-                .stroke(Stroke::new(stroke_w, border_col))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("WALL KANBAN BOARD [B]")
-                                .font(FontId::monospace(10.5))
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.horizontal(|ui| {
+    for (idx, (pod, kb)) in state.layout.kanban_boards().enumerate() {
+        let Some(screen_pos) =
+            state
+                .camera
+                .world_to_screen(kb.label_anchor, state.viewport_w, state.viewport_h)
+        else {
+            continue;
+        };
+        if screen_pos.x < 40.0
+            || screen_pos.x > state.viewport_w - 40.0
+            || screen_pos.y < 24.0
+            || screen_pos.y > state.viewport_h - 60.0
+        {
+            continue;
+        }
+
+        let is_selected = state.selected_kanban_host == Some(pod.host_name.as_str());
+        let snap = state.kanban_snapshots.get(&pod.host_name);
+        let summary = snap.map(|s| &s.summary);
+        let todo = summary.map(|s| s.todo).unwrap_or(0);
+        let prog = summary.map(|s| s.in_progress).unwrap_or(0);
+        let rev = summary.map(|s| s.in_review).unwrap_or(0);
+        let done = summary.map(|s| s.done).unwrap_or(0);
+        let blocked = summary.map(|s| s.blocked).unwrap_or(0);
+        let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
+        let auto_dispatch = snap.is_some_and(|s| s.auto_dispatch);
+        let alert = attn > 0 || blocked > 0;
+        let host_accent = accent_to_color32(pod.accent_color);
+
+        let border_col = if alert {
+            COL_BLOCKED
+        } else if is_selected {
+            COL_PHOSPHOR
+        } else {
+            host_accent
+        };
+        let stroke_w = if is_selected || alert { 2.0 } else { 1.4 };
+
+        let title = format!("{} BOARD", pod.host_name.to_ascii_uppercase());
+        let box_w = ((title.len() as f32) * 7.2 + 24.0).clamp(144.0, 224.0);
+        let (label_pos, kb_label_rect) = place_world_rect(
+            Pos2::new(screen_pos.x, screen_pos.y - 4.0),
+            Vec2::new(box_w, 42.0),
+            state.viewport_w,
+            state.viewport_h,
+            &hud_exclusions,
+            &placed_rects,
+            &[],
+            &LABEL_CANDIDATE_OFFSETS,
+        );
+        placed_rects.push(kb_label_rect);
+
+        egui::Area::new(egui::Id::unique(("kanban_wall_world_label", idx, &pod.host_name)))
+            .fade_in(false)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(label_pos)
+            .order(egui::Order::Background)
+            .show(ctx, |ui| {
+                let resp = Frame::new()
+                    .fill(if is_selected {
+                        Color32::from_rgba_premultiplied(20, 34, 42, 244)
+                    } else {
+                        Color32::from_rgba_premultiplied(13, 21, 28, 228)
+                    })
+                    .stroke(Stroke::new(stroke_w, border_col))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new(format!("T:{todo}"))
-                                    .font(FontId::monospace(9.5))
-                                    .color(Color32::from_rgb(96, 165, 250)),
+                                RichText::new(&title)
+                                    .font(FontId::monospace(10.0))
+                                    .strong()
+                                    .color(if is_selected { TEXT_PRIMARY } else { host_accent }),
                             );
-                            ui.label(
-                                RichText::new(format!("P:{prog}"))
-                                    .font(FontId::monospace(9.5))
-                                    .color(COL_WORKING),
-                            );
-                            ui.label(
-                                RichText::new(format!("R:{rev}"))
-                                    .font(FontId::monospace(9.5))
-                                    .color(COL_SWARM),
-                            );
-                            ui.label(
-                                RichText::new(format!("D:{done}"))
-                                    .font(FontId::monospace(9.5))
-                                    .color(COL_IDLE),
-                            );
-                            if blocked > 0 {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("BLK:{blocked}"))
+                                    RichText::new(format!("T:{todo}"))
                                         .font(FontId::monospace(9.5))
-                                        .strong()
-                                        .color(COL_BLOCKED),
+                                        .color(Color32::from_rgb(96, 165, 250)),
                                 );
-                            }
-                            if attn > 0 {
                                 ui.label(
-                                    RichText::new(format!("!{attn}"))
+                                    RichText::new(format!("P:{prog}"))
                                         .font(FontId::monospace(9.5))
-                                        .strong()
-                                        .color(COL_BLOCKED),
+                                        .color(COL_WORKING),
                                 );
-                            }
-                            if auto_dispatch {
                                 ui.label(
-                                    RichText::new("AUTO")
+                                    RichText::new(format!("R:{rev}"))
                                         .font(FontId::monospace(9.5))
-                                        .strong()
-                                        .color(COL_PHOSPHOR),
+                                        .color(COL_SWARM),
                                 );
-                            }
+                                ui.label(
+                                    RichText::new(format!("D:{done}"))
+                                        .font(FontId::monospace(9.5))
+                                        .color(COL_IDLE),
+                                );
+                                if blocked > 0 {
+                                    ui.label(
+                                        RichText::new(format!("BLK:{blocked}"))
+                                            .font(FontId::monospace(9.5))
+                                            .strong()
+                                            .color(COL_BLOCKED),
+                                    );
+                                }
+                                if attn > 0 {
+                                    ui.label(
+                                        RichText::new(format!("!{attn}"))
+                                            .font(FontId::monospace(9.5))
+                                            .strong()
+                                            .color(COL_BLOCKED),
+                                    );
+                                }
+                                if auto_dispatch {
+                                    ui.label(
+                                        RichText::new("AUTO")
+                                            .font(FontId::monospace(9.5))
+                                            .strong()
+                                            .color(COL_PHOSPHOR),
+                                    );
+                                }
+                            });
                         });
-                    });
-                })
-                .response
-                .interact(egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
 
-            if resp.double_clicked() {
-                actions.push(HudAction::OpenKanbanBoard {
-                    open_create_modal: false,
-                });
-            } else if resp.clicked() {
-                actions.push(HudAction::SelectKanbanBoard);
-            }
-        });
-    Some(kb_label_rect)
+                if resp.double_clicked() {
+                    actions.push(HudAction::OpenKanbanBoard {
+                        host_name: Some(pod.host_name.clone()),
+                        open_create_modal: false,
+                    });
+                } else if resp.clicked() {
+                    actions.push(HudAction::SelectKanbanBoard(Some(pod.host_name.clone())));
+                }
+            });
+    }
+    placed_rects
 }
 
 const CFO_BUBBLE_CANDIDATE_OFFSETS: [(f32, f32); 12] = [
@@ -660,7 +693,7 @@ fn draw_cfo_world_label(
         state.viewport_h,
         state.selected_agent_id.is_some()
             || state.selected_host.is_some()
-            || state.selected_kanban_board
+            || state.selected_kanban_host.is_some()
             || state.selected_cfo_office,
         state.memo_toast.is_some(),
     );
@@ -941,7 +974,7 @@ fn draw_world_labels(
         state.viewport_h,
         state.selected_agent_id.is_some()
             || state.selected_host.is_some()
-            || state.selected_kanban_board
+            || state.selected_kanban_host.is_some()
             || state.selected_cfo_office,
         state.memo_toast.is_some(),
     );
@@ -1418,6 +1451,7 @@ fn draw_top_right_action_menu(
                         }
                         if menu_row(ui, "[B] WALL KANBAN", Color32::from_rgb(96, 165, 250)) {
                             actions.push(HudAction::OpenKanbanBoard {
+                                host_name: None,
                                 open_create_modal: false,
                             });
                         }
@@ -1442,19 +1476,28 @@ fn draw_top_right_action_menu(
         return;
     }
 
-    if state.selected_kanban_board {
-        let summary = state.kanban_snapshot.map(|s| &s.summary);
-        let max_wip = state.kanban_snapshot.map(|s| s.max_wip).unwrap_or(2);
+    if let Some(kb_host) = state.selected_kanban_host {
+        let snap = state
+            .kanban_snapshots
+            .get(kb_host)
+            .or(state.kanban_snapshot);
+        let summary = snap.map(|s| &s.summary);
+        let max_wip = snap.map(|s| s.max_wip).unwrap_or(2);
         let todo = summary.map(|s| s.todo).unwrap_or(0);
         let prog = summary.map(|s| s.in_progress).unwrap_or(0);
         let rev = summary.map(|s| s.in_review).unwrap_or(0);
         let done = summary.map(|s| s.done).unwrap_or(0);
         let blocked = summary.map(|s| s.blocked).unwrap_or(0);
         let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
+        let pod_accent = state
+            .layout
+            .pod_for_host(kb_host)
+            .map(|p| accent_to_color32(p.accent_color))
+            .unwrap_or(COL_PHOSPHOR);
         let border_col = if attn > 0 || blocked > 0 {
             COL_BLOCKED
         } else {
-            COL_PHOSPHOR
+            pod_accent
         };
 
         egui::Area::new(egui::Id::unique("context_action_menu"))
@@ -1491,11 +1534,17 @@ fn draw_top_right_action_menu(
                                     ui.with_layout(
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.label(
-                                                RichText::new("> WALL KANBAN BOARD")
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "> KANBAN: {}",
+                                                        kb_host.to_ascii_uppercase()
+                                                    ))
                                                     .font(FontId::monospace(11.0))
                                                     .strong()
                                                     .color(border_col),
+                                                )
+                                                .truncate(),
                                             );
                                         },
                                     );
@@ -1530,18 +1579,20 @@ fn draw_top_right_action_menu(
 
                         if menu_row(ui, "[E] INSPECT BOARD", COL_PHOSPHOR) {
                             actions.push(HudAction::OpenKanbanBoard {
+                                host_name: Some(kb_host.to_string()),
                                 open_create_modal: false,
                             });
                         }
                         if menu_row(ui, "[+ NEW CARD]", Color32::from_rgb(96, 165, 250)) {
                             actions.push(HudAction::OpenKanbanBoard {
+                                host_name: Some(kb_host.to_string()),
                                 open_create_modal: true,
                             });
                         }
                         if menu_row(ui, "[DISPATCH NEXT]", COL_IDLE) {
                             actions.push(HudAction::KanbanDispatchNext);
                         }
-                        if let Some(snap) = state.kanban_snapshot {
+                        if let Some(snap) = snap {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("WIP LIMIT:")
@@ -1961,22 +2012,39 @@ fn draw_top_right_action_menu(
                                     .font(FontId::monospace(9.5))
                                     .color(TEXT_MUTED),
                             );
-                        } else if !connected {
-                            ui.label(
-                                RichText::new("HOST OFFLINE")
-                                    .font(FontId::monospace(11.0))
-                                    .strong()
-                                    .color(COL_BLOCKED),
-                            );
-                            ui.label(
-                                RichText::new("CONNECT IN HERDR-CORE TO SPAWN")
-                                    .font(FontId::monospace(9.5))
-                                    .color(TEXT_MUTED),
-                            );
-                        } else if menu_row(ui, "[N] NEW AGENT", COL_PHOSPHOR) {
-                            actions.push(HudAction::OpenSpawnModal {
-                                host: Some(host_name.to_string()),
-                            });
+                        } else {
+                            let kb_count = state
+                                .kanban_snapshots
+                                .get(host_name)
+                                .map(|s| s.cards.len())
+                                .unwrap_or(0);
+                            if menu_row(
+                                ui,
+                                &format!("[B] KANBAN BOARD ({kb_count})"),
+                                Color32::from_rgb(96, 165, 250),
+                            ) {
+                                actions.push(HudAction::OpenKanbanBoard {
+                                    host_name: Some(host_name.to_string()),
+                                    open_create_modal: false,
+                                });
+                            }
+                            if !connected {
+                                ui.label(
+                                    RichText::new("HOST OFFLINE")
+                                        .font(FontId::monospace(11.0))
+                                        .strong()
+                                        .color(COL_BLOCKED),
+                                );
+                                ui.label(
+                                    RichText::new("CONNECT IN HERDR-CORE TO SPAWN")
+                                        .font(FontId::monospace(9.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            } else if menu_row(ui, "[N] NEW AGENT", COL_PHOSPHOR) {
+                                actions.push(HudAction::OpenSpawnModal {
+                                    host: Some(host_name.to_string()),
+                                });
+                            }
                         }
 
                         ui.add_space(4.0);
@@ -2185,15 +2253,11 @@ fn draw_bottom_right_minimap(
                         if small_btn_accent(ui, "[G] SWARM", state.swarm_enabled, COL_SWARM) {
                             actions.push(HudAction::ToggleSwarm);
                         }
-                        let kb_attn = state
-                            .kanban_snapshot
-                            .map(|s| s.summary.needs_attention)
-                            .unwrap_or(0);
-                        let kb_blocked = state
-                            .kanban_snapshot
-                            .map(|s| s.summary.blocked)
-                            .unwrap_or(0);
-                        let kb_alerts = kb_attn + kb_blocked;
+                        let kb_alerts: usize = state
+                            .kanban_snapshots
+                            .values()
+                            .map(|s| s.summary.needs_attention + s.summary.blocked)
+                            .sum();
                         let kb_lbl = if kb_alerts > 0 {
                             format!("[B] BOARD !{kb_alerts}")
                         } else {
@@ -2207,15 +2271,16 @@ fn draw_bottom_right_minimap(
                         if small_btn_accent(
                             ui,
                             &kb_lbl,
-                            state.selected_kanban_board || kb_alerts > 0,
+                            state.selected_kanban_host.is_some() || kb_alerts > 0,
                             kb_accent,
                         ) {
-                            if state.selected_kanban_board {
+                            if let Some(host) = state.selected_kanban_host {
                                 actions.push(HudAction::OpenKanbanBoard {
+                                    host_name: Some(host.to_string()),
                                     open_create_modal: false,
                                 });
                             } else {
-                                actions.push(HudAction::SelectKanbanBoard);
+                                actions.push(HudAction::SelectKanbanBoard(None));
                             }
                         }
                         if small_btn_accent(
@@ -2420,30 +2485,41 @@ fn draw_bottom_right_minimap(
                             );
                         }
 
-                        // Wall Kanban Board icon on the North Back Wall (northwest alcove).
-                        let kb = state.layout.kanban_board;
-                        let kb_left = project_iso(kb.center.x - kb.width * 0.5, state.layout.min_z + 0.15);
-                        let kb_right = project_iso(kb.center.x + kb.width * 0.5, state.layout.min_z + 0.15);
-                        let kb_mid = project_iso(kb.center.x, state.layout.min_z + 0.35);
-                        let kb_attn = state
-                            .kanban_snapshot
-                            .map(|s| s.summary.needs_attention)
-                            .unwrap_or(0);
-                        let kb_col = if kb_attn > 0 {
-                            COL_BLOCKED
-                        } else if state.selected_kanban_board {
-                            COL_PHOSPHOR
-                        } else {
-                            Color32::from_rgb(96, 165, 250)
-                        };
-                        painter.line_segment(
-                            [kb_left, kb_right],
-                            Stroke::new(if state.selected_kanban_board { 4.2 } else { 3.0 }, kb_col),
-                        );
-                        painter.circle_filled(kb_mid, 3.0, kb_col);
-                        if state.selected_kanban_board {
-                            let r = 5.4 + (state.time_secs * 5.0).sin() * 0.9;
-                            painter.circle_stroke(kb_mid, r, Stroke::new(1.3, kb_col));
+                        // Exclusive Wall Kanban Board icons mounted on the West interior wall of every machine office.
+                        let mut minimap_kbs: Vec<(&str, Pos2)> = Vec::new();
+                        for (pod, kb) in state.layout.kanban_boards() {
+                            let right = kb.right_axis();
+                            let hw = kb.width * 0.5;
+                            let p0 = kb.center - right * hw + kb.normal * 0.12;
+                            let p1 = kb.center + right * hw + kb.normal * 0.12;
+                            let pm = kb.center + kb.normal * 0.30;
+                            let kb_a = project_iso(p0.x, p0.z);
+                            let kb_b = project_iso(p1.x, p1.z);
+                            let kb_mid = project_iso(pm.x, pm.z);
+                            let is_sel_kb =
+                                state.selected_kanban_host == Some(pod.host_name.as_str());
+                            let kb_alerts = state
+                                .kanban_snapshots
+                                .get(&pod.host_name)
+                                .map(|s| s.summary.needs_attention + s.summary.blocked)
+                                .unwrap_or(0);
+                            let kb_col = if kb_alerts > 0 {
+                                COL_BLOCKED
+                            } else if is_sel_kb {
+                                COL_PHOSPHOR
+                            } else {
+                                Color32::from_rgb(96, 165, 250)
+                            };
+                            painter.line_segment(
+                                [kb_a, kb_b],
+                                Stroke::new(if is_sel_kb { 3.8 } else { 2.6 }, kb_col),
+                            );
+                            painter.circle_filled(kb_mid, 2.6, kb_col);
+                            if is_sel_kb {
+                                let r = 5.0 + (state.time_secs * 5.0).sin() * 0.8;
+                                painter.circle_stroke(kb_mid, r, Stroke::new(1.3, kb_col));
+                            }
+                            minimap_kbs.push((pod.host_name.as_str(), kb_mid));
                         }
 
                         // Cubicle slots
@@ -2545,42 +2621,43 @@ fn draw_bottom_right_minimap(
                             TEXT_MUTED,
                         );
 
-                        // Hover tooltip for CFO room / Kanban board on the minimap.
+                        // Hover tooltip for CFO room / per-machine Kanban boards on the minimap.
+                        let nearest_kb = |p: Pos2| -> Option<(&str, f32)> {
+                            minimap_kbs
+                                .iter()
+                                .map(|&(host, pos)| (host, pos.distance(p)))
+                                .filter(|(_, d)| *d < 12.0)
+                                .min_by(|a, b| a.1.total_cmp(&b.1))
+                        };
                         if let Some(hover_pos) = resp.hover_pos() {
                             let cfo_pos = project_iso(
                                 state.layout.cfo_office.desk_pos.x,
                                 state.layout.cfo_office.desk_pos.z,
                             );
-                            let kb_pos = project_iso(
-                                state.layout.kanban_board.center.x,
-                                state.layout.min_z + 0.35,
-                            );
                             if cfo_pos.distance(hover_pos) < 16.0 {
                                 resp.clone().on_hover_text(
                                     "CFO Executive Building [O] — Click to cross corridor, double-click for Analytics Briefing",
                                 );
-                            } else if kb_pos.distance(hover_pos) < 14.0 {
-                                resp.clone().on_hover_text(
-                                    "Wall Kanban Board [B] — Click to visit, double-click to open",
-                                );
+                            } else if let Some((kb_host, _)) = nearest_kb(hover_pos) {
+                                resp.clone().on_hover_text(format!(
+                                    "{} Kanban Board [B] — Click to visit, double-click to open",
+                                    kb_host.to_ascii_uppercase()
+                                ));
                             }
                         }
 
-                        // Clicking near the Wall Kanban icon, CFO room, or an agent dot selects them;
-                        // double-clicking the CFO room or Wall Kanban opens their full-screen workspace directly!
+                        // Clicking near a machine's Wall Kanban icon, CFO room, or an agent dot selects them;
+                        // double-clicking the CFO room or a machine's Wall Kanban opens its full-screen workspace directly!
                         if resp.double_clicked()
                             && let Some(pos) = resp.interact_pointer_pos()
                         {
-                            let kb_pos = project_iso(
-                                state.layout.kanban_board.center.x,
-                                state.layout.min_z + 0.35,
-                            );
                             let cfo_pos = project_iso(
                                 state.layout.cfo_office.desk_pos.x,
                                 state.layout.cfo_office.desk_pos.z,
                             );
-                            if kb_pos.distance(pos) < 14.0 {
+                            if let Some((kb_host, _)) = nearest_kb(pos) {
                                 actions.push(HudAction::OpenKanbanBoard {
+                                    host_name: Some(kb_host.to_string()),
                                     open_create_modal: false,
                                 });
                             } else if cfo_pos.distance(pos) < 16.0 {
@@ -2589,16 +2666,14 @@ fn draw_bottom_right_minimap(
                         } else if resp.clicked()
                             && let Some(pos) = resp.interact_pointer_pos()
                         {
-                            let kb_pos = project_iso(
-                                state.layout.kanban_board.center.x,
-                                state.layout.min_z + 0.35,
-                            );
                             let cfo_pos = project_iso(
                                 state.layout.cfo_office.desk_pos.x,
                                 state.layout.cfo_office.desk_pos.z,
                             );
-                            if kb_pos.distance(pos) < 14.0 {
-                                actions.push(HudAction::SelectKanbanBoard);
+                            if let Some((kb_host, _)) = nearest_kb(pos) {
+                                actions.push(HudAction::SelectKanbanBoard(Some(
+                                    kb_host.to_string(),
+                                )));
                             } else if cfo_pos.distance(pos) < 16.0 {
                                 actions.push(HudAction::SelectCfoOffice);
                             } else {
@@ -2919,6 +2994,7 @@ mod tests {
         let mut spawn_host = String::new();
         let waveform_bars = [0.0_f32; 32];
         let speech_bubbles = HashMap::new();
+        let kanban_snapshots = HashMap::new();
 
         let mut last_output = None;
         for _ in 0..2 {
@@ -2944,13 +3020,14 @@ mod tests {
                     selected_agent_id: None,
                     selected_host: None,
                     selected_cubicle_slot: None,
-                    selected_kanban_board: false,
+                    selected_kanban_host: None,
                     selected_cfo_office: false,
                     inspect_open: false,
                     kanban_open: false,
                     cfo_open: false,
                     cfo_report: None,
                     cfo_ui: &mut cfo_ui,
+                    kanban_snapshots: &kanban_snapshots,
                     kanban_snapshot: None,
                     kanban_selected_events: &[],
                     kanban_review_preview: None,
@@ -3100,6 +3177,7 @@ mod tests {
         let mut spawn_host = String::new();
         let waveform_bars = [0.25_f32; 32];
         let speech_bubbles = HashMap::new();
+        let kanban_snapshots = HashMap::new();
 
         fn find_label_center(shapes: &[egui::epaint::ClippedShape], target: &str) -> Option<Pos2> {
             fn walk(shape: &egui::epaint::Shape, target: &str) -> Option<Pos2> {
@@ -3146,13 +3224,14 @@ mod tests {
                     selected_agent_id: None,
                     selected_host: None,
                     selected_cubicle_slot: None,
-                    selected_kanban_board: false,
+                    selected_kanban_host: None,
                     selected_cfo_office: false,
                     inspect_open: false,
                     kanban_open: false,
                     cfo_open: false,
                     cfo_report: None,
                     cfo_ui: &mut cfo_ui,
+                    kanban_snapshots: &kanban_snapshots,
                     kanban_snapshot: None,
                     kanban_selected_events: &[],
                     kanban_review_preview: None,
@@ -3232,13 +3311,14 @@ mod tests {
                         selected_agent_id: None,
                         selected_host: None,
                         selected_cubicle_slot: None,
-                        selected_kanban_board: false,
+                        selected_kanban_host: None,
                         selected_cfo_office: false,
                         inspect_open: false,
                         kanban_open: false,
                         cfo_open: false,
                         cfo_report: None,
                         cfo_ui: &mut cfo_ui,
+                        kanban_snapshots: &kanban_snapshots,
                         kanban_snapshot: None,
                         kanban_selected_events: &[],
                         kanban_review_preview: None,
@@ -3297,13 +3377,14 @@ mod tests {
                 selected_agent_id: None,
                 selected_host: None,
                 selected_cubicle_slot: None,
-                selected_kanban_board: false,
+                selected_kanban_host: None,
                 selected_cfo_office: false,
                 inspect_open: false,
                 kanban_open: false,
                 cfo_open: false,
                 cfo_report: None,
                 cfo_ui: &mut cfo_ui,
+                kanban_snapshots: &kanban_snapshots,
                 kanban_snapshot: None,
                 kanban_selected_events: &[],
                 kanban_review_preview: None,
