@@ -32,6 +32,18 @@ const COL_RED_SOFT: Color32 = Color32::from_rgb(252, 178, 172);
 const COL_PHOSPHOR: Color32 = Color32::from_rgb(126, 246, 168);
 
 const HARNESS_PRESETS: [&str; 4] = ["agy", "claude", "codex", "mock"];
+pub const MAX_UI_WIP_LIMIT: usize = 99;
+
+/// Parse and validate a user-entered WIP limit string (`1..=MAX_UI_WIP_LIMIT`).
+pub fn parse_wip_limit_input(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<usize>() {
+        Ok(v) if (1..=MAX_UI_WIP_LIMIT).contains(&v) => Ok(v),
+        Ok(0) => Err("WIP limit must be at least 1.".to_string()),
+        Ok(_) => Err(format!("WIP limit must be at most {MAX_UI_WIP_LIMIT}.")),
+        Err(_) => Err("WIP limit must be a positive integer.".to_string()),
+    }
+}
 
 /// Form state for the Create-Card modal inside the full-screen Kanban workspace.
 #[derive(Debug, Clone)]
@@ -156,6 +168,9 @@ pub struct KanbanUiState {
     pub selected_card_id: Option<String>,
     pub create_modal_open: bool,
     pub create_form: CreateCardForm,
+    pub wip_edit_active: bool,
+    pub wip_edit_just_opened: bool,
+    pub wip_limit_input: String,
     pub approve_note: String,
     pub reject_note: String,
     pub reject_validation_error: Option<String>,
@@ -363,18 +378,22 @@ fn draw_kanban_header(
                 );
                 ui.add_space(8.0);
                 if let Some(snap) = snapshot {
-                    let wip_full = snap.summary.in_progress >= snap.max_wip;
-                    let wip_col = if wip_full { COL_PROG } else { COL_DONE };
                     badge_pill(
                         ui,
                         &format!("HOST: {}", snap.host_id.to_ascii_uppercase()),
                         COL_TODO,
                     );
-                    badge_pill(
-                        ui,
-                        &format!("WIP: {}/{}", snap.summary.in_progress, snap.max_wip),
-                        wip_col,
-                    );
+                    wip_limit_control(ui, snap, ui_state, actions);
+                    if let Some(reason) = snap.resource_gate_denial() {
+                        badge_pill_with_hover(
+                            ui,
+                            "RES CAP",
+                            COL_RED,
+                            &format!(
+                                "{reason} — host resource gate caps new claims regardless of WIP limit"
+                            ),
+                        );
+                    }
                     if snap.summary.blocked > 0 {
                         badge_pill(
                             ui,
@@ -1349,6 +1368,178 @@ fn badge_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
+fn badge_pill_with_hover(ui: &mut egui::Ui, text: &str, color: Color32, hover: &str) {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            28,
+        ))
+        .stroke(Stroke::new(1.0, color))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::monospace(10.0))
+                    .strong()
+                    .color(color),
+            )
+            .on_hover_text(hover);
+        });
+}
+
+fn wip_limit_control(
+    ui: &mut egui::Ui,
+    snap: &BoardSnapshot,
+    ui_state: &mut KanbanUiState,
+    actions: &mut Vec<HudAction>,
+) {
+    let res_gated = snap.resource_gate_denial().is_some();
+    let wip_full = snap.summary.in_progress >= snap.max_wip;
+    let accent = if res_gated {
+        COL_RED
+    } else if wip_full {
+        COL_PROG
+    } else {
+        COL_DONE
+    };
+    let tooltip = "Edit max concurrent IN_PROGRESS cards (use -/+ or click number to type). Does not override host CPU/RAM/VRAM safety limits.";
+
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            26,
+        ))
+        .stroke(Stroke::new(1.0, accent))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.label(
+                    RichText::new(format!("WIP: {}/", snap.summary.in_progress))
+                        .font(FontId::monospace(10.0))
+                        .strong()
+                        .color(accent),
+                )
+                .on_hover_text(tooltip);
+
+                if ui_state.wip_edit_active {
+                    let edit_resp = ui
+                        .add(
+                            TextEdit::singleline(&mut ui_state.wip_limit_input)
+                                .desired_width(28.0)
+                                .font(FontId::monospace(10.0)),
+                        )
+                        .on_hover_text("Enter WIP limit (1-99), Enter to apply, Esc to cancel");
+                    if ui_state.wip_edit_just_opened {
+                        edit_resp.request_focus();
+                        ui_state.wip_edit_just_opened = false;
+                    }
+                    let ok_clicked = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("OK")
+                                    .font(FontId::monospace(9.5))
+                                    .strong()
+                                    .color(COL_DONE),
+                            )
+                            .fill(Color32::from_rgb(20, 29, 36))
+                            .stroke(Stroke::new(0.8, COL_DONE))
+                            .min_size(Vec2::new(22.0, 16.0)),
+                        )
+                        .clicked();
+
+                    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let enter_pressed =
+                        edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    if esc_pressed {
+                        ui_state.wip_edit_active = false;
+                    } else if ok_clicked || enter_pressed || edit_resp.lost_focus() {
+                        match parse_wip_limit_input(&ui_state.wip_limit_input) {
+                            Ok(val) => {
+                                if val != snap.max_wip {
+                                    actions.push(HudAction::KanbanSetMaxWip(val));
+                                }
+                            }
+                            Err(err) => {
+                                ui_state.last_status_banner = Some(err);
+                            }
+                        }
+                        ui_state.wip_edit_active = false;
+                    }
+                } else {
+                    if ui
+                        .add_enabled(
+                            snap.max_wip > 1,
+                            egui::Button::new(
+                                RichText::new("-")
+                                    .font(FontId::monospace(10.0))
+                                    .strong()
+                                    .color(TEXT_BRIGHT),
+                            )
+                            .fill(Color32::from_rgb(18, 26, 33))
+                            .stroke(Stroke::new(0.8, BORDER_SLATE))
+                            .min_size(Vec2::new(16.0, 16.0)),
+                        )
+                        .on_hover_text("Decrease WIP limit (does not override CPU/RAM/VRAM limits)")
+                        .clicked()
+                    {
+                        actions.push(HudAction::KanbanSetMaxWip(
+                            snap.max_wip.saturating_sub(1).max(1),
+                        ));
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{}", snap.max_wip))
+                                    .font(FontId::monospace(10.0))
+                                    .strong()
+                                    .color(accent),
+                            )
+                            .fill(Color32::from_rgb(16, 23, 30))
+                            .stroke(Stroke::new(0.8, accent))
+                            .min_size(Vec2::new(20.0, 16.0)),
+                        )
+                        .on_hover_text(tooltip)
+                        .clicked()
+                    {
+                        ui_state.wip_edit_active = true;
+                        ui_state.wip_edit_just_opened = true;
+                        ui_state.wip_limit_input = snap.max_wip.to_string();
+                    }
+
+                    if ui
+                        .add_enabled(
+                            snap.max_wip < MAX_UI_WIP_LIMIT,
+                            egui::Button::new(
+                                RichText::new("+")
+                                    .font(FontId::monospace(10.0))
+                                    .strong()
+                                    .color(TEXT_BRIGHT),
+                            )
+                            .fill(Color32::from_rgb(18, 26, 33))
+                            .stroke(Stroke::new(0.8, BORDER_SLATE))
+                            .min_size(Vec2::new(16.0, 16.0)),
+                        )
+                        .on_hover_text("Increase WIP limit (does not override CPU/RAM/VRAM limits)")
+                        .clicked()
+                    {
+                        actions.push(HudAction::KanbanSetMaxWip(
+                            snap.max_wip.saturating_add(1),
+                        ));
+                    }
+                }
+            });
+        });
+}
+
 fn mini_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
     Frame::new()
         .fill(Color32::from_rgba_unmultiplied(
@@ -1505,5 +1696,17 @@ mod tests {
         form.est_vram_gb_str = "not-a-number".to_string();
         assert!(form.try_build_request().is_none());
         assert!(form.validation_error.is_some());
+    }
+
+    #[test]
+    fn parse_wip_limit_input_validates_bounds_and_format() {
+        assert_eq!(parse_wip_limit_input("1"), Ok(1));
+        assert_eq!(parse_wip_limit_input(" 4 "), Ok(4));
+        assert_eq!(parse_wip_limit_input("99"), Ok(99));
+        assert!(parse_wip_limit_input("0").is_err());
+        assert!(parse_wip_limit_input("-1").is_err());
+        assert!(parse_wip_limit_input("100").is_err());
+        assert!(parse_wip_limit_input("").is_err());
+        assert!(parse_wip_limit_input("abc").is_err());
     }
 }

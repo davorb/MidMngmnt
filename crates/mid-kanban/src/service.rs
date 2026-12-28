@@ -13,6 +13,7 @@ use std::sync::Arc;
 /// High-level typed Rust service for the host-local Kanban Software Factory.
 pub struct BoardService {
     config: FactoryConfig,
+    max_wip_override: Option<usize>,
     store: KanbanStore,
     probe: Arc<dyn ResourceProbe>,
 }
@@ -31,9 +32,22 @@ impl BoardService {
         let store = KanbanStore::open(config.db_path())?;
         Ok(Self {
             config,
+            max_wip_override: None,
             store,
             probe,
         })
+    }
+
+    /// Apply an explicit per-invocation WIP limit override (e.g. from `--max-wip`) without
+    /// modifying the persisted board setting or bypassing CPU/RAM/VRAM resource gates.
+    pub fn with_max_wip_override(mut self, max_wip: usize) -> Result<Self, KanbanError> {
+        if max_wip < 1 {
+            return Err(KanbanError::Validation(
+                "WIP limit must be at least 1".into(),
+            ));
+        }
+        self.max_wip_override = Some(max_wip);
+        Ok(self)
     }
 
     pub fn config(&self) -> &FactoryConfig {
@@ -67,6 +81,7 @@ impl BoardService {
         let summary = self.store.summary()?;
         let resources = self.probe.sample();
         let auto_dispatch = self.store.get_auto_dispatch()?;
+        let max_wip = self.max_wip()?;
         Ok(BoardSnapshot {
             host_id: self.config.host_id.clone(),
             db_path: self.store.db_path().to_path_buf(),
@@ -74,12 +89,36 @@ impl BoardService {
             cards,
             recent_events,
             resources,
-            max_wip: self.config.max_wip,
+            max_wip,
             max_cpu_pct: self.config.max_cpu_pct,
             min_free_ram_gb: self.config.min_free_ram_gb,
             min_free_vram_gb: self.config.min_free_vram_gb,
             auto_dispatch,
         })
+    }
+
+    /// Return the effective user-configured WIP limit for this board.
+    /// Resolution order: explicit per-invocation override > persisted DB setting > `config.max_wip`.
+    /// Note: live host CPU/RAM/VRAM safety gates are always evaluated separately and never overridden.
+    pub fn max_wip(&self) -> Result<usize, KanbanError> {
+        if let Some(wip) = self.max_wip_override {
+            return Ok(wip);
+        }
+        Ok(self.store.get_max_wip()?.unwrap_or(self.config.max_wip))
+    }
+
+    /// Persist a new user-configured WIP limit (`>= 1`) for this board.
+    /// Note: live host CPU/RAM/VRAM safety gates remain fully enforced and are never overridden.
+    pub fn set_max_wip(&self, max_wip: usize) -> Result<usize, KanbanError> {
+        self.store.set_max_wip(max_wip, now_epoch_secs())
+    }
+
+    /// Return a `FactoryConfig` reflecting the board's effective `max_wip` while preserving all
+    /// host CPU/RAM/VRAM safety limits untouched.
+    pub fn effective_config(&self) -> Result<FactoryConfig, KanbanError> {
+        let mut cfg = self.config.clone();
+        cfg.max_wip = self.max_wip()?;
+        Ok(cfg)
     }
 
     /// Return whether automatic dispatching of eligible TODO cards is enabled on this board.
@@ -139,8 +178,9 @@ impl BoardService {
     /// Atomically claim the next eligible `TODO` card under WIP and live resource gating.
     pub fn claim_next(&self, owner: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
         let snap = self.probe.sample();
+        let cfg = self.effective_config()?;
         self.store
-            .claim_card(None, owner, actor, &snap, &self.config, now_epoch_secs())
+            .claim_card(None, owner, actor, &snap, &cfg, now_epoch_secs())
     }
 
     /// Atomically claim a specific `TODO` card under WIP and live resource gating.
@@ -151,14 +191,9 @@ impl BoardService {
         actor: &ActorKind,
     ) -> Result<Card, KanbanError> {
         let snap = self.probe.sample();
-        self.store.claim_card(
-            Some(card_id),
-            owner,
-            actor,
-            &snap,
-            &self.config,
-            now_epoch_secs(),
-        )
+        let cfg = self.effective_config()?;
+        self.store
+            .claim_card(Some(card_id), owner, actor, &snap, &cfg, now_epoch_secs())
     }
 
     /// Atomically claim with an explicit timestamp (primarily for deterministic testing).
@@ -170,8 +205,9 @@ impl BoardService {
         now: i64,
     ) -> Result<Card, KanbanError> {
         let snap = self.probe.sample();
+        let cfg = self.effective_config()?;
         self.store
-            .claim_card(card_id, owner, actor, &snap, &self.config, now)
+            .claim_card(card_id, owner, actor, &snap, &cfg, now)
     }
 
     pub fn heartbeat(&self, card_id: &str, owner: &str) -> Result<Card, KanbanError> {

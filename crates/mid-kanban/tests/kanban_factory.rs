@@ -2230,3 +2230,203 @@ fn auto_dispatch_setting_persists_across_reopens_and_cli_commands() {
     ]);
     assert!(invalid.is_err());
 }
+
+#[test]
+fn wip_limit_setting_persists_and_never_overrides_resource_gates() {
+    let tmp = TempDir::new("wip-limit-setting");
+    let cfg = test_config(tmp.path());
+    let human = ActorKind::human("davor");
+    let agent = ActorKind::agent("worker-1");
+
+    // 1. Fresh board defaults to cfg.max_wip (2) and rejects invalid limit 0.
+    let svc = BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy()))
+        .unwrap();
+    assert_eq!(svc.max_wip().unwrap(), 2);
+    assert_eq!(svc.snapshot(10).unwrap().max_wip, 2);
+    assert!(matches!(
+        svc.set_max_wip(0),
+        Err(KanbanError::Validation(_))
+    ));
+
+    // 2. Raising WIP limit to 3 persists across reopens and allows claiming 3 cards when healthy.
+    assert_eq!(svc.set_max_wip(3).unwrap(), 3);
+    assert_eq!(svc.max_wip().unwrap(), 3);
+    assert_eq!(svc.snapshot(10).unwrap().max_wip, 3);
+    drop(svc);
+
+    let reopened =
+        BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy())).unwrap();
+    assert_eq!(reopened.max_wip().unwrap(), 3);
+    assert_eq!(reopened.snapshot(10).unwrap().max_wip, 3);
+
+    for i in 1..=4 {
+        reopened
+            .create_card(
+                NewCardRequest::new(format!("Card {i}"), "spec", "/tmp/repo"),
+                &human,
+            )
+            .unwrap();
+    }
+    assert!(reopened.claim_next("worker-1", &agent).is_ok());
+    assert!(reopened.claim_next("worker-1", &agent).is_ok());
+    assert!(reopened.claim_next("worker-1", &agent).is_ok());
+    let cap_err = reopened.claim_next("worker-1", &agent).unwrap_err();
+    assert!(matches!(
+        cap_err,
+        KanbanError::WipLimitReached {
+            active: 3,
+            max_wip: 3
+        }
+    ));
+
+    // 3. Raising user WIP limit to 10 MUST NEVER override host CPU, RAM, or VRAM resource gates!
+    assert_eq!(reopened.set_max_wip(10).unwrap(), 10);
+    drop(reopened);
+
+    // 3a. High CPU load (> 85%) denies claim even though active (3) < max_wip (10).
+    let hot_cpu = ResourceSnapshot {
+        cpu_pct: 92.5,
+        free_ram_gb: 32.0,
+        total_ram_gb: 64.0,
+        free_vram_gb: Some(16.0),
+        total_vram_gb: Some(24.0),
+    };
+    let cpu_svc =
+        BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::new(hot_cpu)))
+            .unwrap();
+    assert_eq!(cpu_svc.max_wip().unwrap(), 10);
+    assert!(cpu_svc.snapshot(10).unwrap().resource_gate_denial().is_some());
+    let cpu_err = cpu_svc.claim_next("worker-1", &agent).unwrap_err();
+    assert!(
+        matches!(cpu_err, KanbanError::ResourceGateDenied(ref msg) if msg.contains("CPU")),
+        "expected CPU resource gate denial, got {cpu_err:?}"
+    );
+    drop(cpu_svc);
+
+    // 3b. Low free RAM (< 4.0 GB floor) denies claim even though active (3) < max_wip (10).
+    let low_ram = ResourceSnapshot {
+        cpu_pct: 15.0,
+        free_ram_gb: 2.5,
+        total_ram_gb: 32.0,
+        free_vram_gb: Some(16.0),
+        total_vram_gb: Some(24.0),
+    };
+    let ram_svc =
+        BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::new(low_ram)))
+            .unwrap();
+    assert!(ram_svc.snapshot(10).unwrap().resource_gate_denial().is_some());
+    let ram_err = ram_svc.claim_next("worker-1", &agent).unwrap_err();
+    assert!(
+        matches!(ram_err, KanbanError::ResourceGateDenied(ref msg) if msg.contains("RAM")),
+        "expected RAM resource gate denial, got {ram_err:?}"
+    );
+    drop(ram_svc);
+
+    // 3c. Insufficient VRAM denies a GPU card even though active (3) < max_wip (10).
+    let low_vram = ResourceSnapshot {
+        cpu_pct: 15.0,
+        free_ram_gb: 24.0,
+        total_ram_gb: 32.0,
+        free_vram_gb: Some(2.0),
+        total_vram_gb: Some(8.0),
+    };
+    let vram_svc =
+        BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::new(low_vram)))
+            .unwrap();
+    let mut gpu_req = NewCardRequest::new("GPU Card", "needs vram", "/tmp/repo");
+    gpu_req.resource_profile.est_vram_gb = Some(4.0);
+    let gpu_card = vram_svc.create_card(gpu_req, &human).unwrap();
+    let vram_err = vram_svc
+        .claim_card(&gpu_card.id, "worker-1", &agent)
+        .unwrap_err();
+    assert!(
+        matches!(vram_err, KanbanError::ResourceGateDenied(ref msg) if msg.contains("VRAM")),
+        "expected VRAM resource gate denial, got {vram_err:?}"
+    );
+    drop(vram_svc);
+
+    // 4. CLI `board wip` inspection, updates, status integration, and `--max-wip` override.
+    let state_str = cfg.state_dir.to_string_lossy().to_string();
+    let query_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "wip",
+    ])
+    .unwrap();
+    assert!(query_out.contains("WIP limit: 10"));
+
+    let set_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "wip",
+        "5",
+        "--json",
+    ])
+    .unwrap();
+    let set_val: serde_json::Value = serde_json::from_str(&set_json).unwrap();
+    assert_eq!(set_val["max_wip"], serde_json::json!(5));
+
+    let status_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "status",
+    ])
+    .unwrap();
+    assert!(status_out.contains("WIP: 3/5"));
+
+    // Per-invocation `--max-wip` override does not overwrite persisted setting.
+    let override_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "--max-wip",
+        "1",
+        "board",
+        "status",
+        "--json",
+    ])
+    .unwrap();
+    let override_snap: BoardSnapshot = serde_json::from_str(&override_json).unwrap();
+    assert_eq!(override_snap.max_wip, 1);
+
+    let after_override = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "status",
+        "--json",
+    ])
+    .unwrap();
+    let after_snap: BoardSnapshot = serde_json::from_str(&after_override).unwrap();
+    assert_eq!(after_snap.max_wip, 5);
+
+    // Invalid WIP limit 0 via CLI is cleanly rejected.
+    let invalid = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "wip",
+        "0",
+    ]);
+    assert!(invalid.is_err());
+}
