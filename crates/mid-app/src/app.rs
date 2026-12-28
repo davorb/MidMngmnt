@@ -322,6 +322,9 @@ struct KanbanBgMessage {
     auto_dispatch_error: Option<String>,
     auto_planned: Option<PlannerDispatchOutcome>,
     auto_plan_error: Option<String>,
+    auto_approved: Vec<String>,
+    auto_approve_conflicts: Vec<String>,
+    auto_approve_failed: Vec<String>,
 }
 
 struct ReviewBgMessage {
@@ -1089,11 +1092,17 @@ impl MidMngmntCore {
             let mut recovered_leases = 0usize;
             let mut failed_sessions = 0usize;
             let mut guardrail_tripped = 0usize;
+            let mut auto_approved = Vec::new();
+            let mut auto_approve_conflicts = Vec::new();
+            let mut auto_approve_failed = Vec::new();
             if run_sweep {
                 if let Ok((rec, outcomes)) = disp.sweep_and_reconcile_detailed() {
                     recovered_leases = rec.leases_recovered.len();
                     failed_sessions = rec.failed.len();
                     guardrail_tripped = rec.guardrail_tripped.len();
+                    auto_approved = rec.auto_approved;
+                    auto_approve_conflicts = rec.auto_approve_conflicts;
+                    auto_approve_failed = rec.auto_approve_failed;
                     swept_count = outcomes.len();
                     attention_flagged = outcomes.iter().filter(|o| o.needs_human_attention).count();
                 }
@@ -1101,6 +1110,9 @@ impl MidMngmntCore {
                 recovered_leases = rec.leases_recovered.len();
                 failed_sessions = rec.failed.len();
                 guardrail_tripped = rec.guardrail_tripped.len();
+                auto_approved = rec.auto_approved;
+                auto_approve_conflicts = rec.auto_approve_conflicts;
+                auto_approve_failed = rec.auto_approve_failed;
             }
 
             let mut auto_dispatched = None;
@@ -1187,6 +1199,9 @@ impl MidMngmntCore {
                 auto_dispatch_error,
                 auto_planned,
                 auto_plan_error,
+                auto_approved,
+                auto_approve_conflicts,
+                auto_approve_failed,
             });
             flag.store(false, Ordering::Release);
         });
@@ -1612,6 +1627,44 @@ impl MidMngmntCore {
                 if is_active && msg.selected_card_id == self.kanban_ui.selected_card_id {
                     self.kanban_selected_events = msg.selected_events;
                 }
+            }
+            if !msg.auto_approved.is_empty() {
+                if is_active
+                    && self.kanban_ui.review_surface_open
+                    && self
+                        .kanban_ui
+                        .selected_card_id
+                        .as_deref()
+                        .is_some_and(|cid| msg.auto_approved.iter().any(|id| id == cid))
+                {
+                    self.kanban_ui.review_surface_open = false;
+                    self.kanban_review_preview = None;
+                }
+                self.kanban_status_feedback(
+                    format!(
+                        "[{host_tag}] AUTO-APPROVED & MERGED -> DONE: {}",
+                        msg.auto_approved.join(", ")
+                    ),
+                    false,
+                );
+            }
+            if !msg.auto_approve_conflicts.is_empty() {
+                self.kanban_status_feedback(
+                    format!(
+                        "[{host_tag}] AUTO-APPROVE CONFLICT ON {} — AGENT DISPATCHED TO RESOLVE",
+                        msg.auto_approve_conflicts.join(", ")
+                    ),
+                    false,
+                );
+            }
+            if !msg.auto_approve_failed.is_empty() {
+                self.kanban_status_feedback(
+                    format!(
+                        "[{host_tag}] AUTO-APPROVE FAILED FOR {} — FLAGGED FOR HUMAN ATTENTION",
+                        msg.auto_approve_failed.join(", ")
+                    ),
+                    true,
+                );
             }
             if msg.guardrail_tripped > 0 {
                 let text = format!(
@@ -2218,6 +2271,9 @@ impl MidMngmntCore {
                 HudAction::KanbanSetAutoDispatch(enabled) => {
                     self.kanban_set_auto_dispatch(enabled);
                 }
+                HudAction::KanbanSetAutoApprove(enabled) => {
+                    self.kanban_set_auto_approve(enabled);
+                }
                 HudAction::KanbanSetMaxWip(limit) => {
                     self.kanban_set_max_wip(limit);
                 }
@@ -2357,6 +2413,45 @@ impl MidMngmntCore {
             }
             Err(e) => {
                 self.kanban_status_feedback(format!("Auto-dispatch toggle failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_set_auto_approve(&mut self, enabled: bool) {
+        let Some(host) = self.active_kanban_host() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let Some(svc) = self.kanban_service_for_host(&host) else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.set_auto_approve(enabled, &actor) {
+            Ok(val) => {
+                self.refresh_kanban_for_host_now(&host);
+                self.kanban_status_feedback(
+                    if val {
+                        "AUTO-APPROVE: ENABLED (AUTO-MERGE VERIFIED CARDS -> DONE)"
+                    } else {
+                        "AUTO-APPROVE: DISABLED"
+                    },
+                    false,
+                );
+                if val {
+                    if self.spawn_kanban_bg_refresh_for_host(
+                        &host,
+                        false,
+                        self.allow_kanban_auto_dispatch,
+                    ) {
+                        self.kanban_refresh_timer = 0.0;
+                    } else {
+                        self.kanban_refresh_timer = 2.5;
+                    }
+                }
+            }
+            Err(e) => {
+                self.kanban_status_feedback(format!("Auto-approve toggle failed: {e}"), true);
             }
         }
     }
@@ -8636,6 +8731,154 @@ mod tests {
 
         core.handle_hud_actions(vec![HudAction::KanbanCompleteEpic(epic_id.clone())]);
         assert_eq!(svc.get_card(&epic_id).unwrap().status, CardStatus::Done);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn kanban_auto_approve_toggle_approves_and_merges_in_review_cards_in_ui() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("mid-app-kanban-auto-approve-{nanos}"));
+        let repo = tmp_root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "Initial commit"]);
+
+        let state_dir = tmp_root.join("state");
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(state_dir.clone());
+        let mut core = MidMngmntCore::new(cfg);
+        core.allow_kanban_auto_dispatch = false;
+
+        let fcfg = FactoryConfig::for_dir(&state_dir, "ui-auto-approve-host");
+        let svc = Arc::new(
+            BoardService::with_probe(fcfg, Arc::new(mid_kanban::StaticResourceProbe::healthy()))
+                .unwrap(),
+        );
+        let disp = Arc::new(FactoryDispatcher::new(
+            Arc::clone(&svc),
+            Arc::new(mid_kanban::DirectProcessLauncher::new()),
+        ));
+        let active_host = core.active_kanban_host().unwrap();
+        core.set_kanban_board_for_host(&active_host, Arc::clone(&svc), disp);
+
+        // Auto-approve defaults to OFF.
+        assert!(!core.active_kanban_snapshot().unwrap().auto_approve);
+
+        // Create card 1 on a real worktree branch, commit a file, and submit to IN_REVIEW.
+        let human = ActorKind::human("davor");
+        let worker = ActorKind::agent("midmngmnt-ui");
+        let card1 = svc
+            .create_card(
+                NewCardRequest::new("Auto Ship 1", "Ship shipped1.txt", repo.to_string_lossy()),
+                &human,
+            )
+            .unwrap();
+        svc.claim_card(&card1.id, "midmngmnt-ui", &worker).unwrap();
+        let wt1 = svc.prepare_workdir(&card1.id, &worker).unwrap();
+        std::fs::write(wt1.join("shipped1.txt"), "hello from auto approve\n").unwrap();
+        run_git(&wt1, &["add", "shipped1.txt"]);
+        run_git(&wt1, &["commit", "-m", "Add shipped1.txt"]);
+        svc.submit_review(&card1.id, &worker, "Ready to ship", None)
+            .unwrap();
+        core.refresh_kanban_now();
+        assert_eq!(svc.get_card(&card1.id).unwrap().status, CardStatus::InReview);
+
+        // Render full-screen Kanban workspace and 3D wall board popup while OFF.
+        core.open_kanban_board(false);
+        let (mut d1, _) = core.run_egui_frame(1280, 720, 1.0);
+        d1.clear();
+        core.close_kanban_board();
+        core.selected_kanban_host = Some(active_host.clone());
+        let (mut d2, _) = core.run_egui_frame(1280, 720, 1.0);
+        d2.clear();
+
+        // While OFF, card stays in IN_REVIEW and is not merged into main.
+        for _ in 0..30 {
+            core.update(0.1);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        core.update(0.05);
+        assert_eq!(svc.get_card(&card1.id).unwrap().status, CardStatus::InReview);
+        assert!(!repo.join("shipped1.txt").exists());
+
+        // Toggle AUTO-APPROVE ON -> card 1 is automatically approved & merged to main -> DONE!
+        core.handle_hud_actions(vec![HudAction::KanbanSetAutoApprove(true)]);
+        assert!(svc.auto_approve().unwrap());
+        assert!(core.active_kanban_snapshot().unwrap().auto_approve);
+
+        let mut merged_done = false;
+        for _ in 0..60 {
+            core.update(0.05);
+            if svc.get_card(&card1.id).unwrap().status == CardStatus::Done {
+                merged_done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            merged_done,
+            "enabling auto-approve should auto-approve and merge eligible IN_REVIEW cards to DONE"
+        );
+        assert!(repo.join("shipped1.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("shipped1.txt")).unwrap(),
+            "hello from auto approve\n"
+        );
+
+        // Render full-screen Kanban workspace and 3D wall board popup while ON.
+        core.open_kanban_board(false);
+        let (mut d3, _) = core.run_egui_frame(1280, 720, 1.0);
+        d3.clear();
+        core.close_kanban_board();
+        core.selected_kanban_host = Some(active_host.clone());
+        let (mut d4, _) = core.run_egui_frame(1280, 720, 1.0);
+        d4.clear();
+
+        // Toggle AUTO-APPROVE OFF -> new IN_REVIEW card stays in IN_REVIEW.
+        core.handle_hud_actions(vec![HudAction::KanbanSetAutoApprove(false)]);
+        assert!(!svc.auto_approve().unwrap());
+        let card2 = svc
+            .create_card(
+                NewCardRequest::new("Manual Ship 2", "Wait for human", repo.to_string_lossy()),
+                &human,
+            )
+            .unwrap();
+        svc.claim_card(&card2.id, "midmngmnt-ui", &worker).unwrap();
+        let wt2 = svc.prepare_workdir(&card2.id, &worker).unwrap();
+        std::fs::write(wt2.join("manual2.txt"), "wait\n").unwrap();
+        run_git(&wt2, &["add", "manual2.txt"]);
+        run_git(&wt2, &["commit", "-m", "Add manual2.txt"]);
+        svc.submit_review(&card2.id, &worker, "Ready for manual review", None)
+            .unwrap();
+
+        for _ in 0..30 {
+            core.update(0.1);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        core.update(0.05);
+        assert_eq!(svc.get_card(&card2.id).unwrap().status, CardStatus::InReview);
+        assert!(!repo.join("manual2.txt").exists());
+
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

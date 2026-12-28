@@ -2650,6 +2650,10 @@ impl KanbanStore {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let card = get_card_in_tx(&tx, card_id)?;
+        if card.status == CardStatus::Done {
+            tx.commit()?;
+            return Ok(card);
+        }
 
         tx.execute(
             "UPDATE cards SET
@@ -2658,7 +2662,7 @@ impl KanbanStore {
                 pending_approval_at = NULL,
                 needs_human_attention = 1,
                 updated_at = ?1
-             WHERE id = ?2",
+             WHERE id = ?2 AND status != 'DONE'",
             params![now, card_id],
         )?;
 
@@ -2935,6 +2939,72 @@ impl KanbanStore {
     /// Persist whether automatic dispatching of eligible TODO cards is enabled for this board.
     pub fn set_auto_dispatch(&self, enabled: bool, now: i64) -> Result<bool, KanbanError> {
         self.set_setting(SETTING_AUTO_DISPATCH, if enabled { "true" } else { "false" }, now)?;
+        Ok(enabled)
+    }
+
+    /// Whether automatic approval & merging of verified `IN_REVIEW` cards is enabled for this board (defaults to `false`).
+    pub fn get_auto_approve(&self) -> Result<bool, KanbanError> {
+        Ok(matches!(
+            self.get_setting(SETTING_AUTO_APPROVE)?
+                .as_deref()
+                .map(str::trim),
+            Some("true" | "1" | "yes" | "on")
+        ))
+    }
+
+    /// Return the human operator who authorized `auto_approve` on this board, if any.
+    pub fn get_auto_approve_actor(&self) -> Result<Option<ActorKind>, KanbanError> {
+        let Some(raw) = self.get_setting(SETTING_AUTO_APPROVE_ACTOR)? else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        match ActorKind::parse_actor(trimmed) {
+            Ok(actor) if actor.is_human() => Ok(Some(actor)),
+            _ => Ok(None),
+        }
+    }
+
+    /// **Mandatory human-only** toggle for board-level automatic approval & merging of verified `IN_REVIEW` cards.
+    /// Persists both `auto_approve` and the authorizing human actor atomically in `board_settings`.
+    pub fn set_auto_approve(
+        &self,
+        enabled: bool,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<bool, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "set_auto_approve".to_string(),
+            });
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO board_settings (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![
+                SETTING_AUTO_APPROVE,
+                if enabled { "true" } else { "false" },
+                now
+            ],
+        )?;
+        let actor_val = if enabled { actor.as_db_string() } else { String::new() };
+        tx.execute(
+            "INSERT INTO board_settings (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![SETTING_AUTO_APPROVE_ACTOR, actor_val, now],
+        )?;
+        tx.commit()?;
         Ok(enabled)
     }
 
@@ -4123,6 +4193,8 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
 }
 
 const SETTING_AUTO_DISPATCH: &str = "auto_dispatch";
+const SETTING_AUTO_APPROVE: &str = "auto_approve";
+const SETTING_AUTO_APPROVE_ACTOR: &str = "auto_approve_actor";
 const SETTING_MAX_WIP: &str = "max_wip";
 const SETTING_VERIFICATION_CONFIG: &str = "verification_config";
 const SETTING_PLANNER_CONFIG: &str = "planner_config";

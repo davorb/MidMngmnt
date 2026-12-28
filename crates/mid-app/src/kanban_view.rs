@@ -702,7 +702,7 @@ pub fn draw_fullscreen_kanban_workspace(
                     || s.planner_run.last_error.is_some()
                     || s.planner_run.last_summary.is_some()
             });
-            let mut header_h = if machine_tabs.len() > 1 { 94.0 } else { 66.0 };
+            let mut header_h = if machine_tabs.len() > 1 { 108.0 } else { 80.0 };
             if has_planner_strip {
                 header_h += 24.0;
             }
@@ -1089,9 +1089,9 @@ fn draw_kanban_header(
         .fill(HEADER_BG)
         .stroke(Stroke::new(1.2, BORDER_SLATE))
         .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(rect.width() - 24.0, rect.height() - 16.0));
+            ui.set_min_size(Vec2::new(rect.width() - 24.0, rect.height() - 12.0));
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("FACTORY KANBAN BOARD")
@@ -1144,44 +1144,6 @@ fn draw_kanban_header(
                     if header_btn(ui, "[SWEEP]", COL_PROG, COL_PROG) {
                         actions.push(HudAction::KanbanSweep);
                     }
-                    if let Some(snap) = snapshot {
-                        let gate_lbl = format_gates_button_label(&snap.verification);
-                        let gate_col = if snap.verification.pre_review.enabled {
-                            COL_REV
-                        } else if !snap.verification.commands.is_empty() {
-                            COL_DONE
-                        } else {
-                            TEXT_SECONDARY
-                        };
-                        if header_btn(ui, &gate_lbl, gate_col, gate_col) {
-                            ui_state.gate_config_form =
-                                GateConfigForm::from_config(&snap.verification);
-                            ui_state.gate_config_modal_open = true;
-                        }
-                        let planner_cfg_col = if snap.planner.auto_plan {
-                            COL_EPIC
-                        } else {
-                            TEXT_SECONDARY
-                        };
-                        let planner_cfg_lbl = if snap.planner.auto_plan {
-                            "[AUTO-PLAN: ON]"
-                        } else {
-                            "[AUTO-PLAN: OFF]"
-                        };
-                        if header_btn(ui, planner_cfg_lbl, planner_cfg_col, planner_cfg_col) {
-                            ui_state.planner_config_form =
-                                PlannerConfigForm::from_config(&snap.planner);
-                            ui_state.planner_modal_open = true;
-                        }
-                        if snap.planner_run.active {
-                            if header_btn(ui, "[CANCEL PLANNER]", COL_RED, COL_RED) {
-                                actions.push(HudAction::KanbanCancelPlanner);
-                            }
-                        } else if header_btn(ui, "[PLAN BOARD]", COL_EPIC, COL_EPIC) {
-                            actions.push(HudAction::KanbanPlanBoard);
-                        }
-                        auto_dispatch_toggle(ui, snap.auto_dispatch, actions);
-                    }
                     if header_btn(ui, "[DISPATCH NEXT]", COL_PHOSPHOR, COL_PHOSPHOR) {
                         actions.push(HudAction::KanbanDispatchNext);
                     }
@@ -1192,7 +1154,60 @@ fn draw_kanban_header(
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                if let Some(snap) = snapshot {
+                    auto_dispatch_toggle(ui, snap.auto_dispatch, actions);
+                    auto_approve_toggle(ui, snap.auto_approve, actions);
+                    let planner_cfg_col = if snap.planner.auto_plan {
+                        COL_EPIC
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    let planner_cfg_lbl = if snap.planner.auto_plan {
+                        "[AUTO-PLAN: ON]"
+                    } else {
+                        "[AUTO-PLAN: OFF]"
+                    };
+                    if header_btn(ui, planner_cfg_lbl, planner_cfg_col, planner_cfg_col) {
+                        ui_state.planner_config_form =
+                            PlannerConfigForm::from_config(&snap.planner);
+                        ui_state.planner_modal_open = true;
+                    }
+                    if snap.planner_run.active {
+                        if header_btn(ui, "[CANCEL PLANNER]", COL_RED, COL_RED) {
+                            actions.push(HudAction::KanbanCancelPlanner);
+                        }
+                    } else if header_btn(ui, "[PLAN BOARD]", COL_EPIC, COL_EPIC) {
+                        actions.push(HudAction::KanbanPlanBoard);
+                    }
+                    let gate_lbl = format_gates_button_label(&snap.verification);
+                    let gate_col = if snap.verification.pre_review.enabled {
+                        COL_REV
+                    } else if !snap.verification.commands.is_empty() {
+                        COL_DONE
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    if header_btn(ui, &gate_lbl, gate_col, gate_col) {
+                        ui_state.gate_config_form =
+                            GateConfigForm::from_config(&snap.verification);
+                        ui_state.gate_config_modal_open = true;
+                    }
+                }
+
+                if let Some(banner) = &ui_state.last_status_banner {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(banner)
+                                .font(FontId::monospace(10.0))
+                                .color(COL_PROG),
+                        );
+                    });
+                }
+            });
+
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
                 if let Some(snap) = snapshot {
                     let r = &snap.resources;
@@ -1243,16 +1258,6 @@ fn draw_kanban_header(
                             .color(TEXT_MUTED),
                     )
                     .on_hover_text(db_full);
-                }
-
-                if let Some(banner) = &ui_state.last_status_banner {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(banner)
-                                .font(FontId::monospace(10.0))
-                                .color(COL_PROG),
-                        );
-                    });
                 }
             });
 
@@ -5760,6 +5765,44 @@ fn auto_dispatch_toggle(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<HudA
                 );
             if resp.changed() {
                 actions.push(HudAction::KanbanSetAutoDispatch(checked));
+            }
+        });
+}
+
+fn auto_approve_toggle(ui: &mut egui::Ui, enabled: bool, actions: &mut Vec<HudAction>) {
+    let mut checked = enabled;
+    let (fill, border, text_col) = if checked {
+        (
+            Color32::from_rgb(44, 34, 14),
+            COL_PROG,
+            COL_PROG,
+        )
+    } else {
+        (
+            Color32::from_rgb(20, 29, 36),
+            BORDER_SLATE,
+            TEXT_SECONDARY,
+        )
+    };
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            let resp = ui
+                .checkbox(
+                    &mut checked,
+                    RichText::new("AUTO-APPROVE")
+                        .font(FontId::monospace(10.5))
+                        .strong()
+                        .color(text_col),
+                )
+                .on_hover_text(
+                    "Automatically approve and merge verified IN_REVIEW cards into base_branch -> DONE without manual review (skips cards flagged for attention)",
+                );
+            if resp.changed() {
+                actions.push(HudAction::KanbanSetAutoApprove(checked));
             }
         });
 }

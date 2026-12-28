@@ -66,6 +66,7 @@ pub enum HudAction {
     KanbanDispatchNext,
     KanbanDispatchCard(String),
     KanbanSetAutoDispatch(bool),
+    KanbanSetAutoApprove(bool),
     KanbanSetMaxWip(usize),
     KanbanSetGuardrails(GuardrailPolicy),
     KanbanReorderCard {
@@ -580,6 +581,7 @@ fn draw_kanban_world_labels(
         let blocked = summary.map(|s| s.blocked).unwrap_or(0);
         let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
         let auto_dispatch = snap.is_some_and(|s| s.auto_dispatch);
+        let auto_approve = snap.is_some_and(|s| s.auto_approve);
         let alert = attn > 0 || blocked > 0;
         let host_accent = accent_to_color32(pod.accent_color);
 
@@ -672,6 +674,14 @@ fn draw_kanban_world_labels(
                                             .font(FontId::monospace(9.5))
                                             .strong()
                                             .color(COL_PHOSPHOR),
+                                    );
+                                }
+                                if auto_approve {
+                                    ui.label(
+                                        RichText::new("AUTO-MERGE")
+                                            .font(FontId::monospace(9.5))
+                                            .strong()
+                                            .color(COL_WORKING),
                                     );
                                 }
                             });
@@ -1729,6 +1739,26 @@ fn draw_top_right_action_menu(
                                 );
                             if resp.changed() {
                                 actions.push(HudAction::KanbanSetAutoDispatch(auto_dispatch));
+                            }
+                            let mut auto_approve = snap.auto_approve;
+                            let appr_col = if auto_approve {
+                                COL_WORKING
+                            } else {
+                                TEXT_MUTED
+                            };
+                            let appr_resp = ui
+                                .checkbox(
+                                    &mut auto_approve,
+                                    RichText::new("AUTO-APPROVE")
+                                        .font(FontId::monospace(11.0))
+                                        .strong()
+                                        .color(appr_col),
+                                )
+                                .on_hover_text(
+                                    "Automatically approve and merge verified IN_REVIEW cards to DONE without manual review",
+                                );
+                            if appr_resp.changed() {
+                                actions.push(HudAction::KanbanSetAutoApprove(auto_approve));
                             }
                             let mut auto_plan = snap.planner.auto_plan;
                             let plan_col = if auto_plan {

@@ -6841,3 +6841,394 @@ fn worktree_bootstrap_setup_failure_rolls_back_fresh_worktree_for_retry() {
     assert_eq!(wt, expected_wt);
     assert!(wt.exists());
 }
+
+#[test]
+fn auto_approve_setting_persists_requires_human_and_works_via_cli() {
+    let tmp = TempDir::new("auto-approve-setting");
+    let cfg = test_config(tmp.path());
+
+    // Defaults to false on a fresh board.
+    let svc = BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy()))
+        .unwrap();
+    assert!(!svc.auto_approve().unwrap());
+    assert!(svc.auto_approve_actor().unwrap().is_none());
+    assert!(!svc.snapshot(10).unwrap().auto_approve);
+
+    // Non-human actors are rejected with HumanApprovalRequired.
+    let err_agent = svc
+        .set_auto_approve(true, &ActorKind::agent("sneaky-worker"))
+        .unwrap_err();
+    assert!(matches!(
+        err_agent,
+        KanbanError::HumanApprovalRequired { .. }
+    ));
+    let err_sys = svc
+        .set_auto_approve(true, &ActorKind::system("dispatcher"))
+        .unwrap_err();
+    assert!(matches!(
+        err_sys,
+        KanbanError::HumanApprovalRequired { .. }
+    ));
+    assert!(!svc.auto_approve().unwrap());
+
+    // Human operator enables auto-approve; persists across SQLite reopen.
+    let human = ActorKind::human("davor");
+    assert!(svc.set_auto_approve(true, &human).unwrap());
+    assert!(svc.auto_approve().unwrap());
+    assert_eq!(svc.auto_approve_actor().unwrap(), Some(human.clone()));
+    assert!(svc.snapshot(10).unwrap().auto_approve);
+    drop(svc);
+
+    let reopened = BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy()))
+        .unwrap();
+    assert!(reopened.auto_approve().unwrap());
+    assert_eq!(reopened.auto_approve_actor().unwrap(), Some(human));
+    assert!(reopened.snapshot(10).unwrap().auto_approve);
+    drop(reopened);
+
+    // CLI status, status --json, and board auto-approve commands.
+    let state_str = cfg.state_dir.to_string_lossy().to_string();
+    let status_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "status",
+    ])
+    .unwrap();
+    assert!(status_out.contains("AUTO-APPROVE=ON"));
+
+    let status_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "status",
+        "--json",
+    ])
+    .unwrap();
+    let parsed_snap: BoardSnapshot = serde_json::from_str(&status_json).unwrap();
+    assert!(parsed_snap.auto_approve);
+
+    // CLI rejects non-human --actor.
+    let agent_cli = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-approve",
+        "off",
+        "--actor",
+        "agent:bot",
+    ]);
+    assert!(agent_cli.is_err());
+
+    let off_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-approve",
+        "off",
+        "--actor",
+        "human:davor",
+        "--json",
+    ])
+    .unwrap();
+    let off_val: serde_json::Value = serde_json::from_str(&off_out).unwrap();
+    assert_eq!(off_val["auto_approve"], serde_json::json!(false));
+    assert!(off_val["actor"].is_null());
+
+    let query_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-approve",
+    ])
+    .unwrap();
+    assert_eq!(query_out, "Auto-approve: OFF");
+
+    // Per-host isolation: another host remains OFF when test-host-01 turns ON.
+    let on_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "test-host-01",
+        "board",
+        "auto-approve",
+        "on",
+        "--actor",
+        "human:davor",
+    ])
+    .unwrap();
+    assert!(on_out.contains("Auto-approve: ON"));
+    assert!(on_out.contains("human:davor"));
+
+    let other_host = BoardService::with_probe(
+        FactoryConfig::for_dir(tmp.path().join("state"), "other-host"),
+        Arc::new(StaticResourceProbe::healthy()),
+    )
+    .unwrap();
+    assert!(!other_host.auto_approve().unwrap());
+}
+
+#[test]
+fn auto_approve_merges_and_closes_on_submit_review_and_respects_verification_gate() {
+    let tmp = TempDir::new("auto-approve-submit");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.verification.commands = vec![mid_kanban::VerificationCommand::new(
+        "marker-check",
+        "test -f verified.txt",
+    )];
+
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let disp = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let human = ActorKind::human("davor");
+    svc.set_auto_approve(true, &human).unwrap();
+
+    let mut req = NewCardRequest::new(
+        "Auto Ship Feature",
+        "Create verified.txt and ship automatically",
+        repo.to_string_lossy(),
+    );
+    req.harness = Some("mock".into());
+    let card = svc.create_card(req, &human).unwrap();
+    let dispatched = disp.dispatch_card(&card.id, "worker-auto").unwrap();
+    let wt = dispatched.workdir.clone();
+    let sid = dispatched.session.herdr_session_id.clone().unwrap();
+
+    // 1. Failing verification gate MUST bounce and NEVER auto-approve or merge.
+    std::fs::write(wt.join("partial.txt"), "not verified yet\n").unwrap();
+    run_git_ok(&wt, &["add", "partial.txt"]);
+    run_git_ok(&wt, &["commit", "-m", "WIP without marker"]);
+
+    let err = disp
+        .submit_review(
+            &card.id,
+            &ActorKind::agent("worker-auto"),
+            "Attempt before marker",
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, KanbanError::VerificationFailed { .. }));
+    assert_eq!(svc.get_card(&card.id).unwrap().status, CardStatus::InProgress);
+    assert!(!repo.join("partial.txt").exists());
+
+    // 2. Once verification passes, submit_review auto-approves, merges into main, and closes session.
+    std::fs::write(wt.join("verified.txt"), "green\n").unwrap();
+    run_git_ok(&wt, &["add", "verified.txt"]);
+    run_git_ok(&wt, &["commit", "-m", "Add verified marker"]);
+
+    let out = disp
+        .submit_review(
+            &card.id,
+            &ActorKind::agent("worker-auto"),
+            "Verified and ready",
+            None,
+        )
+        .unwrap();
+    assert!(out.auto_approved);
+    assert!(out.auto_merged.is_some());
+    assert_eq!(out.card.status, CardStatus::Done);
+    assert!(out.card.herdr_session_id.is_none());
+    assert!(!launcher.session_state(&sid).unwrap().is_live());
+
+    // Verify commit actually landed on `main` in the repository.
+    assert!(repo.join("verified.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("verified.txt")).unwrap(),
+        "green\n"
+    );
+
+    let evs = svc.list_card_events(&card.id).unwrap();
+    assert!(evs.iter().any(|e| e.event_type == "verification_passed"));
+    assert!(
+        evs.iter()
+            .any(|e| e.event_type == "approved" && e.actor == "human:davor")
+    );
+    assert!(evs.iter().any(|e| e.event_type == "branch_merged"));
+    assert!(
+        evs.iter()
+            .any(|e| e.event_type == "auto_approved" && e.actor == "human:davor")
+    );
+}
+
+#[test]
+fn auto_approve_respects_pre_review_qa_stage_and_skips_attention_cards() {
+    let tmp = TempDir::new("auto-approve-pre-review");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.verification.pre_review.enabled = true;
+    cfg.verification.pre_review.max_rounds = 1;
+
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let disp = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let human = ActorKind::human("davor");
+    svc.set_auto_approve(true, &human).unwrap();
+
+    // Card A: passes QA -> auto-approved & merged to DONE.
+    let mut req_a = NewCardRequest::new("QA Pass Auto Ship", "Ship after QA", repo.to_string_lossy());
+    req_a.harness = Some("mock".into());
+    let card_a = svc.create_card(req_a, &human).unwrap();
+    let d_a = disp.dispatch_card(&card_a.id, "w-a").unwrap();
+    std::fs::write(d_a.workdir.join("qa_ok.txt"), "passed\n").unwrap();
+    run_git_ok(&d_a.workdir, &["add", "qa_ok.txt"]);
+    run_git_ok(&d_a.workdir, &["commit", "-m", "Add qa_ok.txt"]);
+
+    let sub_a = disp
+        .submit_review(&card_a.id, &ActorKind::agent("w-a"), "Ready for QA", None)
+        .unwrap();
+    assert!(sub_a.pre_review_dispatched);
+    assert!(!sub_a.auto_approved);
+    assert_eq!(sub_a.card.status, CardStatus::InProgress);
+    assert_eq!(sub_a.card.review_stage, mid_kanban::ReviewStage::AutoReviewing);
+    assert!(!repo.join("qa_ok.txt").exists());
+
+    let qa_passed = disp
+        .pre_review_pass(&card_a.id, &ActorKind::agent("qa-breaker"), "LGTM")
+        .unwrap();
+    assert_eq!(qa_passed.status, CardStatus::Done);
+    assert!(repo.join("qa_ok.txt").exists());
+
+    // Card B: QA rejects after max_rounds=1 -> escalates to IN_REVIEW with needs_human_attention=true.
+    // Reconcile MUST NOT auto-approve a card flagged for human attention.
+    let mut req_b = NewCardRequest::new("QA Fail Card", "Should escalate", repo.to_string_lossy());
+    req_b.harness = Some("mock".into());
+    let card_b = svc.create_card(req_b, &human).unwrap();
+    let d_b = disp.dispatch_card(&card_b.id, "w-b").unwrap();
+    std::fs::write(d_b.workdir.join("bad.txt"), "buggy\n").unwrap();
+    run_git_ok(&d_b.workdir, &["add", "bad.txt"]);
+    run_git_ok(&d_b.workdir, &["commit", "-m", "Buggy change"]);
+
+    let sub_b = disp
+        .submit_review(&card_b.id, &ActorKind::agent("w-b"), "Ready", None)
+        .unwrap();
+    assert!(sub_b.pre_review_dispatched);
+
+    let bounce = disp
+        .pre_review_reject_and_bounce(
+            &card_b.id,
+            &ActorKind::agent("qa-breaker"),
+            "Found regression",
+            "w-b",
+        )
+        .unwrap();
+    assert!(bounce.escalated_to_human);
+    assert_eq!(bounce.card.status, CardStatus::InReview);
+    assert!(bounce.card.needs_human_attention);
+
+    let rec = disp.reconcile_active_sessions().unwrap();
+    assert!(rec.auto_approved.is_empty());
+    let still_review = svc.get_card(&card_b.id).unwrap();
+    assert_eq!(still_review.status, CardStatus::InReview);
+    assert!(still_review.needs_human_attention);
+    assert!(!repo.join("bad.txt").exists());
+}
+
+#[test]
+fn auto_approve_handles_existing_in_review_cards_and_merge_conflicts_on_reconcile() {
+    let tmp = TempDir::new("auto-approve-reconcile-conflict");
+    let repo = init_temp_git_repo(tmp.path());
+    std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+    run_git_ok(&repo, &["add", "shared.txt"]);
+    run_git_ok(&repo, &["commit", "-m", "Add shared.txt"]);
+
+    let mut cfg = test_config(tmp.path());
+    cfg.max_wip = 4;
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let disp = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+    let human = ActorKind::human("davor");
+
+    // While auto_approve is OFF, two cards modify shared.txt differently and enter IN_REVIEW.
+    let mut r1 = NewCardRequest::new("Card 1", "Edit shared.txt first", repo.to_string_lossy());
+    r1.harness = Some("mock".into());
+    let mut r2 = NewCardRequest::new("Card 2", "Edit shared.txt second", repo.to_string_lossy());
+    r2.harness = Some("mock".into());
+    let c1 = svc.create_card(r1, &human).unwrap();
+    let c2 = svc.create_card(r2, &human).unwrap();
+
+    let d1 = disp.dispatch_card(&c1.id, "w1").unwrap();
+    let d2 = disp.dispatch_card(&c2.id, "w2").unwrap();
+
+    std::fs::write(d1.workdir.join("shared.txt"), "card-1-version\n").unwrap();
+    run_git_ok(&d1.workdir, &["add", "shared.txt"]);
+    run_git_ok(&d1.workdir, &["commit", "-m", "Card 1 edit"]);
+    disp.submit_review(&c1.id, &ActorKind::agent("w1"), "Done 1", None)
+        .unwrap();
+
+    std::fs::write(d2.workdir.join("shared.txt"), "card-2-version\n").unwrap();
+    run_git_ok(&d2.workdir, &["add", "shared.txt"]);
+    run_git_ok(&d2.workdir, &["commit", "-m", "Card 2 edit"]);
+    disp.submit_review(&c2.id, &ActorKind::agent("w2"), "Done 2", None)
+        .unwrap();
+
+    assert_eq!(svc.get_card(&c1.id).unwrap().status, CardStatus::InReview);
+    assert_eq!(svc.get_card(&c2.id).unwrap().status, CardStatus::InReview);
+
+    // Enable auto_approve and reconcile: Card 1 merges cleanly -> DONE, Card 2 hits conflict
+    // and is automatically sent back to IN_PROGRESS with ResolvingConflicts + pending approval.
+    svc.set_auto_approve(true, &human).unwrap();
+    let rec = disp.reconcile_active_sessions().unwrap();
+    assert_eq!(rec.auto_approved, vec![c1.id.clone()]);
+    assert_eq!(rec.auto_approve_conflicts, vec![c2.id.clone()]);
+    assert!(rec.auto_approve_failed.is_empty());
+
+    assert_eq!(svc.get_card(&c1.id).unwrap().status, CardStatus::Done);
+    let c2_after = svc.get_card(&c2.id).unwrap();
+    assert_eq!(c2_after.status, CardStatus::InProgress);
+    assert_eq!(c2_after.review_stage, mid_kanban::ReviewStage::ResolvingConflicts);
+    assert_eq!(
+        c2_after.pending_approval_actor.as_deref(),
+        Some("human:davor")
+    );
+
+    // Agent resolves conflict in c2's worktree, commits, and submits -> auto-merges to DONE!
+    let merge_attempt = std::process::Command::new("git")
+        .args(["merge", "main"])
+        .current_dir(&d2.workdir)
+        .output()
+        .unwrap();
+    assert!(!merge_attempt.status.success(), "expected merge conflict");
+    std::fs::write(
+        d2.workdir.join("shared.txt"),
+        "card-1-version\ncard-2-version\n",
+    )
+    .unwrap();
+    run_git_ok(&d2.workdir, &["add", "shared.txt"]);
+    run_git_ok(&d2.workdir, &["commit", "-m", "Resolve merge conflict with main"]);
+
+    let sub2 = disp
+        .submit_review(&c2.id, &ActorKind::agent("w2"), "Resolved conflicts", None)
+        .unwrap();
+    assert!(sub2.auto_approved);
+    assert!(sub2.auto_merged.is_some());
+    assert_eq!(sub2.card.status, CardStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+        "card-1-version\ncard-2-version\n"
+    );
+}

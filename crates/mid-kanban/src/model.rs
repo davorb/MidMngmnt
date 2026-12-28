@@ -805,6 +805,8 @@ pub struct BoardSnapshot {
     #[serde(default)]
     pub auto_dispatch: bool,
     #[serde(default)]
+    pub auto_approve: bool,
+    #[serde(default)]
     pub guardrails: GuardrailPolicy,
     #[serde(default)]
     pub verification: VerificationConfig,

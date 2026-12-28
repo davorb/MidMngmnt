@@ -333,6 +333,16 @@ pub enum BoardCommand {
         json: bool,
     },
 
+    /// Human-only: inspect or toggle automatic approval and merging of verified IN_REVIEW cards (`on` | `off`).
+    AutoApprove {
+        /// Optional target state (`on`/`true` or `off`/`false`); omit to display current setting.
+        state: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Inspect or update the persisted WIP limit (does not override host CPU/RAM/VRAM resource gates).
     Wip {
         /// Optional new maximum concurrent IN_PROGRESS cards (>= 1); omit to display current setting.
@@ -878,6 +888,11 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     "Verification passed & auto-merged {} -> [{}] (merged {} -> {} @ {sha})",
                     outcome.card.id, outcome.card.status, m.branch_name, m.base_branch
                 ))
+            } else if outcome.auto_approved {
+                Ok(format!(
+                    "Verification passed & auto-approved {} -> [{}]",
+                    outcome.card.id, outcome.card.status
+                ))
             } else if let Some(reason) = &outcome.auto_merge_deferred_reason {
                 Ok(format!(
                     "Submitted {} for human review [{}] (auto-merge paused: {reason})",
@@ -1244,12 +1259,13 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     "IDLE".to_string()
                 };
                 Ok(format!(
-                    "Host: {} | DB: {}\nWIP: {}/{} | AUTO-DISPATCH={} | AUTO-PLAN={} | PLANNER={}\nTODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nGuardrails: {}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
+                    "Host: {} | DB: {}\nWIP: {}/{} | AUTO-DISPATCH={} | AUTO-APPROVE={} | AUTO-PLAN={} | PLANNER={}\nTODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nGuardrails: {}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
                     snap.host_id,
                     snap.db_path.display(),
                     snap.summary.in_progress,
                     snap.max_wip,
                     if snap.auto_dispatch { "ON" } else { "OFF" },
+                    if snap.auto_approve { "ON" } else { "OFF" },
                     if snap.planner.auto_plan { "ON" } else { "OFF" },
                     planner_line,
                     snap.summary.todo,
@@ -1318,15 +1334,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
         BoardCommand::AutoDispatch { state, json } => {
             let enabled = match state.as_deref() {
                 Some(raw) => {
-                    let parsed = match raw.trim().to_ascii_lowercase().as_str() {
-                        "on" | "true" | "1" | "yes" | "enable" | "enabled" => true,
-                        "off" | "false" | "0" | "no" | "disable" | "disabled" => false,
-                        other => {
-                            anyhow::bail!(
-                                "invalid auto-dispatch state '{other}'; expected 'on' or 'off'"
-                            );
-                        }
-                    };
+                    let parsed = parse_bool_toggle(raw, "auto-dispatch")?;
                     service.set_auto_dispatch(parsed)?
                 }
                 None => service.auto_dispatch()?,
@@ -1340,6 +1348,33 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     "Auto-dispatch: {}",
                     if enabled { "ON" } else { "OFF" }
                 ))
+            }
+        }
+
+        BoardCommand::AutoApprove { state, actor, json } => {
+            let enabled = match state.as_deref() {
+                Some(raw) => {
+                    let parsed = parse_bool_toggle(raw, "auto-approve")?;
+                    let actor = parse_or_default_human(actor.as_deref())?;
+                    service.set_auto_approve(parsed, &actor)?
+                }
+                None => service.auto_approve()?,
+            };
+            let authorized_by = service
+                .auto_approve_actor()?
+                .map(|a| a.as_db_string());
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "auto_approve": enabled,
+                    "actor": authorized_by,
+                }))?)
+            } else if enabled {
+                match authorized_by {
+                    Some(by) => Ok(format!("Auto-approve: ON (authorized by {by})")),
+                    None => Ok("Auto-approve: ON".to_string()),
+                }
+            } else {
+                Ok("Auto-approve: OFF".to_string())
             }
         }
 
@@ -1674,6 +1709,16 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             let card = dispatcher.pre_review_pass(&card_id, &actor, &summary)?;
             if json {
                 Ok(serde_json::to_string_pretty(&card)?)
+            } else if card.status == CardStatus::Done {
+                Ok(format!(
+                    "Pre-human QA PASSED & auto-approved {} -> [{}]",
+                    card.id, card.status
+                ))
+            } else if card.review_stage == crate::model::ReviewStage::ResolvingConflicts {
+                Ok(format!(
+                    "Pre-human QA PASSED for {}; merge conflict encountered — dispatched agent to resolve conflicts (auto-merge queued) [{}]",
+                    card.id, card.status
+                ))
             } else {
                 Ok(format!(
                     "Pre-human QA PASSED for {}; escalated to human review [{}]",
@@ -2038,6 +2083,21 @@ fn format_watch_summary(
     }
     if !reconciled.usage_synced.is_empty() {
         parts.push(format!("usage_synced={}", reconciled.usage_synced.len()));
+    }
+    if !reconciled.auto_approved.is_empty() {
+        parts.push(format!("auto_approved={}", reconciled.auto_approved.len()));
+    }
+    if !reconciled.auto_approve_conflicts.is_empty() {
+        parts.push(format!(
+            "auto_approve_conflicts={}",
+            reconciled.auto_approve_conflicts.len()
+        ));
+    }
+    if !reconciled.auto_approve_failed.is_empty() {
+        parts.push(format!(
+            "auto_approve_failed={}",
+            reconciled.auto_approve_failed.len()
+        ));
     }
     if !swept.is_empty() {
         parts.push(format!("swept={}", swept.len()));

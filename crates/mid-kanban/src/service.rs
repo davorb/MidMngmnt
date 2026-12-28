@@ -105,6 +105,7 @@ impl BoardService {
         let summary = self.store.summary()?;
         let resources = self.probe.sample();
         let auto_dispatch = self.store.get_auto_dispatch()?;
+        let auto_approve = self.store.get_auto_approve()?;
         let max_wip = self.max_wip()?;
         let guardrails = self.guardrails()?;
         let verification = self.verification_config()?;
@@ -122,6 +123,7 @@ impl BoardService {
             min_free_ram_gb: self.config.min_free_ram_gb,
             min_free_vram_gb: self.config.min_free_vram_gb,
             auto_dispatch,
+            auto_approve,
             guardrails,
             verification,
             planner,
@@ -494,6 +496,26 @@ impl BoardService {
     /// Enable or disable automatic dispatching of eligible TODO cards on this board.
     pub fn set_auto_dispatch(&self, enabled: bool) -> Result<bool, KanbanError> {
         self.store.set_auto_dispatch(enabled, now_epoch_secs())
+    }
+
+    /// Return whether automatic approval & merging of verified `IN_REVIEW` cards is enabled on this board.
+    pub fn auto_approve(&self) -> Result<bool, KanbanError> {
+        self.store.get_auto_approve()
+    }
+
+    /// Return the human operator who authorized `auto_approve` on this board, if any.
+    pub fn auto_approve_actor(&self) -> Result<Option<ActorKind>, KanbanError> {
+        self.store.get_auto_approve_actor()
+    }
+
+    /// **Mandatory human-only** toggle for automatic approval & merging of verified `IN_REVIEW` cards.
+    pub fn set_auto_approve(
+        &self,
+        enabled: bool,
+        actor: &ActorKind,
+    ) -> Result<bool, KanbanError> {
+        self.store
+            .set_auto_approve(enabled, actor, now_epoch_secs())
     }
 
     pub fn summary(&self) -> Result<KanbanSummary, KanbanError> {

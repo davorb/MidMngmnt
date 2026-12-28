@@ -1322,11 +1322,15 @@ pub struct SubmitReviewOutcome {
     pub card: Card,
     pub pre_review_dispatched: bool,
     pub reviewer_session: Option<LaunchedSession>,
-    /// Populated when a card with a queued human approval (`pending_approval_actor`) passed
-    /// verification and automatically merged to `DONE`.
+    /// True when the card was automatically approved to `DONE` (via board-level `auto_approve`
+    /// or a queued `pending_approval_actor` after conflict resolution).
+    #[serde(default)]
+    pub auto_approved: bool,
+    /// Populated when a card with a queued human approval (`pending_approval_actor`) or board-level
+    /// `auto_approve` passed verification and automatically merged to `DONE`.
     #[serde(default)]
     pub auto_merged: Option<MergeResult>,
-    /// Non-fatal explanation if queued auto-merge could not complete and the card was left in
+    /// Non-fatal explanation if queued/board auto-merge could not complete and the card was left in
     /// `IN_REVIEW` with `needs_human_attention = true`.
     #[serde(default)]
     pub auto_merge_deferred_reason: Option<String>,
@@ -1386,6 +1390,15 @@ pub struct ReconcileOutcome {
     /// Cards whose token/cost usage was updated from harness transcripts, session JSONL, or CLI output.
     #[serde(default)]
     pub usage_synced: Vec<String>,
+    /// Cards automatically approved and merged to `DONE` (via board `auto_approve` or queued pending approval).
+    #[serde(default)]
+    pub auto_approved: Vec<String>,
+    /// Cards where auto-approval encountered merge conflicts and dispatched the agent to resolve them.
+    #[serde(default)]
+    pub auto_approve_conflicts: Vec<String>,
+    /// Cards where auto-approval failed and flagged `needs_human_attention`.
+    #[serde(default)]
+    pub auto_approve_failed: Vec<String>,
 }
 
 impl ReconcileOutcome {
@@ -1398,6 +1411,9 @@ impl ReconcileOutcome {
             && self.failed.is_empty()
             && self.guardrail_tripped.is_empty()
             && self.usage_synced.is_empty()
+            && self.auto_approved.is_empty()
+            && self.auto_approve_conflicts.is_empty()
+            && self.auto_approve_failed.is_empty()
     }
 }
 
@@ -1757,12 +1773,21 @@ impl FactoryDispatcher {
         if card.status == CardStatus::InReview && card.has_pending_approval() {
             return self.complete_pending_approval(&card, actor, false);
         }
+        if card.status == CardStatus::InReview
+            && !card.needs_human_attention
+            && !card.is_epic
+            && self.service.auto_approve().unwrap_or(false)
+            && let Some(human_actor) = self.service.auto_approve_actor().ok().flatten()
+        {
+            return self.complete_board_auto_approval(&card, &human_actor, actor, false);
+        }
         if card.review_stage == ReviewStage::PendingAutoReview {
             let pre = self.dispatch_pre_review(&card.id)?;
             return Ok(SubmitReviewOutcome {
                 card: pre.card,
                 pre_review_dispatched: true,
                 reviewer_session: Some(pre.session),
+                auto_approved: false,
                 auto_merged: None,
                 auto_merge_deferred_reason: None,
             });
@@ -1771,6 +1796,7 @@ impl FactoryDispatcher {
             card,
             pre_review_dispatched: false,
             reviewer_session: None,
+            auto_approved: false,
             auto_merged: None,
             auto_merge_deferred_reason: None,
         })
@@ -1929,6 +1955,7 @@ impl FactoryDispatcher {
                 card: card.clone(),
                 pre_review_dispatched: false,
                 reviewer_session: None,
+                auto_approved: false,
                 auto_merged: None,
                 auto_merge_deferred_reason: None,
             });
@@ -1947,25 +1974,70 @@ impl FactoryDispatcher {
                     card: flagged,
                     pre_review_dispatched: false,
                     reviewer_session: None,
+                    auto_approved: false,
                     auto_merged: None,
                     auto_merge_deferred_reason: Some(reason),
                 });
             }
         };
 
-        match self.service.approve_with_merge_outcome(
-            &card.id,
+        self.complete_approval_with_actor(
+            card,
             &human_actor,
             card.pending_approval_note.as_deref(),
+            trigger_actor,
+            dispatch_agent_on_reconflict,
+            false,
+        )
+    }
+
+    fn complete_board_auto_approval(
+        &self,
+        card: &Card,
+        human_actor: &ActorKind,
+        trigger_actor: &ActorKind,
+        dispatch_agent_on_reconflict: bool,
+    ) -> Result<SubmitReviewOutcome, KanbanError> {
+        self.complete_approval_with_actor(
+            card,
+            human_actor,
+            Some("Auto-approved"),
+            trigger_actor,
+            dispatch_agent_on_reconflict,
+            true,
+        )
+    }
+
+    fn complete_approval_with_actor(
+        &self,
+        card: &Card,
+        human_actor: &ActorKind,
+        note: Option<&str>,
+        trigger_actor: &ActorKind,
+        dispatch_agent_on_reconflict: bool,
+        is_board_auto_approve: bool,
+    ) -> Result<SubmitReviewOutcome, KanbanError> {
+        let sys = ActorKind::system("dispatcher");
+
+        match self.service.approve_with_merge_outcome(
+            &card.id,
+            human_actor,
+            note,
         ) {
             Ok((done_card, merge)) => {
+                let event_type = if is_board_auto_approve {
+                    "auto_approved"
+                } else {
+                    "auto_merge_completed"
+                };
                 let _ = self.service.append_event(
                     &done_card.id,
-                    &human_actor,
-                    "auto_merge_completed",
+                    human_actor,
+                    event_type,
                     &json!({
                         "approved_by": human_actor.as_db_string(),
                         "triggered_by": trigger_actor.as_db_string(),
+                        "auto_approve_toggle": is_board_auto_approve,
                         "conflict_resolution_rounds": card.conflict_resolution_rounds,
                         "branch_name": merge.as_ref().map(|m| m.branch_name.as_str()),
                         "base_branch": merge.as_ref().map(|m| m.base_branch.as_str()),
@@ -1991,7 +2063,11 @@ impl FactoryDispatcher {
                                 .clear_herdr_session_id(
                                     &done_card.id,
                                     &sid,
-                                    "auto_merged_done",
+                                    if is_board_auto_approve {
+                                        "auto_approved_done"
+                                    } else {
+                                        "auto_merged_done"
+                                    },
                                     &sys,
                                 )
                                 .unwrap_or(done_card),
@@ -2011,7 +2087,11 @@ impl FactoryDispatcher {
                                     "session_close_failed",
                                     &json!({
                                         "herdr_session_id": sid,
-                                        "reason": "auto_merged_done",
+                                        "reason": if is_board_auto_approve {
+                                            "auto_approved_done"
+                                        } else {
+                                            "auto_merged_done"
+                                        },
                                         "error": e.to_string(),
                                     }),
                                 );
@@ -2027,7 +2107,23 @@ impl FactoryDispatcher {
                     card: final_card,
                     pre_review_dispatched: false,
                     reviewer_session: None,
+                    auto_approved: true,
                     auto_merged: merge,
+                    auto_merge_deferred_reason: None,
+                })
+            }
+            Err(KanbanError::InvalidTransition {
+                from: CardStatus::Done,
+                ..
+            }) => {
+                // Another process already merged and approved this card concurrently.
+                let latest = self.service.get_card(&card.id).unwrap_or_else(|_| card.clone());
+                Ok(SubmitReviewOutcome {
+                    card: latest,
+                    pre_review_dispatched: false,
+                    reviewer_session: None,
+                    auto_approved: false,
+                    auto_merged: None,
                     auto_merge_deferred_reason: None,
                 })
             }
@@ -2046,9 +2142,9 @@ impl FactoryDispatcher {
                     if dispatch_agent_on_reconflict {
                         let _ = self.trigger_conflict_resolution(
                             &card.id,
-                            &human_actor,
+                            human_actor,
                             true,
-                            card.pending_approval_note.as_deref(),
+                            note,
                             &branch_name,
                             &base_branch,
                             &files,
@@ -2060,6 +2156,7 @@ impl FactoryDispatcher {
                             card: refreshed,
                             pre_review_dispatched: false,
                             reviewer_session: None,
+                            auto_approved: false,
                             auto_merged: None,
                             auto_merge_deferred_reason: Some(format!(
                                 "New merge conflict against '{base_branch}' after another merge; re-dispatched agent"
@@ -2069,9 +2166,9 @@ impl FactoryDispatcher {
 
                     let _ = self.service.start_conflict_resolution(
                         &card.id,
-                        &human_actor,
+                        human_actor,
                         true,
-                        card.pending_approval_note.as_deref(),
+                        note,
                         &files,
                         &detail,
                         Some(owner),
@@ -2133,14 +2230,30 @@ impl FactoryDispatcher {
                     card: flagged,
                     pre_review_dispatched: false,
                     reviewer_session: None,
+                    auto_approved: false,
                     auto_merged: None,
                     auto_merge_deferred_reason: Some(reason),
                 })
             }
             Err(other) => {
-                let reason = format!(
-                    "Auto-merge could not complete after conflict resolution: {other}"
-                );
+                // Guard against races where another process already merged & approved the card.
+                if let Ok(latest) = self.service.get_card(&card.id)
+                    && latest.status == CardStatus::Done
+                {
+                    return Ok(SubmitReviewOutcome {
+                        card: latest,
+                        pre_review_dispatched: false,
+                        reviewer_session: None,
+                        auto_approved: false,
+                        auto_merged: None,
+                        auto_merge_deferred_reason: None,
+                    });
+                }
+                let reason = if is_board_auto_approve {
+                    format!("Auto-approve merge could not complete: {other}")
+                } else {
+                    format!("Auto-merge could not complete after conflict resolution: {other}")
+                };
                 let flagged = self
                     .service
                     .clear_pending_approval_and_flag_attention(&card.id, &sys, &reason)?;
@@ -2148,6 +2261,7 @@ impl FactoryDispatcher {
                     card: flagged,
                     pre_review_dispatched: false,
                     reviewer_session: None,
+                    auto_approved: false,
                     auto_merged: None,
                     auto_merge_deferred_reason: Some(reason),
                 })
@@ -2621,7 +2735,17 @@ impl FactoryDispatcher {
             false,
             now_epoch_secs(),
         );
-        let updated = self.service.pre_review_pass(card_id, actor, qa_summary)?;
+        let mut updated = self.service.pre_review_pass(card_id, actor, qa_summary)?;
+        if updated.status == CardStatus::InReview
+            && !updated.needs_human_attention
+            && !updated.is_epic
+            && self.service.auto_approve().unwrap_or(false)
+            && let Some(human_actor) = self.service.auto_approve_actor().ok().flatten()
+        {
+            updated = self
+                .complete_board_auto_approval(&updated, &human_actor, actor, true)?
+                .card;
+        }
         if let Some(rsid) = reviewer_sid
             .as_deref()
             .map(str::trim)
@@ -3388,23 +3512,66 @@ impl FactoryDispatcher {
     ) -> Result<ReconcileOutcome, KanbanError> {
         let mut in_progress = self.service.list_cards(Some(CardStatus::InProgress))?;
         let sys = ActorKind::system("dispatcher");
+        let mut outcome = ReconcileOutcome::default();
 
         // Reconcile any active planner/decomposer agent session so dead sessions never stall auto-plan.
         let _ = self.reconcile_planner_session(now);
 
         // Auto-complete any IN_REVIEW card with a pending human approval (safety net if
-        // `BoardService::submit_review` was called directly without `FactoryDispatcher`).
+        // `BoardService::submit_review` was called directly without `FactoryDispatcher`),
+        // and when board-level `auto_approve` is enabled, automatically approve & merge eligible
+        // `IN_REVIEW` cards (skipping any flagged with `needs_human_attention`).
+        let board_auto_approve_actor = if self.service.auto_approve().unwrap_or(false) {
+            self.service.auto_approve_actor().ok().flatten()
+        } else {
+            None
+        };
         if let Ok(in_review_cards) = self.service.list_cards(Some(CardStatus::InReview)) {
-            for card in in_review_cards
-                .into_iter()
-                .filter(|c| c.has_pending_approval())
-            {
-                if let Err(e) = self.complete_pending_approval(&card, &sys, true) {
-                    tracing::warn!(
-                        "reconcile_active_sessions failed completing pending approval for {}: {}",
-                        card.id,
-                        e
-                    );
+            for card in in_review_cards {
+                if card.has_pending_approval() {
+                    match self.complete_pending_approval(&card, &sys, true) {
+                        Ok(res) if res.auto_approved && res.card.status == CardStatus::Done => {
+                            outcome.auto_approved.push(res.card.id);
+                        }
+                        Ok(res) if res.card.review_stage == ReviewStage::ResolvingConflicts => {
+                            outcome.auto_approve_conflicts.push(res.card.id);
+                        }
+                        Ok(res) if res.auto_merge_deferred_reason.is_some() => {
+                            outcome.auto_approve_failed.push(res.card.id);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                "reconcile_active_sessions failed completing pending approval for {}: {}",
+                                card.id,
+                                e
+                            );
+                        }
+                    }
+                } else if let Some(ref human_actor) = board_auto_approve_actor
+                    && !card.needs_human_attention
+                    && !card.is_epic
+                    && matches!(card.review_stage, ReviewStage::None | ReviewStage::ReadyForHuman)
+                {
+                    match self.complete_board_auto_approval(&card, human_actor, &sys, true) {
+                        Ok(res) if res.auto_approved && res.card.status == CardStatus::Done => {
+                            outcome.auto_approved.push(res.card.id);
+                        }
+                        Ok(res) if res.card.review_stage == ReviewStage::ResolvingConflicts => {
+                            outcome.auto_approve_conflicts.push(res.card.id);
+                        }
+                        Ok(res) if res.auto_merge_deferred_reason.is_some() => {
+                            outcome.auto_approve_failed.push(res.card.id);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                "reconcile_active_sessions failed auto-approving {}: {}",
+                                card.id,
+                                e
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3462,7 +3629,7 @@ impl FactoryDispatcher {
             .collect();
 
         if monitored.is_empty() {
-            return Ok(ReconcileOutcome::default());
+            return Ok(outcome);
         }
 
         let queries: Vec<(&str, &str)> = monitored
@@ -3475,7 +3642,6 @@ impl FactoryDispatcher {
             .service
             .guardrails()
             .unwrap_or_else(|_| self.service.config().default_guardrails());
-        let mut outcome = ReconcileOutcome::default();
 
         for (card, sid, is_reviewer) in monitored {
             let state = match states.get(&card.id) {
