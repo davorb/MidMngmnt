@@ -200,6 +200,7 @@ mid-factory board delete <CARD_ID>
 | `C` | Toggle camera mode (`ISO` orthographic ↔ `CHASE` third-person) |
 | `P` | Toggle PS1 vertex & 5-bit color quantization vs smooth PS2 mode |
 | `U` | Mute / unmute fluorescent ballast ambient hum |
+| `X` | Mute / unmute TTS read-aloud for floating agent & CFO chat bubbles |
 | `M` | Switch between live `herdr-core` and simulated mock workforce (preserves `[G]` swarm setting) |
 | `Esc` | Close active modal, exit full-screen Kanban or terminal/swarm overlay, or unselect agent / board |
 

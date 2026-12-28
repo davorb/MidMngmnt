@@ -46,6 +46,7 @@ pub enum HudAction {
     ToggleCamera,
     TogglePs1Mode,
     ToggleHum,
+    ToggleTts,
     ToggleSwarm,
     ToggleAdapterMode,
     OpenSpawnModal { host: Option<String> },
@@ -156,6 +157,7 @@ pub struct HudState<'a> {
     pub tts_backend: &'a str,
     pub ps1_mode: bool,
     pub hum_enabled: bool,
+    pub tts_enabled: bool,
     pub swarm_enabled: bool,
     pub memo_toast: Option<&'a str>,
     pub speech_bubbles: &'a HashMap<String, SpeechBubble>,
@@ -1218,11 +1220,11 @@ fn build_hud_exclusion_rects(
     // Bottom-left voice bar.
     rects.push(egui::Rect::from_min_max(
         Pos2::new(0.0, (viewport_h - 114.0).max(0.0)),
-        Pos2::new(330.0, viewport_h),
+        Pos2::new(384.0, viewport_h),
     ));
     // Bottom-right vertical quick controls stack right above the minimap (flush right).
     rects.push(egui::Rect::from_min_max(
-        Pos2::new((viewport_w - 152.0).max(0.0), (viewport_h - 348.0).max(0.0)),
+        Pos2::new((viewport_w - 152.0).max(0.0), (viewport_h - 380.0).max(0.0)),
         Pos2::new(viewport_w, (viewport_h - 166.0).max(0.0)),
     ));
     // Bottom-right isometric minimap card.
@@ -2055,45 +2057,92 @@ fn draw_bottom_left_voice_bar(
 
                     ui.add_space(4.0);
 
-                    // Crisp 32-bar animated audio waveform.
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(280.0, 26.0), egui::Sense::hover());
-                    let painter = ui.painter_at(rect);
-                    let mid_y = rect.center().y;
-                    painter.line_segment(
-                        [
-                            Pos2::new(rect.left(), mid_y),
-                            Pos2::new(rect.right(), mid_y),
-                        ],
-                        Stroke::new(1.0, Color32::from_rgb(46, 62, 68)),
-                    );
-
-                    let bar_step = rect.width() / state.waveform_bars.len() as f32;
-                    for (i, &amp) in state.waveform_bars.iter().enumerate() {
-                        let x = rect.left() + (i as f32 + 0.5) * bar_step;
-                        let half_h = (amp * rect.height() * 0.48).max(1.2);
-                        let col = if state.voice_state == VoiceState::Listening {
-                            COL_BLOCKED
-                        } else if state.voice_state == VoiceState::Speaking {
-                            COL_PHOSPHOR
-                        } else {
-                            Color32::from_rgb(154, 186, 182)
-                        };
+                    // Crisp 32-bar animated audio waveform + quick chat-bubble TTS mute button.
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(224.0, 26.0), egui::Sense::hover());
+                        let painter = ui.painter_at(rect);
+                        let mid_y = rect.center().y;
                         painter.line_segment(
-                            [Pos2::new(x, mid_y - half_h), Pos2::new(x, mid_y + half_h)],
-                            Stroke::new(2.2, col),
+                            [
+                                Pos2::new(rect.left(), mid_y),
+                                Pos2::new(rect.right(), mid_y),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgb(46, 62, 68)),
                         );
-                    }
+
+                        let bar_step = rect.width() / state.waveform_bars.len() as f32;
+                        for (i, &amp) in state.waveform_bars.iter().enumerate() {
+                            let x = rect.left() + (i as f32 + 0.5) * bar_step;
+                            let half_h = (amp * rect.height() * 0.48).max(1.2);
+                            let col = if state.voice_state == VoiceState::Listening {
+                                COL_BLOCKED
+                            } else if state.voice_state == VoiceState::Speaking {
+                                COL_PHOSPHOR
+                            } else if !state.tts_enabled {
+                                Color32::from_rgb(96, 114, 118)
+                            } else {
+                                Color32::from_rgb(154, 186, 182)
+                            };
+                            painter.line_segment(
+                                [Pos2::new(x, mid_y - half_h), Pos2::new(x, mid_y + half_h)],
+                                Stroke::new(2.2, col),
+                            );
+                        }
+
+                        let (tts_btn_text, tts_col, tts_fill, tts_tip) = if state.tts_enabled {
+                            (
+                                "TTS: ON [X]",
+                                COL_PHOSPHOR,
+                                Color32::from_rgb(20, 34, 34),
+                                "Mute chat bubble TTS [X]",
+                            )
+                        } else {
+                            (
+                                "TTS MUTE [X]",
+                                COL_WORKING,
+                                Color32::from_rgb(36, 28, 20),
+                                "Unmute chat bubble TTS [X]",
+                            )
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tts_btn_text)
+                                        .font(FontId::monospace(10.0))
+                                        .strong()
+                                        .color(tts_col),
+                                )
+                                .min_size(Vec2::new(82.0, 24.0))
+                                .fill(tts_fill)
+                                .stroke(Stroke::new(1.0, tts_col)),
+                            )
+                            .on_hover_text(tts_tip)
+                            .clicked()
+                        {
+                            actions.push(HudAction::ToggleTts);
+                        }
+                    });
 
                     ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "STT: {} | TTS: {}",
-                            state.stt_backend, state.tts_backend
-                        ))
-                        .font(FontId::monospace(9.5))
-                        .color(TEXT_MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "STT: {} | TTS: {}",
+                                state.stt_backend, state.tts_backend
+                            ))
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_MUTED),
+                        );
+                        if !state.tts_enabled {
+                            ui.label(
+                                RichText::new("[MUTED]")
+                                    .font(FontId::monospace(9.5))
+                                    .strong()
+                                    .color(COL_WORKING),
+                            );
+                        }
+                    });
                 });
         });
 }
@@ -2129,6 +2178,14 @@ fn draw_bottom_right_minimap(
                         }
                         if small_btn(ui, "[U] HUM", state.hum_enabled) {
                             actions.push(HudAction::ToggleHum);
+                        }
+                        let tts_lbl = if state.tts_enabled {
+                            "[X] TTS"
+                        } else {
+                            "[X] TTS MUTE"
+                        };
+                        if small_btn(ui, tts_lbl, state.tts_enabled) {
+                            actions.push(HudAction::ToggleTts);
                         }
                         if small_btn_accent(ui, "[G] SWARM", state.swarm_enabled, COL_SWARM) {
                             actions.push(HudAction::ToggleSwarm);
@@ -2918,6 +2975,7 @@ mod tests {
                     tts_backend: "mock",
                     ps1_mode: false,
                     hum_enabled: false,
+                    tts_enabled: true,
                     swarm_enabled: true,
                     memo_toast: None,
                     speech_bubbles: &speech_bubbles,
@@ -2950,11 +3008,12 @@ mod tests {
             "controls {controls_rect:?} should align flush right with minimap {minimap_rect:?}"
         );
 
-        // Verify all 7 button text shapes are stacked strictly top-to-bottom in a single column.
+        // Verify all 8 button text shapes are stacked strictly top-to-bottom in a single column.
         let expected_labels = [
             "[C] ISO",
             "[P] PS1",
             "[U] HUM",
+            "[X] TTS",
             "[G] SWARM",
             "[B] BOARD",
             "[O] CFO",
@@ -2987,7 +3046,7 @@ mod tests {
         assert_eq!(
             label_positions.len(),
             expected_labels.len(),
-            "expected all 7 control button labels, got {label_positions:?}"
+            "expected all 8 control button labels, got {label_positions:?}"
         );
         let first_x = label_positions[0].1.x;
         for (idx, (lbl, pos)) in label_positions.iter().enumerate() {
@@ -3022,6 +3081,274 @@ mod tests {
         assert!(
             hud.iter().all(|r| !r.contains(old_horizontal_spot)),
             "vacated horizontal bar space {old_horizontal_spot:?} should no longer be excluded"
+        );
+    }
+
+    #[test]
+    fn tts_mute_buttons_render_inside_exclusions_and_emit_toggle_action() {
+        let viewport_w = 1440.0;
+        let viewport_h = 810.0;
+        let ctx = egui::Context::default();
+        configure_retro_style(&ctx);
+
+        let adapter_status = AdapterStatus::MockMode {
+            reason: "test".to_string(),
+        };
+        let layout = OfficeLayout::default();
+        let worker_sim = WorkerBreakSim::default();
+        let player = PlayerState::new(layout.spawn_pos);
+        let camera = OfficeCamera::default();
+        let mut cfo_ui = CfoUiState::default();
+        let mut kanban_ui = KanbanUiState::default();
+        let mut term_ui = FullscreenTerminalUiState::default();
+        let mut spawn_open = false;
+        let mut spawn_name = String::new();
+        let mut spawn_cmd = String::new();
+        let mut spawn_host = String::new();
+        let waveform_bars = [0.25_f32; 32];
+        let speech_bubbles = HashMap::new();
+
+        fn find_label_center(shapes: &[egui::epaint::ClippedShape], target: &str) -> Option<Pos2> {
+            fn walk(shape: &egui::epaint::Shape, target: &str) -> Option<Pos2> {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.text() == target {
+                            let size = ts.galley.size();
+                            return Some(Pos2::new(
+                                ts.pos.x + size.x * 0.5,
+                                ts.pos.y + size.y * 0.5,
+                            ));
+                        }
+                        None
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, target)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| walk(&c.shape, target))
+        }
+
+        // First render both panels with TTS enabled and verify exclusion coverage + button labels.
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(viewport_w, viewport_h),
+                )),
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                let mut state = HudState {
+                    viewport_w,
+                    viewport_h,
+                    adapter_status: &adapter_status,
+                    hosts: &[],
+                    sessions: &[],
+                    worker_sim: &worker_sim,
+                    layout: &layout,
+                    player: &player,
+                    camera: &camera,
+                    selected_agent_id: None,
+                    selected_host: None,
+                    selected_cubicle_slot: None,
+                    selected_kanban_board: false,
+                    selected_cfo_office: false,
+                    inspect_open: false,
+                    kanban_open: false,
+                    cfo_open: false,
+                    cfo_report: None,
+                    cfo_ui: &mut cfo_ui,
+                    kanban_snapshot: None,
+                    kanban_selected_events: &[],
+                    kanban_review_preview: None,
+                    kanban_review_loading: false,
+                    kanban_verify_running: false,
+                    kanban_ui: &mut kanban_ui,
+                    terminal_snapshot: None,
+                    terminal_focused: false,
+                    term_ui: &mut term_ui,
+                    spawn_open: &mut spawn_open,
+                    spawn_name: &mut spawn_name,
+                    spawn_cmd: &mut spawn_cmd,
+                    spawn_host: &mut spawn_host,
+                    voice_state: VoiceState::Ready,
+                    waveform_bars: &waveform_bars,
+                    stt_backend: "mock",
+                    tts_backend: "retro-intercom",
+                    ps1_mode: false,
+                    hum_enabled: false,
+                    tts_enabled: true,
+                    swarm_enabled: true,
+                    memo_toast: None,
+                    speech_bubbles: &speech_bubbles,
+                    time_secs: 0.0,
+                };
+                draw_bottom_left_voice_bar(ui.ctx(), &state, &mut actions);
+                draw_bottom_right_minimap(ui.ctx(), &mut state, &mut actions);
+            });
+            output.textures_delta.clear();
+            last_shapes = output.shapes;
+        }
+
+        let voice_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("bottom_left_voice")))
+            .expect("bottom_left_voice area rect should exist");
+        let hud = build_hud_exclusion_rects(viewport_w, viewport_h, false, false);
+        assert!(
+            hud.iter().any(|r| r.contains_rect(voice_rect)),
+            "HUD exclusions {hud:?} must fully contain bottom_left_voice rect {voice_rect:?}"
+        );
+
+        let voice_btn_pos = find_label_center(&last_shapes, "TTS: ON [X]")
+            .expect("bottom-left voice bar should display TTS: ON [X] button");
+        let stack_btn_pos = find_label_center(&last_shapes, "[X] TTS")
+            .expect("bottom-right controls should display [X] TTS button");
+
+        // Click the bottom-left voice bar mute button and verify HudAction::ToggleTts fires.
+        for click_pos in [voice_btn_pos, stack_btn_pos] {
+            let mut emitted = Vec::new();
+            for pressed in [true, false] {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(viewport_w, viewport_h),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw_input, |ui| {
+                    let mut state = HudState {
+                        viewport_w,
+                        viewport_h,
+                        adapter_status: &adapter_status,
+                        hosts: &[],
+                        sessions: &[],
+                        worker_sim: &worker_sim,
+                        layout: &layout,
+                        player: &player,
+                        camera: &camera,
+                        selected_agent_id: None,
+                        selected_host: None,
+                        selected_cubicle_slot: None,
+                        selected_kanban_board: false,
+                        selected_cfo_office: false,
+                        inspect_open: false,
+                        kanban_open: false,
+                        cfo_open: false,
+                        cfo_report: None,
+                        cfo_ui: &mut cfo_ui,
+                        kanban_snapshot: None,
+                        kanban_selected_events: &[],
+                        kanban_review_preview: None,
+                        kanban_review_loading: false,
+                        kanban_verify_running: false,
+                        kanban_ui: &mut kanban_ui,
+                        terminal_snapshot: None,
+                        terminal_focused: false,
+                        term_ui: &mut term_ui,
+                        spawn_open: &mut spawn_open,
+                        spawn_name: &mut spawn_name,
+                        spawn_cmd: &mut spawn_cmd,
+                        spawn_host: &mut spawn_host,
+                        voice_state: VoiceState::Ready,
+                        waveform_bars: &waveform_bars,
+                        stt_backend: "mock",
+                        tts_backend: "retro-intercom",
+                        ps1_mode: false,
+                        hum_enabled: false,
+                        tts_enabled: true,
+                        swarm_enabled: true,
+                        memo_toast: None,
+                        speech_bubbles: &speech_bubbles,
+                        time_secs: 0.0,
+                    };
+                    draw_bottom_left_voice_bar(ui.ctx(), &state, &mut emitted);
+                    draw_bottom_right_minimap(ui.ctx(), &mut state, &mut emitted);
+                });
+                output.textures_delta.clear();
+            }
+            assert!(
+                emitted.iter().any(|a| matches!(a, HudAction::ToggleTts)),
+                "clicking mute button at {click_pos:?} should emit HudAction::ToggleTts, got {emitted:?}"
+            );
+        }
+
+        // Render muted state and verify both buttons clearly reflect muted status.
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(viewport_w, viewport_h),
+            )),
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            let mut state = HudState {
+                viewport_w,
+                viewport_h,
+                adapter_status: &adapter_status,
+                hosts: &[],
+                sessions: &[],
+                worker_sim: &worker_sim,
+                layout: &layout,
+                player: &player,
+                camera: &camera,
+                selected_agent_id: None,
+                selected_host: None,
+                selected_cubicle_slot: None,
+                selected_kanban_board: false,
+                selected_cfo_office: false,
+                inspect_open: false,
+                kanban_open: false,
+                cfo_open: false,
+                cfo_report: None,
+                cfo_ui: &mut cfo_ui,
+                kanban_snapshot: None,
+                kanban_selected_events: &[],
+                kanban_review_preview: None,
+                kanban_review_loading: false,
+                kanban_verify_running: false,
+                kanban_ui: &mut kanban_ui,
+                terminal_snapshot: None,
+                terminal_focused: false,
+                term_ui: &mut term_ui,
+                spawn_open: &mut spawn_open,
+                spawn_name: &mut spawn_name,
+                spawn_cmd: &mut spawn_cmd,
+                spawn_host: &mut spawn_host,
+                voice_state: VoiceState::Ready,
+                waveform_bars: &waveform_bars,
+                stt_backend: "mock",
+                tts_backend: "retro-intercom",
+                ps1_mode: false,
+                hum_enabled: false,
+                tts_enabled: false,
+                swarm_enabled: true,
+                memo_toast: None,
+                speech_bubbles: &speech_bubbles,
+                time_secs: 0.0,
+            };
+            draw_bottom_left_voice_bar(ui.ctx(), &state, &mut actions);
+            draw_bottom_right_minimap(ui.ctx(), &mut state, &mut actions);
+        });
+        output.textures_delta.clear();
+        assert!(
+            find_label_center(&output.shapes, "TTS MUTE [X]").is_some(),
+            "muted voice bar should show TTS MUTE [X]"
+        );
+        assert!(
+            find_label_center(&output.shapes, "[X] TTS MUTE").is_some(),
+            "muted controls stack should show [X] TTS MUTE"
         );
     }
 }

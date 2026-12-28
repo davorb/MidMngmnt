@@ -16,6 +16,18 @@ pub trait LocalTts: Send + Sync {
         text: &str,
         audio_out: Option<&AudioOutput>,
         waveform: &Arc<Mutex<[f32; WAVEFORM_BARS]>>,
+    ) -> Result<()> {
+        self.speak_cancellable(text, audio_out, waveform, &|| true)
+    }
+
+    /// Synthesize and play speech while periodically checking `should_continue`.
+    /// When `should_continue()` returns `false`, playback stops immediately and clears audio/waveform.
+    fn speak_cancellable(
+        &self,
+        text: &str,
+        audio_out: Option<&AudioOutput>,
+        waveform: &Arc<Mutex<[f32; WAVEFORM_BARS]>>,
+        should_continue: &(dyn Fn() -> bool + Sync),
     ) -> Result<()>;
 }
 
@@ -112,17 +124,45 @@ impl AutoLocalTts {
         }
     }
 
-    fn try_espeak(&self, text: &str) -> bool {
+    fn try_espeak_wav(&self, text: &str) -> Option<Vec<u8>> {
+        let bin = self.espeak_bin.as_ref()?;
+        let output = Command::new(bin)
+            .args(["-s", "155", "-p", "35", "--stdout", text])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if output.status.success() && output.stdout.len() >= 44 {
+            Some(output.stdout)
+        } else {
+            None
+        }
+    }
+
+    fn try_espeak_direct(&self, text: &str, should_continue: &(dyn Fn() -> bool + Sync)) -> bool {
         let Some(bin) = &self.espeak_bin else {
             return false;
         };
-        Command::new(bin)
+        let Ok(mut child) = Command::new(bin)
             .args(["-s", "155", "-p", "35", text])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .spawn()
+        else {
+            return false;
+        };
+        loop {
+            if !should_continue() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return true;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => return false,
+            }
+        }
     }
 }
 
@@ -139,28 +179,50 @@ impl LocalTts for AutoLocalTts {
         }
     }
 
-    fn speak(
+    fn speak_cancellable(
         &self,
         text: &str,
         audio_out: Option<&AudioOutput>,
         waveform: &Arc<Mutex<[f32; WAVEFORM_BARS]>>,
+        should_continue: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
+        // When audio output is disabled (headless tests, `--screenshot`, `--mute`),
+        // never spawn external TTS binaries or block sleeping on silent PCM playback.
+        if audio_out.is_none() || !should_continue() || text.trim().is_empty() {
+            return Ok(());
+        }
+
         // 1. Piper or Kokoro WAV playback
         if let Some(wav_bytes) = self.try_piper(text).or_else(|| self.try_kokoro(text)) {
+            if !should_continue() {
+                return Ok(());
+            }
             if let Ok((pcm, sr)) = decode_wav_pcm16(&wav_bytes) {
-                play_pcm_with_waveform(&pcm, sr, audio_out, waveform);
+                play_pcm_with_waveform(&pcm, sr, audio_out, waveform, should_continue);
                 return Ok(());
             }
         }
 
-        // 2. espeak-ng direct local speech
-        if self.try_espeak(text) {
+        // 2. espeak-ng local speech (prefer `--stdout` WAV through cpal for live waveform & instant mute)
+        if let Some(wav_bytes) = self.try_espeak_wav(text) {
+            if !should_continue() {
+                return Ok(());
+            }
+            if let Ok((pcm, sr)) = decode_wav_pcm16(&wav_bytes) {
+                play_pcm_with_waveform(&pcm, sr, audio_out, waveform, should_continue);
+                return Ok(());
+            }
+        }
+        if should_continue() && self.try_espeak_direct(text, should_continue) {
             return Ok(());
         }
 
         // 3. Built-in zero-dependency 90s retro corporate intercom formant synth
+        if !should_continue() {
+            return Ok(());
+        }
         let pcm = synth_retro_intercom_speech(text);
-        play_pcm_with_waveform(&pcm, 22_050, audio_out, waveform);
+        play_pcm_with_waveform(&pcm, 22_050, audio_out, waveform, should_continue);
         Ok(())
     }
 }
@@ -170,13 +232,30 @@ fn play_pcm_with_waveform(
     sample_rate: u32,
     audio_out: Option<&AudioOutput>,
     waveform: &Arc<Mutex<[f32; WAVEFORM_BARS]>>,
+    should_continue: &(dyn Fn() -> bool + Sync),
 ) {
+    if !should_continue() {
+        if let Some(out) = audio_out {
+            out.clear_voice();
+        }
+        if let Ok(mut wf) = waveform.lock() {
+            *wf = [0.0; WAVEFORM_BARS];
+        }
+        return;
+    }
+
     if let Some(out) = audio_out {
         out.push_voice(pcm, sample_rate);
     }
 
     let chunk_size = (sample_rate as usize / 28).max(1);
     for chunk in pcm.chunks(chunk_size) {
+        if !should_continue() {
+            if let Some(out) = audio_out {
+                out.clear_voice();
+            }
+            break;
+        }
         let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len().max(1) as f32).sqrt();
         let bar = (rms * 7.5).clamp(0.06, 0.95);
         if let Ok(mut wf) = waveform.lock() {

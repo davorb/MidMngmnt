@@ -3,6 +3,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, warn};
 
@@ -304,16 +305,22 @@ struct MixerState {
     hum_enabled: bool,
     hum_phase: f32,
     hum_gain: f32,
+    voice_enabled: Arc<AtomicBool>,
     sfx_queue: VecDeque<f32>,
     voice_queue: VecDeque<f32>,
 }
 
 impl AudioOutput {
     pub fn open(enable_hum: bool) -> Self {
+        Self::open_with_controls(enable_hum, Arc::new(AtomicBool::new(true)))
+    }
+
+    pub fn open_with_controls(enable_hum: bool, voice_enabled: Arc<AtomicBool>) -> Self {
         let state = Arc::new(Mutex::new(MixerState {
             hum_enabled: enable_hum,
             hum_phase: 0.0,
             hum_gain: 0.011,
+            voice_enabled,
             sfx_queue: VecDeque::new(),
             voice_queue: VecDeque::new(),
         }));
@@ -398,7 +405,15 @@ impl AudioOutput {
         let resampled = resample_linear(mono_pcm, src_rate, self.sample_rate);
         if let Ok(mut st) = self.state.lock() {
             st.voice_queue.clear();
-            st.voice_queue.extend(resampled);
+            if st.voice_enabled.load(Ordering::Acquire) {
+                st.voice_queue.extend(resampled);
+            }
+        }
+    }
+
+    pub fn clear_voice(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.voice_queue.clear();
         }
     }
 }
@@ -429,8 +444,12 @@ fn fill_output_f32(
         if let Some(s) = st.sfx_queue.pop_front() {
             sample += s;
         }
-        if let Some(v) = st.voice_queue.pop_front() {
-            sample += v;
+        if st.voice_enabled.load(Ordering::Relaxed) {
+            if let Some(v) = st.voice_queue.pop_front() {
+                sample += v;
+            }
+        } else if !st.voice_queue.is_empty() {
+            st.voice_queue.clear();
         }
         let clamped = sample.clamp(-0.95, 0.95);
         for ch in frame.iter_mut() {
