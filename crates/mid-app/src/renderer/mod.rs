@@ -34,7 +34,6 @@ const _: () = assert!(std::mem::size_of::<SceneUniforms>() == 352);
 
 pub struct RenderParams {
     pub time_secs: f32,
-    pub ps1_mode: bool,
     pub crt_flicker: f32,
     pub skip_3d_scene: bool,
 }
@@ -460,7 +459,7 @@ impl OfficeRenderer {
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
             params: [
                 params.time_secs,
-                if params.ps1_mode { 0.35 } else { 0.0 },
+                0.0,
                 params.crt_flicker,
                 aspect,
             ],
