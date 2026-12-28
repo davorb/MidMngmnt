@@ -269,6 +269,10 @@ pub struct HerdrLauncherConfig {
     pub binary_path: Option<PathBuf>,
     pub session: Option<String>,
     pub env_overrides: Vec<(String, String)>,
+    /// Optional remote `herdr-core` machine name (e.g. `"macbookpro"`).
+    /// `None` launches on the local machine; `Some(machine)` targets that machine exclusively
+    /// via `terminal.run` `"on": machine` and never falls back to local direct execution.
+    pub target_machine: Option<String>,
 }
 
 impl Default for HerdrLauncherConfig {
@@ -277,6 +281,7 @@ impl Default for HerdrLauncherConfig {
             binary_path: None,
             session: std::env::var("HC_SESSION").ok(),
             env_overrides: Vec::new(),
+            target_machine: None,
         }
     }
 }
@@ -337,6 +342,15 @@ impl HerdrSessionLauncher {
         self.config.resolve_binary().is_ok()
     }
 
+    /// Return the configured remote machine target, if this launcher is pinned to a remote host.
+    pub fn target_machine(&self) -> Option<&str> {
+        self.config
+            .target_machine
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     fn call_rpc(&self, method: &str, params: Value) -> Result<Value, KanbanError> {
         let mut conn = HerdrRpcClient::connect(&self.config)?;
         conn.call(method, params)
@@ -348,7 +362,7 @@ impl HerdrSessionLauncher {
         card_id: &str,
         cmd: &DispatchCommand,
     ) -> Value {
-        Self::build_terminal_run_params_with_space(session_name, card_id, cmd, None)
+        Self::build_terminal_run_params_for_machine(session_name, card_id, cmd, None, None)
     }
 
     /// Build verified OpenRPC `terminal.run` params for a `DispatchCommand`, optionally
@@ -359,6 +373,24 @@ impl HerdrSessionLauncher {
         card_id: &str,
         cmd: &DispatchCommand,
         herdr_space_id: Option<&str>,
+    ) -> Value {
+        Self::build_terminal_run_params_for_machine(
+            session_name,
+            card_id,
+            cmd,
+            herdr_space_id,
+            None,
+        )
+    }
+
+    /// Build verified OpenRPC `terminal.run` params for a `DispatchCommand`, optionally
+    /// targeting a specific remote machine (`"on": machine`) and attaching `herdr.space`.
+    pub fn build_terminal_run_params_for_machine(
+        session_name: &str,
+        card_id: &str,
+        cmd: &DispatchCommand,
+        herdr_space_id: Option<&str>,
+        target_machine: Option<&str>,
     ) -> Value {
         let safe_name = sanitize_herdr_name(session_name);
         let mut env = cmd.env.clone();
@@ -386,6 +418,18 @@ impl HerdrSessionLauncher {
         let mut labels = serde_json::Map::new();
         labels.insert("mid_factory".to_string(), Value::String("true".to_string()));
         labels.insert("mid_card_id".to_string(), Value::String(card_id.to_string()));
+        if let Some(host_id) = cmd
+            .env
+            .get("MID_HOST_ID")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            labels.insert(
+                "mid_host_id".to_string(),
+                Value::String(host_id.to_string()),
+            );
+        }
         if let Some(space_id) = herdr_space_id.map(str::trim).filter(|s| !s.is_empty()) {
             labels.insert(
                 HERDR_SPACE_LABEL.to_string(),
@@ -397,18 +441,24 @@ impl HerdrSessionLauncher {
             );
         }
 
-        json!({
-            "name": safe_name,
-            "argv": argv,
-            "cwd": cmd.cwd.to_string_lossy(),
-            "env": env,
-            "labels": Value::Object(labels),
-            "keep": true,
-            "no_parent": true,
-            "outlive_parent": true,
-            "no_notify": true,
-            "wait": false,
-        })
+        let mut params = serde_json::Map::new();
+        params.insert("name".to_string(), Value::String(safe_name));
+        params.insert("argv".to_string(), json!(argv));
+        params.insert(
+            "cwd".to_string(),
+            Value::String(cmd.cwd.to_string_lossy().to_string()),
+        );
+        params.insert("env".to_string(), json!(env));
+        params.insert("labels".to_string(), Value::Object(labels));
+        params.insert("keep".to_string(), Value::Bool(true));
+        params.insert("no_parent".to_string(), Value::Bool(true));
+        params.insert("outlive_parent".to_string(), Value::Bool(true));
+        params.insert("no_notify".to_string(), Value::Bool(true));
+        params.insert("wait".to_string(), Value::Bool(false));
+        if let Some(machine) = target_machine.map(str::trim).filter(|m| !m.is_empty()) {
+            params.insert("on".to_string(), Value::String(machine.to_string()));
+        }
+        Value::Object(params)
     }
 
     fn resolve_self_terminal_id(&self) -> Option<String> {
@@ -489,12 +539,14 @@ impl SessionLauncher for HerdrSessionLauncher {
         if !cwd_str.trim().is_empty() {
             preferred_paths.push(cwd_str.as_str());
         }
-        let space_id = self.resolve_target_space_id(&mut conn, None, &preferred_paths);
-        let params = Self::build_terminal_run_params_with_space(
+        let target_machine = self.target_machine();
+        let space_id = self.resolve_target_space_id(&mut conn, target_machine, &preferred_paths);
+        let params = Self::build_terminal_run_params_for_machine(
             session_name,
             card_id,
             cmd,
             Some(&space_id),
+            target_machine,
         );
         let res = conn.call("terminal.run", params)?;
         let address = res
@@ -1043,6 +1095,15 @@ impl SessionLauncher for AutoSessionLauncher {
         cmd: &DispatchCommand,
         log_path: &Path,
     ) -> Result<LaunchedSession, KanbanError> {
+        // Remote machine boards MUST execute exclusively on their target machine via herdr-core;
+        // never silently fall back to local direct execution on the wrong host.
+        if let Some(remote) = self.herdr.target_machine() {
+            return self.herdr.launch(session_name, card_id, cmd, log_path).map_err(|e| {
+                KanbanError::Harness(format!(
+                    "failed to launch card {card_id} on remote machine '{remote}' via herdr-core (refusing local fallback): {e}"
+                ))
+            });
+        }
         if self.herdr.is_available() {
             match self.herdr.launch(session_name, card_id, cmd, log_path) {
                 Ok(sess) => return Ok(sess),

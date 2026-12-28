@@ -302,30 +302,36 @@ impl OfficeCamera {
         Some((near, dir))
     }
 
-    /// Test whether a screen click ray intersects the 3D Wall Kanban Board bounding box.
-    pub fn ray_hits_kanban_board(
+    /// Test whether a screen click ray intersects a 3D Wall Kanban Board bounding box,
+    /// returning the hit ray parameter `t` for closest-hit disambiguation across multiple boards.
+    pub fn ray_hit_kanban_board_dist(
         &self,
         sx: f32,
         sy: f32,
         width: f32,
         height: f32,
         board: &WallKanbanBoard,
-    ) -> bool {
-        let Some((origin, dir)) = self.screen_ray(sx, sy, width, height) else {
-            return false;
-        };
+    ) -> Option<f32> {
+        let (origin, dir) = self.screen_ray(sx, sy, width, height)?;
         let pad = 0.14;
-        let bmin = Vec3::new(
-            board.center.x - board.width * 0.5 - pad,
-            board.center.y - board.height * 0.5 - pad,
-            board.center.z - 0.10,
-        );
-        let bmax = Vec3::new(
-            board.center.x + board.width * 0.5 + pad,
-            board.center.y + board.height * 0.5 + pad,
-            board.center.z + 0.18,
-        );
-        segment_aabb_hit(origin, dir, bmin, bmax).is_some()
+        let hw = board.width * 0.5 + pad;
+        let hh = board.height * 0.5 + pad;
+        let right = board.right_axis();
+        let n = board.normal;
+        let c = board.center;
+        let corners = [
+            c - right * hw - Vec3::Y * hh - n * 0.10,
+            c + right * hw + Vec3::Y * hh + n * 0.18,
+            c - right * hw + Vec3::Y * hh + n * 0.18,
+            c + right * hw - Vec3::Y * hh - n * 0.10,
+        ];
+        let mut bmin = corners[0];
+        let mut bmax = corners[0];
+        for p in corners.iter().skip(1) {
+            bmin = bmin.min(*p);
+            bmax = bmax.max(*p);
+        }
+        segment_aabb_hit(origin, dir, bmin, bmax)
     }
 
     /// Test whether a screen click ray intersects the CFO NPC + executive desk volume.

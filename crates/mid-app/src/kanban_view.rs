@@ -449,7 +449,20 @@ pub struct KanbanUiState {
     pub last_delete_btn_rects: std::collections::HashMap<String, Rect>,
 }
 
-/// Find a live `AgentSession` in `sessions` matching a card's `herdr_session_id`.
+/// Summary tab for one machine's exclusive Kanban board shown in the workspace switcher.
+#[derive(Debug, Clone)]
+pub struct MachineBoardTab {
+    pub host_name: String,
+    pub is_local: bool,
+    pub connected: bool,
+    pub accent_color: Color32,
+    pub total_cards: usize,
+    pub alerts: usize,
+    pub is_active: bool,
+}
+
+/// Find a live `AgentSession` in `sessions` matching a card's `herdr_session_id`
+/// while respecting machine exclusivity (suffix matches never cross hosts).
 pub fn find_live_terminal_session<'a>(
     card: &Card,
     sessions: &'a [AgentSession],
@@ -458,11 +471,23 @@ pub fn find_live_terminal_session<'a>(
     if raw.is_empty() || raw.starts_with("direct:") {
         return None;
     }
+    let card_host = mid_kanban::sanitize_host_id(&card.host_id);
+    // Prefer an exact address match on the card's own machine.
+    if let Some(same_host_exact) = sessions
+        .iter()
+        .find(|s| s.id == raw && mid_kanban::sanitize_host_id(&s.host) == card_host)
+    {
+        return Some(same_host_exact);
+    }
     if let Some(exact) = sessions.iter().find(|s| s.id == raw) {
         return Some(exact);
     }
+    // Suffix match (`<host>/<raw>`) is strictly scoped to the card's own machine so `t1` on
+    // one host can never falsely attach to `other-host/t1`.
     let suffix = format!("/{raw}");
-    sessions.iter().find(|s| s.id.ends_with(&suffix))
+    sessions.iter().find(|s| {
+        s.id.ends_with(&suffix) && mid_kanban::sanitize_host_id(&s.host) == card_host
+    })
 }
 
 /// Find a live terminal session ID in `sessions` matching a card's `herdr_session_id`.
@@ -480,6 +505,7 @@ pub fn draw_fullscreen_kanban_workspace(
     viewport_w: f32,
     viewport_h: f32,
     snapshot: Option<&BoardSnapshot>,
+    machine_tabs: &[MachineBoardTab],
     selected_card_events: &[CardEvent],
     review_preview: Option<&ReviewPreview>,
     review_loading: bool,
@@ -544,7 +570,7 @@ pub fn draw_fullscreen_kanban_workspace(
                 return;
             }
 
-            let header_h = 66.0;
+            let header_h = if machine_tabs.len() > 1 { 94.0 } else { 66.0 };
             let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), header_h));
             let body_rect = Rect::from_min_max(
                 Pos2::new(inner.left(), header_rect.bottom() + gutter),
@@ -558,7 +584,14 @@ pub fn draw_fullscreen_kanban_workspace(
                     .layout(egui::Layout::top_down(egui::Align::LEFT)),
             );
             hdr_ui.set_clip_rect(header_rect);
-            draw_kanban_header(&mut hdr_ui, header_rect, snapshot, ui_state, actions);
+            draw_kanban_header(
+                &mut hdr_ui,
+                header_rect,
+                snapshot,
+                machine_tabs,
+                ui_state,
+                actions,
+            );
 
             let Some(snap) = snapshot else {
                 ui_state.active_drag = None;
@@ -900,9 +933,16 @@ fn draw_kanban_header(
     ui: &mut egui::Ui,
     rect: Rect,
     snapshot: Option<&BoardSnapshot>,
+    machine_tabs: &[MachineBoardTab],
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
 ) {
+    let active_accent = machine_tabs
+        .iter()
+        .find(|t| t.is_active)
+        .map(|t| t.accent_color)
+        .unwrap_or(COL_TODO);
+
     Frame::new()
         .fill(HEADER_BG)
         .stroke(Stroke::new(1.2, BORDER_SLATE))
@@ -922,7 +962,7 @@ fn draw_kanban_header(
                     badge_pill(
                         ui,
                         &format!("HOST: {}", snap.host_id.to_ascii_uppercase()),
-                        COL_TODO,
+                        active_accent,
                     );
                     wip_limit_control(ui, snap, ui_state, actions);
                     guardrails_header_control(ui, &snap.guardrails, ui_state);
@@ -1051,6 +1091,81 @@ fn draw_kanban_header(
                     });
                 }
             });
+
+            if machine_tabs.len() > 1 {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("MACHINE BOARDS:")
+                            .font(FontId::monospace(10.0))
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    for tab in machine_tabs {
+                        let tag = if tab.is_local {
+                            " [LOCAL]"
+                        } else if !tab.connected {
+                            " [OFFLINE]"
+                        } else {
+                            ""
+                        };
+                        let alert_suffix = if tab.alerts > 0 {
+                            format!(" !{}", tab.alerts)
+                        } else {
+                            String::new()
+                        };
+                        let label = format!(
+                            "{}{tag} ({}){alert_suffix}",
+                            tab.host_name.to_ascii_uppercase(),
+                            tab.total_cards,
+                        );
+                        let stroke_col = if tab.alerts > 0 {
+                            COL_RED
+                        } else if tab.is_active {
+                            tab.accent_color
+                        } else {
+                            BORDER_SUBTLE
+                        };
+                        let fill_col = if tab.is_active {
+                            Color32::from_rgb(24, 38, 48)
+                        } else {
+                            Color32::from_rgb(15, 21, 28)
+                        };
+                        let text_col = if tab.is_active {
+                            TEXT_BRIGHT
+                        } else if tab.alerts > 0 {
+                            COL_RED_SOFT
+                        } else if tab.connected {
+                            tab.accent_color
+                        } else {
+                            TEXT_MUTED
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .font(FontId::monospace(10.0))
+                                .strong()
+                                .color(text_col),
+                        )
+                        .fill(fill_col)
+                        .stroke(Stroke::new(if tab.is_active { 1.5 } else { 1.0 }, stroke_col))
+                        .corner_radius(CornerRadius::same(2));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(format!(
+                                "Switch to {}'s exclusive Kanban board",
+                                tab.host_name
+                            ))
+                            .clicked()
+                            && !tab.is_active
+                        {
+                            actions.push(HudAction::OpenKanbanBoard {
+                                host_name: Some(tab.host_name.clone()),
+                                open_create_modal: false,
+                            });
+                        }
+                    }
+                });
+            }
         });
 }
 

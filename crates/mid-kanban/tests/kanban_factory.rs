@@ -1173,6 +1173,7 @@ fn live_herdr_session_launcher_roundtrip_isolated() {
         binary_path: Some(bin.clone()),
         session: Some(session_name),
         env_overrides: env_overrides.clone(),
+        target_machine: None,
     });
 
     let cmd = DispatchCommand {
@@ -1518,6 +1519,7 @@ fn live_herdr_approve_closes_and_removes_terminal_and_protects_unlabeled_on_reco
         binary_path: Some(bin.clone()),
         session: Some(session_name),
         env_overrides: env_overrides.clone(),
+        target_machine: None,
     }));
 
     let mut cfg = test_config(tmp.path());
@@ -2445,6 +2447,7 @@ fn live_herdr_session_launcher_enrolls_new_and_running_cards_in_herdr_app() {
         binary_path: Some(bin.clone()),
         session: Some(session_name.clone()),
         env_overrides: env_overrides.clone(),
+        target_machine: None,
     });
 
     // 1. Newly launched factory card automatically gets matching `herdr.space`, `mid_herdr_enrolled`, and `keep: true`.
@@ -5314,4 +5317,105 @@ fn zero_token_liveness_omits_agent_heartbeat_prevents_event_spam_and_asks_status
     assert_eq!(status_checks.len(), 2);
     assert!(status_checks[0].payload_json.contains("\"auto\":true"));
     assert!(status_checks[1].payload_json.contains("\"auto\":false"));
+}
+
+#[test]
+fn per_machine_boards_are_strictly_isolated_and_target_machine_exclusively() {
+    let tmp = TempDir::new("per-machine");
+    let probe = Arc::new(StaticResourceProbe::healthy());
+
+    let svc_alk = BoardService::with_probe(
+        FactoryConfig::for_dir(tmp.path(), "alkonost"),
+        probe.clone(),
+    )
+    .unwrap();
+    let svc_mbp = BoardService::with_probe(
+        FactoryConfig::for_dir(tmp.path(), "macbookpro"),
+        probe.clone(),
+    )
+    .unwrap();
+    let svc_mtx = BoardService::with_probe(
+        FactoryConfig::for_dir(tmp.path(), "matrix"),
+        probe,
+    )
+    .unwrap();
+
+    // Each machine has its own distinct SQLite database path.
+    assert_ne!(svc_alk.db_path(), svc_mbp.db_path());
+    assert_ne!(svc_alk.db_path(), svc_mtx.db_path());
+    assert_ne!(svc_mbp.db_path(), svc_mtx.db_path());
+    assert!(svc_alk.db_path().ends_with("kanban-alkonost.db"));
+    assert!(svc_mbp.db_path().ends_with("kanban-macbookpro.db"));
+    assert!(svc_mtx.db_path().ends_with("kanban-matrix.db"));
+
+    // Cards, WIP limits, and auto-dispatch settings are completely exclusive per machine.
+    let human = ActorKind::human("davor");
+    let c_alk = svc_alk
+        .create_card(NewCardRequest::new("Alkonost task", "Local", "/tmp"), &human)
+        .unwrap();
+    let c_mbp = svc_mbp
+        .create_card(NewCardRequest::new("MacBook task", "Remote", "/tmp"), &human)
+        .unwrap();
+    svc_mbp.set_max_wip(5).unwrap();
+    svc_mbp.set_auto_dispatch(true).unwrap();
+
+    assert_eq!(c_alk.host_id, "alkonost");
+    assert_eq!(c_mbp.host_id, "macbookpro");
+    assert_eq!(svc_alk.list_cards(None).unwrap().len(), 1);
+    assert_eq!(svc_mbp.list_cards(None).unwrap().len(), 1);
+    assert!(svc_mtx.list_cards(None).unwrap().is_empty());
+    assert!(matches!(svc_alk.get_card(&c_mbp.id), Err(KanbanError::NotFound(_))));
+    assert!(matches!(svc_mbp.get_card(&c_alk.id), Err(KanbanError::NotFound(_))));
+    assert_eq!(svc_alk.max_wip().unwrap(), 2);
+    assert_eq!(svc_mbp.max_wip().unwrap(), 5);
+    assert!(!svc_alk.auto_dispatch().unwrap());
+    assert!(svc_mbp.auto_dispatch().unwrap());
+
+    // Remote HerdrSessionLauncher pins `on: <machine>` and `mid_host_id` label; local omits `on`.
+    let mut env_remote = BTreeMap::new();
+    env_remote.insert("MID_HOST_ID".into(), "macbookpro".into());
+    let cmd = DispatchCommand {
+        program: "agy".into(),
+        args: vec!["--mode".into(), "auto".into()],
+        cwd: PathBuf::from("/tmp"),
+        env: env_remote,
+        stdin_file: None,
+    };
+    let remote_params = HerdrSessionLauncher::build_terminal_run_params_for_machine(
+        "factory-mbp",
+        &c_mbp.id,
+        &cmd,
+        Some("macbookpro/sp1234"),
+        Some("macbookpro"),
+    );
+    assert_eq!(remote_params["on"], "macbookpro");
+    assert_eq!(remote_params["labels"]["mid_host_id"], "macbookpro");
+    assert_eq!(
+        remote_params["labels"][mid_kanban::HERDR_SPACE_LABEL],
+        "sp1234"
+    );
+
+    let local_params = HerdrSessionLauncher::build_terminal_run_params_for_machine(
+        "factory-alk",
+        &c_alk.id,
+        &cmd,
+        Some("sp9999"),
+        None,
+    );
+    assert!(local_params.get("on").is_none());
+
+    // AutoSessionLauncher with a remote target_machine must NEVER silently fall back to local execution.
+    let remote_auto = mid_kanban::AutoSessionLauncher::new(HerdrLauncherConfig {
+        binary_path: Some(tmp.path().join("nonexistent-herdr-core")),
+        session: None,
+        env_overrides: Vec::new(),
+        target_machine: Some("macbookpro".into()),
+    });
+    let err = remote_auto
+        .launch("factory-mbp", &c_mbp.id, &cmd, &tmp.path().join("out.log"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("macbookpro") && err.to_string().contains("refusing local fallback"),
+        "expected remote machine exclusivity error, got: {err}"
+    );
 }

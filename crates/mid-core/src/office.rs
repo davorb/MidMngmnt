@@ -178,6 +178,9 @@ pub struct HostPod {
     pub bounds: ColliderAabb,
     /// Dedicated corridor connecting the central hallway spine to this host's office.
     pub corridor: HostCorridor,
+    /// Exclusive wall-mounted Kanban board inside this machine's private office
+    /// (`None` for observe-only swarm pods).
+    pub kanban_board: Option<WallKanbanBoard>,
     pub sign_pos: Vec3,
     pub cubicle_indices: Vec<usize>,
     pub accent_color: [f32; 4],
@@ -241,7 +244,7 @@ pub struct LightFixture {
     pub along_z: bool,
 }
 
-/// Wall-mounted physical 4-column Kanban board in the northwest office alcove.
+/// Wall-mounted physical 4-column Kanban board exclusive to a machine's private office.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WallKanbanBoard {
     pub center: Vec3,
@@ -250,6 +253,28 @@ pub struct WallKanbanBoard {
     pub normal: Vec3,
     pub stand_pos: Vec3,
     pub label_anchor: Vec3,
+}
+
+impl WallKanbanBoard {
+    /// Horizontal left-to-right axis along the board face (`right.cross(Vec3::Y) == normal`).
+    pub fn right_axis(&self) -> Vec3 {
+        if self.normal.x.abs() > 0.5 {
+            if self.normal.x >= 0.0 {
+                Vec3::NEG_Z
+            } else {
+                Vec3::Z
+            }
+        } else if self.normal.z >= 0.0 {
+            Vec3::X
+        } else {
+            Vec3::NEG_X
+        }
+    }
+
+    /// World-space mounting plane anchor directly behind `center` (`center - normal * 0.04`).
+    pub fn wall_origin(&self) -> Vec3 {
+        self.center - self.normal * 0.04
+    }
 }
 
 /// Enclosed skybridge corridor connecting the Main Office Building to the separate CFO Executive Building.
@@ -302,7 +327,7 @@ const CORRIDOR_LEN: f32 = 3.60; // distinct Severance hallway leading from spine
 const CORRIDOR_W: f32 = 2.00; // clear interior width of each host corridor & doorway
 const OFFICE_MIN_X: f32 = SPINE_MAX_X + CORRIDOR_LEN; // 0.40m
 
-const OFFICE_PAD_LEFT: f32 = 1.25; // generous west interior aisle inside each host office
+const OFFICE_PAD_LEFT: f32 = 1.75; // generous west interior Kanban gallery aisle inside each host office
 const OFFICE_PAD_RIGHT: f32 = 0.90; // clean east margin inside each host office
 const OFFICE_PAD_NORTH: f32 = 1.00; // north wall clearance behind cubicles (fits back filing cabinets)
 const OFFICE_AISLE_TO_CORR: f32 = 0.05; // offset from last cubicle row front to corridor north edge
@@ -601,7 +626,6 @@ pub struct OfficeLayout {
     /// Exterior empty-space blockers outside the two buildings and connecting corridor.
     void_blockers: Vec<ColliderAabb>,
     pub banner_center: Vec3,
-    pub kanban_board: WallKanbanBoard,
     pub spawn_pos: Vec3,
     signature: u64,
     nav_grid: NavGrid,
@@ -1306,7 +1330,8 @@ impl OfficeLayout {
                 pod_light_positions.push((Vec3::new(row_mid_x, 3.05, cz - 0.15), tube_len));
             }
 
-            // Filing cabinets neatly tucked along each host office's North back wall (clear of cubicles).
+            // Filing cabinets neatly tucked along each host office's North back wall behind cubicles
+            // (strictly clear of the West-wall machine Kanban board gallery).
             if pod_idx == 0 {
                 let office0_mid_x = (po.office_min_x + po.office_max_x) * 0.5;
                 for &fx in &[
@@ -1315,7 +1340,7 @@ impl OfficeLayout {
                     office0_mid_x + 3.25,
                     office0_mid_x + 3.90,
                 ] {
-                    if fx >= po.office_min_x + 0.45 && fx <= po.office_max_x - 0.45 {
+                    if fx >= po.cubicles_x_start + 0.35 && fx <= po.office_max_x - 0.45 {
                         filing_cabinets.push(FilingCabinet {
                             pos: Vec3::new(fx, 0.0, po.office_min_z + 0.42),
                             yaw: 0.0,
@@ -1329,7 +1354,7 @@ impl OfficeLayout {
                     }
                 }
             } else {
-                for &fx in &[po.office_min_x + 0.55, po.office_max_x - 0.55] {
+                for &fx in &[po.cubicles_x_start + 0.45, po.office_max_x - 0.55] {
                     filing_cabinets.push(FilingCabinet {
                         pos: Vec3::new(fx, 0.0, po.office_min_z + 0.42),
                         yaw: 0.0,
@@ -1342,6 +1367,22 @@ impl OfficeLayout {
                     ));
                 }
             }
+
+            // Exclusive physical 4-column Wall Kanban Board mounted on this machine office's
+            // interior West wall (`+X` normal) immediately beside its entrance doorway.
+            let kanban_board = if !crate::ag_swarm::is_swarm_host_name(&po.spec.host_name) {
+                let board_center_z = po.corr_min_z - 1.56;
+                Some(WallKanbanBoard {
+                    center: Vec3::new(po.office_min_x + 0.04, 1.44, board_center_z),
+                    width: 2.36,
+                    height: 1.24,
+                    normal: Vec3::X,
+                    stand_pos: Vec3::new(po.office_min_x + 1.05, 0.0, board_center_z),
+                    label_anchor: Vec3::new(po.office_min_x + 0.08, 2.38, board_center_z),
+                })
+            } else {
+                None
+            };
 
             let corridor = HostCorridor {
                 bounds: corr_bounds,
@@ -1357,6 +1398,7 @@ impl OfficeLayout {
                 connected: po.spec.connected,
                 bounds: office_bounds,
                 corridor,
+                kanban_board,
                 sign_pos: Vec3::new(corr_mid_x, 2.10, po.corr_min_z),
                 cubicle_indices,
                 accent_color,
@@ -1369,16 +1411,6 @@ impl OfficeLayout {
             .map(|p| (p.bounds.min_x + p.bounds.max_x) * 0.5)
             .unwrap_or(4.5);
         let banner_center = Vec3::new(banner_x, 2.15, min_z + 0.05);
-
-        // Wall-mounted 4-column Kanban board on the North Back Wall in the wide-open northwest alcove.
-        let kanban_board = WallKanbanBoard {
-            center: Vec3::new(-6.60, 1.72, min_z + 0.04),
-            width: 3.20,
-            height: 1.50,
-            normal: Vec3::Z,
-            stand_pos: Vec3::new(-6.60, 0.0, min_z + 1.45),
-            label_anchor: Vec3::new(-6.60, 2.75, min_z + 0.08),
-        };
 
         // Two filing cabinets beside the Break Room in the Spine Corridor.
         for &fz in &[4.55, 5.25] {
@@ -1424,9 +1456,9 @@ impl OfficeLayout {
             length: 2.2,
             along_z: true,
         });
-        // Northwest alcove fluorescent tube placed clear of the isometric sightline to the Wall Kanban Board.
+        // Northwest lobby overhead fluorescent tube illuminating the CFO corridor entrance.
         lights.push(LightFixture {
-            pos: Vec3::new(kanban_board.center.x - 1.55, 3.05, min_z + 1.85),
+            pos: Vec3::new(-7.9, 3.05, min_z + 2.2),
             length: 1.8,
             along_z: true,
         });
@@ -1523,7 +1555,6 @@ impl OfficeLayout {
             colliders,
             void_blockers,
             banner_center,
-            kanban_board,
             spawn_pos,
             signature,
             nav_grid,
@@ -1560,6 +1591,36 @@ impl OfficeLayout {
     /// Look up a `HostPod` by host name.
     pub fn pod_for_host(&self, host_name: &str) -> Option<&HostPod> {
         self.host_pods.iter().find(|p| p.host_name == host_name)
+    }
+
+    /// Look up the exclusive `WallKanbanBoard` belonging to `host_name`.
+    pub fn kanban_board_for_host(&self, host_name: &str) -> Option<&WallKanbanBoard> {
+        self.pod_for_host(host_name)?.kanban_board.as_ref()
+    }
+
+    /// Iterate over every machine/host office that has an exclusive `WallKanbanBoard`.
+    pub fn kanban_boards(&self) -> impl Iterator<Item = (&HostPod, &WallKanbanBoard)> {
+        self.host_pods
+            .iter()
+            .filter_map(|pod| pod.kanban_board.as_ref().map(|b| (pod, b)))
+    }
+
+    /// Return the primary machine's `WallKanbanBoard` (local machine first, else first machine).
+    pub fn primary_kanban_board(&self) -> Option<(&HostPod, &WallKanbanBoard)> {
+        self.kanban_boards()
+            .find(|(pod, _)| pod.is_local)
+            .or_else(|| self.kanban_boards().next())
+    }
+
+    /// Return the non-swarm machine name whose office or corridor contains floor point `p`.
+    pub fn machine_host_at_point(&self, p: Vec2) -> Option<&str> {
+        self.host_pods
+            .iter()
+            .find(|pod| {
+                pod.kanban_board.is_some()
+                    && (pod.bounds.contains_point(p) || pod.corridor.bounds.contains_point(p))
+            })
+            .map(|pod| pod.host_name.as_str())
     }
 
     /// Return `true` if any active `AgentSession` currently occupies `slot_index`.
@@ -2239,7 +2300,7 @@ mod tests {
             }
         }
 
-        // 3. Banner and Wall Kanban Board must fit cleanly on the back wall without overlapping.
+        // 3. Banner and every machine's exclusive Wall Kanban Board must fit cleanly inside their rooms.
         assert!(
             layout.banner_center.x - 2.65 >= layout.min_x
                 && layout.banner_center.x + 2.65 <= layout.max_x,
@@ -2248,23 +2309,50 @@ mod tests {
             layout.min_x,
             layout.max_x
         );
-        let kb = layout.kanban_board;
-        let kb_left = kb.center.x - kb.width * 0.5;
-        let kb_right = kb.center.x + kb.width * 0.5;
-        assert!(
-            kb_left >= layout.min_x + 0.5 && kb_right <= layout.banner_center.x - 2.65 - 0.5,
-            "[{label}] kanban board X [{kb_left}, {kb_right}] overlaps outer wall or banner"
-        );
-        let kb_stand_xz = Vec2::new(kb.stand_pos.x, kb.stand_pos.z);
-        assert!(
-            layout.is_point_walkable(kb_stand_xz, player_radius),
-            "[{label}] kanban board stand_pos {kb_stand_xz:?} is not walkable"
-        );
-        let kb_resolved = layout.clamp_and_collide(kb_stand_xz, player_radius);
-        assert!(
-            (kb_resolved - kb_stand_xz).length() < 0.01,
-            "[{label}] kanban board stand_pos {kb_stand_xz:?} overlapped a collider (pushed to {kb_resolved:?})"
-        );
+        for pod in &layout.host_pods {
+            let is_swarm = crate::ag_swarm::is_swarm_host_name(&pod.host_name);
+            if is_swarm {
+                assert!(
+                    pod.kanban_board.is_none(),
+                    "[{label}] swarm pod '{}' must not have a machine kanban board",
+                    pod.host_name
+                );
+                continue;
+            }
+            let kb = pod.kanban_board.unwrap_or_else(|| {
+                panic!(
+                    "[{label}] machine pod '{}' must have an exclusive kanban board",
+                    pod.host_name
+                )
+            });
+            let kb_min_z = kb.center.z - kb.width * 0.5;
+            let kb_max_z = kb.center.z + kb.width * 0.5;
+            assert!(
+                kb_min_z >= pod.bounds.min_z + 0.25 && kb_max_z <= pod.corridor.bounds.min_z - 0.15,
+                "[{label}] pod '{}' kanban board Z [{kb_min_z}, {kb_max_z}] exceeds office West wall [{}, {}]",
+                pod.host_name,
+                pod.bounds.min_z,
+                pod.corridor.bounds.min_z
+            );
+            let kb_stand_xz = Vec2::new(kb.stand_pos.x, kb.stand_pos.z);
+            assert!(
+                pod.bounds.contains_point(kb_stand_xz),
+                "[{label}] pod '{}' kanban stand_pos {kb_stand_xz:?} must be inside its own office {:?}",
+                pod.host_name,
+                pod.bounds
+            );
+            assert!(
+                layout.is_point_walkable(kb_stand_xz, player_radius),
+                "[{label}] pod '{}' kanban board stand_pos {kb_stand_xz:?} is not walkable",
+                pod.host_name
+            );
+            let kb_resolved = layout.clamp_and_collide(kb_stand_xz, player_radius);
+            assert!(
+                (kb_resolved - kb_stand_xz).length() < 0.01,
+                "[{label}] pod '{}' kanban board stand_pos {kb_stand_xz:?} overlapped a collider (pushed to {kb_resolved:?})",
+                pod.host_name
+            );
+        }
 
         let wall_boxes: Vec<ColliderAabb> = layout
             .walls
@@ -2710,45 +2798,62 @@ mod tests {
     #[test]
     fn kanban_board_stand_pos_is_walkable_non_colliding_and_reachable() {
         let layout = OfficeLayout::build();
-        let kb = layout.kanban_board;
-        let stand_xz = Vec2::new(kb.stand_pos.x, kb.stand_pos.z);
-
-        // Must be walkable and completely collision-free with manager radius.
-        assert!(
-            layout.is_point_walkable(stand_xz, DEFAULT_NAV_RADIUS),
-            "kanban stand_pos {stand_xz:?} must be walkable"
-        );
-        let resolved = layout.clamp_and_collide(stand_xz, DEFAULT_NAV_RADIUS);
-        assert!(
-            (resolved - stand_xz).length() < 0.001,
-            "kanban stand_pos {stand_xz:?} collided (pushed to {resolved:?})"
+        let boards: Vec<_> = layout.kanban_boards().collect();
+        assert_eq!(
+            boards.len(),
+            3,
+            "default 3-machine office must have 3 exclusive wall kanban boards"
         );
 
-        // Must sit cleanly on the North back wall clear of filing cabinets, pods, and Break Room.
-        let kb_left = kb.center.x - kb.width * 0.5;
-        let kb_right = kb.center.x + kb.width * 0.5;
-        assert!(kb_left > layout.min_x + 1.0);
-        for cab in &layout.filing_cabinets {
-            if cab.pos.z < layout.min_z + 1.5 {
+        for (pod, kb) in boards {
+            let stand_xz = Vec2::new(kb.stand_pos.x, kb.stand_pos.z);
+
+            // Must be strictly inside this machine's own private office.
+            assert!(
+                pod.bounds.contains_point(stand_xz),
+                "kanban stand_pos {stand_xz:?} must lie inside {}'s office {:?}",
+                pod.host_name,
+                pod.bounds
+            );
+
+            // Must be walkable and completely collision-free with manager radius.
+            assert!(
+                layout.is_point_walkable(stand_xz, DEFAULT_NAV_RADIUS),
+                "kanban stand_pos {stand_xz:?} for {} must be walkable",
+                pod.host_name
+            );
+            let resolved = layout.clamp_and_collide(stand_xz, DEFAULT_NAV_RADIUS);
+            assert!(
+                (resolved - stand_xz).length() < 0.001,
+                "kanban stand_pos {stand_xz:?} for {} collided (pushed to {resolved:?})",
+                pod.host_name
+            );
+
+            // Must sit cleanly on the office West wall clear of filing cabinets and Break Room.
+            assert!(
+                !layout.break_room_bounds.contains_point(stand_xz),
+                "kanban stand_pos must be outside Break Room"
+            );
+            for cab in &layout.filing_cabinets {
+                let dist = Vec2::new(cab.pos.x, cab.pos.z).distance(stand_xz);
                 assert!(
-                    cab.pos.x - 0.35 > kb_right || cab.pos.x + 0.35 < kb_left,
-                    "kanban board [{kb_left}, {kb_right}] collides with back-wall filing cabinet at {:?}",
+                    dist > 0.85,
+                    "kanban stand_pos for {} is too close ({dist:.2}m) to filing cabinet at {:?}",
+                    pod.host_name,
                     cab.pos
                 );
             }
-        }
-        assert!(
-            !layout.break_room_bounds.contains_point(stand_xz),
-            "kanban stand_pos must be outside Break Room"
-        );
 
-        // Manager must be able to A* path and walk cleanly from spawn_pos to stand_pos.
-        let mut player = PlayerState::new(layout.spawn_pos);
-        let final_pos = simulate_walk_to(&layout, &mut player, stand_xz);
-        assert!(
-            (final_pos - stand_xz).length() < 0.25,
-            "manager stopped at {final_pos:?} instead of kanban stand_pos {stand_xz:?}"
-        );
+            // Manager must be able to A* path and walk cleanly from spawn_pos through this machine's
+            // corridor into its private office directly to its Kanban board.
+            let mut player = PlayerState::new(layout.spawn_pos);
+            let final_pos = simulate_walk_to(&layout, &mut player, stand_xz);
+            assert!(
+                (final_pos - stand_xz).length() < 0.25,
+                "manager stopped at {final_pos:?} instead of {}'s kanban stand_pos {stand_xz:?}",
+                pod.host_name
+            );
+        }
     }
 
     #[test]
@@ -2771,10 +2876,12 @@ mod tests {
             "expected a clear architectural separation (> 3m) between CFO building and Main Building"
         );
         assert!(!cfo.bounds.overlaps(&layout.break_room_bounds));
-        assert!(!cfo.bounds.contains_point(Vec2::new(
-            layout.kanban_board.stand_pos.x,
-            layout.kanban_board.stand_pos.z
-        )));
+        for (_, kb) in layout.kanban_boards() {
+            assert!(!cfo.bounds.contains_point(Vec2::new(
+                kb.stand_pos.x,
+                kb.stand_pos.z
+            )));
+        }
         assert!(cfo.bounds.contains_point(stand_xz));
 
         // Executive corridor must bridge Main Building and CFO Building cleanly.

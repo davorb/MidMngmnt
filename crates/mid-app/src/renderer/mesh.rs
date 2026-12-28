@@ -6,6 +6,7 @@ use mid_core::{
     AgentSession, AgentState, CubicleSlot, HostPod, OfficeLayout, PlayerState, WorkerBreakPhase,
     WorkerBreakSim, WorkerMotionState,
 };
+use std::collections::HashMap;
 
 /// Live visual summary rendered onto the physical 3D Wall Kanban Board in the office.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -651,8 +652,10 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
         0.0,
     );
 
-    // 3b. Framed 3D Wall Kanban Board on the North Back Wall (northwest alcove).
-    build_wall_kanban_board(&mut mb, layout.min_z, &layout.kanban_board);
+    // 3b. Exclusive Framed 3D Wall Kanban Board inside every machine's dedicated private office.
+    for (pod, board) in layout.kanban_boards() {
+        build_wall_kanban_board(&mut mb, board, pod.accent_color);
+    }
 
     // 4. Break Room details (Doorway lintel + door + sign + kitchenette + fridge + coffee + table + chairs + clock).
     build_break_room(&mut mb);
@@ -811,29 +814,59 @@ fn build_host_corridor_and_doorway(mb: &mut MeshBuilder, pod: &HostPod, is_flags
     }
 }
 
-/// Build the framed 3D wall-mounted Kanban board in the northwest alcove with zero z-fighting.
-fn build_wall_kanban_board(mb: &mut MeshBuilder, wall_min_z: f32, board: &WallKanbanBoard) {
+#[inline]
+fn board_point(board: &WallKanbanBoard, u: f32, v: f32, depth: f32) -> Vec3 {
+    board.wall_origin() + board.right_axis() * u + Vec3::Y * v + board.normal * depth
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_board_box(
+    mb: &mut MeshBuilder,
+    board: &WallKanbanBoard,
+    u0: f32,
+    u1: f32,
+    v0: f32,
+    v1: f32,
+    d0: f32,
+    d1: f32,
+    uv: AtlasUv,
+    color: [f32; 4],
+    emissive: f32,
+) {
+    let p_a = board_point(board, u0, v0, d0);
+    let p_b = board_point(board, u1, v1, d1);
+    mb.push_box(p_a.min(p_b), p_a.max(p_b), uv, color, emissive);
+}
+
+/// Build an exclusive framed 3D wall-mounted Kanban board inside a machine's office with zero z-fighting.
+fn build_wall_kanban_board(
+    mb: &mut MeshBuilder,
+    board: &WallKanbanBoard,
+    host_accent: [f32; 4],
+) {
     let hw = board.width * 0.5;
     let hh = board.height * 0.5;
-    let x0 = board.center.x - hw;
-    let x1 = board.center.x + hw;
-    let y0 = board.center.y - hh;
-    let y1 = board.center.y + hh;
 
-    // Stand cleanly off the North back wall face (`wall_min_z`) so there is zero z-fighting.
-    let z_back = wall_min_z + 0.008;
-    let z_board = wall_min_z + 0.044;
-    let z_face = wall_min_z + 0.048;
-    let z_frame = wall_min_z + 0.076;
-    let frame_t = 0.065;
+    // Stand cleanly off the mounting wall plane (`wall_origin`) so there is zero z-fighting.
+    let d_back = 0.008;
+    let d_board = 0.044;
+    let d_face = 0.048;
+    let d_frame = 0.076;
+    let frame_t = 0.060;
 
     let frame_col = [0.22, 0.25, 0.27, 1.0];
     let trim_col = [0.34, 0.38, 0.40, 1.0];
 
     // Solid backing panel behind the Kanban surface.
-    mb.push_box(
-        Vec3::new(x0, y0, z_back),
-        Vec3::new(x1, y1, z_board),
+    push_board_box(
+        mb,
+        board,
+        -hw,
+        hw,
+        -hh,
+        hh,
+        d_back,
+        d_board,
         tiles::SOLID_WHITE,
         [0.18, 0.21, 0.23, 1.0],
         0.0,
@@ -841,74 +874,131 @@ fn build_wall_kanban_board(mb: &mut MeshBuilder, wall_min_z: f32, board: &WallKa
 
     // 4 non-overlapping anodized slate frame rails around the perimeter.
     // Top rail
-    mb.push_box(
-        Vec3::new(x0 - frame_t, y1, z_back),
-        Vec3::new(x1 + frame_t, y1 + frame_t, z_frame),
+    push_board_box(
+        mb,
+        board,
+        -hw - frame_t,
+        hw + frame_t,
+        hh,
+        hh + frame_t,
+        d_back,
+        d_frame,
         tiles::SOLID_WHITE,
         frame_col,
         0.0,
+    );
+    // Machine-colored accent header strip inset on the front of the top rail so each machine's
+    // exclusive Kanban board visibly carries its host office's institutional accent color.
+    push_board_box(
+        mb,
+        board,
+        -hw + 0.04,
+        hw - 0.04,
+        hh + 0.014,
+        hh + frame_t - 0.014,
+        d_frame,
+        d_frame + 0.006,
+        tiles::SOLID_WHITE,
+        host_accent,
+        0.30,
     );
     // Bottom rail
-    mb.push_box(
-        Vec3::new(x0 - frame_t, y0 - frame_t, z_back),
-        Vec3::new(x1 + frame_t, y0, z_frame),
+    push_board_box(
+        mb,
+        board,
+        -hw - frame_t,
+        hw + frame_t,
+        -hh - frame_t,
+        -hh,
+        d_back,
+        d_frame,
         tiles::SOLID_WHITE,
         frame_col,
         0.0,
     );
-    // Left rail (strictly between y0..y1)
-    mb.push_box(
-        Vec3::new(x0 - frame_t, y0, z_back),
-        Vec3::new(x0, y1, z_frame),
+    // Left rail (strictly between -hh..hh)
+    push_board_box(
+        mb,
+        board,
+        -hw - frame_t,
+        -hw,
+        -hh,
+        hh,
+        d_back,
+        d_frame,
         tiles::SOLID_WHITE,
         frame_col,
         0.0,
     );
-    // Right rail (strictly between y0..y1)
-    mb.push_box(
-        Vec3::new(x1, y0, z_back),
-        Vec3::new(x1 + frame_t, y1, z_frame),
+    // Right rail (strictly between -hh..hh)
+    push_board_box(
+        mb,
+        board,
+        hw,
+        hw + frame_t,
+        -hh,
+        hh,
+        d_back,
+        d_frame,
         tiles::SOLID_WHITE,
         frame_col,
         0.0,
     );
 
     // Aluminum dry-erase marker tray ledge along the bottom front of the frame.
-    mb.push_box(
-        Vec3::new(x0 + 0.16, y0 - frame_t, z_frame),
-        Vec3::new(x1 - 0.16, y0 - frame_t + 0.032, z_frame + 0.085),
+    push_board_box(
+        mb,
+        board,
+        -hw + 0.14,
+        hw - 0.14,
+        -hh - frame_t,
+        -hh - frame_t + 0.030,
+        d_frame,
+        d_frame + 0.075,
         tiles::SOLID_WHITE,
         trim_col,
         0.0,
     );
-    // Small whiteboard eraser & two colored markers resting on the tray.
-    mb.push_box(
-        Vec3::new(x0 + 0.34, y0 - frame_t + 0.032, z_frame + 0.014),
-        Vec3::new(x0 + 0.50, y0 - frame_t + 0.068, z_frame + 0.068),
+    // Small whiteboard eraser & three colored markers resting on the tray.
+    push_board_box(
+        mb,
+        board,
+        -hw + 0.28,
+        -hw + 0.42,
+        -hh - frame_t + 0.030,
+        -hh - frame_t + 0.064,
+        d_frame + 0.012,
+        d_frame + 0.062,
         tiles::SOLID_WHITE,
         [0.18, 0.20, 0.22, 1.0],
         0.0,
     );
-    for &(mx, col) in &[
-        (x0 + 0.62, [0.22, 0.56, 0.92, 1.0]),
-        (x0 + 0.80, [0.88, 0.30, 0.26, 1.0]),
-        (x0 + 0.98, [0.26, 0.78, 0.46, 1.0]),
+    for &(mu, col) in &[
+        (-hw + 0.52, [0.22, 0.56, 0.92, 1.0]),
+        (-hw + 0.68, [0.88, 0.30, 0.26, 1.0]),
+        (-hw + 0.84, [0.26, 0.78, 0.46, 1.0]),
     ] {
-        mb.push_box(
-            Vec3::new(mx, y0 - frame_t + 0.032, z_frame + 0.025),
-            Vec3::new(mx + 0.13, y0 - frame_t + 0.052, z_frame + 0.048),
+        push_board_box(
+            mb,
+            board,
+            mu,
+            mu + 0.11,
+            -hh - frame_t + 0.030,
+            -hh - frame_t + 0.048,
+            d_frame + 0.022,
+            d_frame + 0.044,
             tiles::SOLID_WHITE,
             col,
             0.0,
         );
     }
 
-    // Textured 4-column Kanban board face facing +Z (3mm proud of backing panel).
+    // Textured 4-column Kanban board face facing `board.normal` (4mm proud of backing panel).
     mb.push_quad(
-        Vec3::new(x0, y0, z_face),
-        Vec3::new(x1, y0, z_face),
-        Vec3::new(x1, y1, z_face),
-        Vec3::new(x0, y1, z_face),
+        board_point(board, -hw, -hh, d_face),
+        board_point(board, hw, -hh, d_face),
+        board_point(board, hw, hh, d_face),
+        board_point(board, -hw, hh, d_face),
         board.normal,
         tiles::KANBAN_BOARD,
         WHITE,
@@ -916,16 +1006,28 @@ fn build_wall_kanban_board(mb: &mut MeshBuilder, wall_min_z: f32, board: &WallKa
     );
 
     // Slim overhead gallery light sconce bar mounted above the top frame rail.
-    mb.push_box(
-        Vec3::new(x0 + 0.45, y1 + frame_t + 0.06, z_back),
-        Vec3::new(x1 - 0.45, y1 + frame_t + 0.11, z_frame + 0.14),
+    push_board_box(
+        mb,
+        board,
+        -hw + 0.36,
+        hw - 0.36,
+        hh + frame_t + 0.05,
+        hh + frame_t + 0.095,
+        d_back,
+        d_frame + 0.12,
         tiles::SOLID_WHITE,
         trim_col,
         0.0,
     );
-    mb.push_box(
-        Vec3::new(x0 + 0.50, y1 + frame_t + 0.045, z_frame + 0.02),
-        Vec3::new(x1 - 0.50, y1 + frame_t + 0.06, z_frame + 0.12),
+    push_board_box(
+        mb,
+        board,
+        -hw + 0.40,
+        hw - 0.40,
+        hh + frame_t + 0.036,
+        hh + frame_t + 0.05,
+        d_frame + 0.02,
+        d_frame + 0.10,
         tiles::FLUORESCENT,
         [0.94, 1.0, 0.96, 1.0],
         0.9,
@@ -1830,26 +1932,29 @@ pub fn build_dynamic_mesh(
     player: &PlayerState,
     time: f32,
 ) {
-    build_dynamic_mesh_with_kanban(
+    let empty = HashMap::new();
+    build_dynamic_mesh_full(
         mb,
         layout,
         sessions,
         worker_sim,
         player,
-        KanbanBoardVisual::default(),
+        &empty,
+        CfoOfficeVisual::default(),
         time,
     );
 }
 
 /// Build all dynamic OPAQUE per-frame geometry including live Wall Kanban Board card pins,
-/// pulsing human-attention indicator, and the seated CFO NPC + financial CRT telemetry screen.
+/// pulsing human-attention indicators, and the seated CFO NPC + financial CRT telemetry screen.
+#[allow(dead_code)]
 pub fn build_dynamic_mesh_with_kanban(
     mb: &mut MeshBuilder,
     layout: &OfficeLayout,
     sessions: &[AgentSession],
     worker_sim: &WorkerBreakSim,
     player: &PlayerState,
-    kanban: KanbanBoardVisual,
+    kanban_visuals: &HashMap<String, KanbanBoardVisual>,
     time: f32,
 ) {
     build_dynamic_mesh_full(
@@ -1858,7 +1963,7 @@ pub fn build_dynamic_mesh_with_kanban(
         sessions,
         worker_sim,
         player,
-        kanban,
+        kanban_visuals,
         CfoOfficeVisual::default(),
         time,
     );
@@ -1871,14 +1976,20 @@ pub fn build_dynamic_mesh_full(
     sessions: &[AgentSession],
     worker_sim: &WorkerBreakSim,
     player: &PlayerState,
-    kanban: KanbanBoardVisual,
+    kanban_visuals: &HashMap<String, KanbanBoardVisual>,
     cfo_visual: CfoOfficeVisual,
     time: f32,
 ) {
     mb.clear();
 
-    // 0. Live 3D card pins + pulsing human-attention beacon on the Wall Kanban Board.
-    build_wall_kanban_dynamic(mb, layout.min_z, &layout.kanban_board, kanban, time);
+    // 0. Live 3D card pins + pulsing human-attention beacons on EVERY machine's exclusive Wall Kanban Board.
+    for (pod, board) in layout.kanban_boards() {
+        let vis = kanban_visuals
+            .get(&pod.host_name)
+            .copied()
+            .unwrap_or_default();
+        build_wall_kanban_dynamic(mb, board, vis, time);
+    }
 
     // 0b. CFO Executive Financial Telemetry CRT + Seated CFO NPC Character.
     build_cfo_crt_and_character(mb, &layout.cfo_office, cfo_visual, time);
@@ -1980,7 +2091,8 @@ pub fn build_decal_mesh(
     selected_cubicle_slot: Option<usize>,
     time: f32,
 ) {
-    build_decal_mesh_with_kanban(
+    let empty = HashMap::new();
+    build_decal_mesh_full(
         mb,
         layout,
         sessions,
@@ -1989,12 +2101,14 @@ pub fn build_decal_mesh(
         selected_agent_id,
         selected_host,
         selected_cubicle_slot,
-        KanbanBoardVisual::default(),
+        &empty,
+        CfoOfficeVisual::default(),
         time,
     );
 }
 
 /// Build all translucent floor decals including the Wall Kanban Board & CFO Office selection glows.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_decal_mesh_with_kanban(
     mb: &mut MeshBuilder,
@@ -2005,7 +2119,7 @@ pub fn build_decal_mesh_with_kanban(
     selected_agent_id: Option<&str>,
     selected_host: Option<&str>,
     selected_cubicle_slot: Option<usize>,
-    kanban: KanbanBoardVisual,
+    kanban_visuals: &HashMap<String, KanbanBoardVisual>,
     time: f32,
 ) {
     build_decal_mesh_full(
@@ -2017,7 +2131,7 @@ pub fn build_decal_mesh_with_kanban(
         selected_agent_id,
         selected_host,
         selected_cubicle_slot,
-        kanban,
+        kanban_visuals,
         CfoOfficeVisual::default(),
         time,
     );
@@ -2033,7 +2147,7 @@ pub fn build_decal_mesh_full(
     selected_agent_id: Option<&str>,
     selected_host: Option<&str>,
     selected_cubicle_slot: Option<usize>,
-    kanban: KanbanBoardVisual,
+    kanban_visuals: &HashMap<String, KanbanBoardVisual>,
     cfo_visual: CfoOfficeVisual,
     time: f32,
 ) {
@@ -2152,12 +2266,14 @@ pub fn build_decal_mesh_full(
             })
             .unwrap_or([0.49, 0.96, 0.66, 1.0]);
         build_vacant_selection_ring(mb, slot.center, accent, time);
-    } else if kanban.selected {
+    } else if let Some((_, board, vis)) = layout.kanban_boards().find_map(|(pod, board)| {
+        let vis = kanban_visuals.get(&pod.host_name).copied().unwrap_or_default();
+        vis.selected.then_some((pod, board, vis))
+    }) {
         build_kanban_selection_ring(
             mb,
-            layout.min_z,
-            &layout.kanban_board,
-            kanban.attention > 0 || kanban.blocked > 0,
+            board,
+            vis.attention > 0 || vis.blocked > 0,
             time,
         );
     } else if cfo_visual.selected {
@@ -2495,17 +2611,14 @@ fn build_vacant_selection_ring(mb: &mut MeshBuilder, center: Vec3, accent: [f32;
 /// Render live 3D colored card pins across the 4 Kanban columns + pulsing human-attention indicator.
 fn build_wall_kanban_dynamic(
     mb: &mut MeshBuilder,
-    wall_min_z: f32,
     board: &WallKanbanBoard,
     kanban: KanbanBoardVisual,
     time: f32,
 ) {
     let hw = board.width * 0.5;
     let hh = board.height * 0.5;
-    let left = board.center.x - hw;
-    let top = board.center.y + hh;
-    let z_pin0 = wall_min_z + 0.050;
-    let z_pin1 = wall_min_z + 0.068;
+    let d_pin0 = 0.050;
+    let d_pin1 = 0.068;
 
     // Align strictly with the 4 column interiors of the 256x128 `KANBAN_BOARD` texture
     // (cols span tx = 8..248, each 60px wide; column interiors start below header at ty = 42..120).
@@ -2518,20 +2631,20 @@ fn build_wall_kanban_dynamic(
 
     let max_visible_pins = 6usize;
     let card_half_w = (46.0 / 256.0) * board.width * 0.5;
-    let card_h = 0.102f32;
-    let row_pitch = 0.132f32;
-    let first_card_top_y = top - (44.0 / 128.0) * board.height;
+    let card_h = (8.8 / 128.0) * board.height;
+    let row_pitch = (11.2 / 128.0) * board.height;
+    let first_card_top_v = hh - (44.0 / 128.0) * board.height;
 
     let blocked_pulse = 0.72 + 0.28 * (time * 5.5).sin().abs();
 
     for (col_idx, &(count, card_col, stripe_col, emissive)) in counts.iter().enumerate() {
         let tx_center = 8.0 + (col_idx as f32) * 60.0 + 30.0;
-        let cx = left + (tx_center / 256.0) * board.width;
+        let cu = -hw + (tx_center / 256.0) * board.width;
         let visible = count.min(max_visible_pins);
 
         for slot_i in 0..visible {
-            let cy_top = first_card_top_y - (slot_i as f32) * row_pitch;
-            let cy_bot = cy_top - card_h;
+            let cv_top = first_card_top_v - (slot_i as f32) * row_pitch;
+            let cv_bot = cv_top - card_h;
             let is_blocked_pin = col_idx == 1 && slot_i < kanban.blocked;
             let (pin_card_col, pin_stripe_col, pin_emissive) = if is_blocked_pin {
                 (
@@ -2543,17 +2656,29 @@ fn build_wall_kanban_dynamic(
                 (card_col, stripe_col, emissive)
             };
             // Card body standing slightly proud of the whiteboard face.
-            mb.push_box(
-                Vec3::new(cx - card_half_w, cy_bot, z_pin0),
-                Vec3::new(cx + card_half_w, cy_top, z_pin1),
+            push_board_box(
+                mb,
+                board,
+                cu - card_half_w,
+                cu + card_half_w,
+                cv_bot,
+                cv_top,
+                d_pin0,
+                d_pin1,
                 tiles::SOLID_WHITE,
                 pin_card_col,
                 pin_emissive,
             );
             // Crisp colored top accent header bar + magnetic pin dot on the card.
-            mb.push_box(
-                Vec3::new(cx - card_half_w, cy_top - 0.022, z_pin1),
-                Vec3::new(cx + card_half_w, cy_top, z_pin1 + 0.005),
+            push_board_box(
+                mb,
+                board,
+                cu - card_half_w,
+                cu + card_half_w,
+                cv_top - 0.018,
+                cv_top,
+                d_pin1,
+                d_pin1 + 0.005,
                 tiles::SOLID_WHITE,
                 pin_stripe_col,
                 pin_emissive,
@@ -2562,12 +2687,18 @@ fn build_wall_kanban_dynamic(
 
         // Overflow pips if a column holds more than 6 cards.
         if count > max_visible_pins {
-            let overflow_y = first_card_top_y - (max_visible_pins as f32) * row_pitch - 0.025;
+            let overflow_v = first_card_top_v - (max_visible_pins as f32) * row_pitch - 0.020;
             for pip in 0..3 {
-                let px = cx + (pip as f32 - 1.0) * 0.09;
-                mb.push_box(
-                    Vec3::new(px - 0.022, overflow_y - 0.016, z_pin0),
-                    Vec3::new(px + 0.022, overflow_y + 0.016, z_pin1 + 0.004),
+                let pu = cu + (pip as f32 - 1.0) * 0.075;
+                push_board_box(
+                    mb,
+                    board,
+                    pu - 0.018,
+                    pu + 0.018,
+                    overflow_v - 0.014,
+                    overflow_v + 0.014,
+                    d_pin0,
+                    d_pin1 + 0.004,
                     tiles::SOLID_WHITE,
                     stripe_col,
                     0.8,
@@ -2580,21 +2711,33 @@ fn build_wall_kanban_dynamic(
     // whenever one or more cards are blocked or require human attention.
     if kanban.attention > 0 || kanban.blocked > 0 {
         let pulse = 0.55 + 0.45 * (time * 6.5).sin().abs();
-        let bx = board.center.x + hw - 0.16;
-        let by = top + 0.065;
-        let bz = wall_min_z + 0.048;
+        let bu = hw - 0.14;
+        let bv = hh + 0.060;
+        let bd = 0.048;
         // Beacon dark housing base
-        mb.push_box(
-            Vec3::new(bx - 0.075, by, bz - 0.03),
-            Vec3::new(bx + 0.075, by + 0.045, bz + 0.045),
+        push_board_box(
+            mb,
+            board,
+            bu - 0.065,
+            bu + 0.065,
+            bv,
+            bv + 0.040,
+            bd - 0.028,
+            bd + 0.040,
             tiles::SOLID_WHITE,
             [0.18, 0.20, 0.22, 1.0],
             0.0,
         );
         // Glowing pulsing red warning dome
-        mb.push_box(
-            Vec3::new(bx - 0.055, by + 0.045, bz - 0.015),
-            Vec3::new(bx + 0.055, by + 0.145, bz + 0.035),
+        push_board_box(
+            mb,
+            board,
+            bu - 0.048,
+            bu + 0.048,
+            bv + 0.040,
+            bv + 0.125,
+            bd - 0.014,
+            bd + 0.032,
             tiles::SOLID_WHITE,
             [1.0, 0.18 * pulse, 0.16 * pulse, 1.0],
             1.0,
@@ -2602,10 +2745,9 @@ fn build_wall_kanban_dynamic(
     }
 }
 
-/// Floor selection ring & stand-spot highlight rendered when the Wall Kanban Board is selected.
+/// Floor selection ring & stand-spot highlight rendered when a machine's Wall Kanban Board is selected.
 fn build_kanban_selection_ring(
     mb: &mut MeshBuilder,
-    wall_min_z: f32,
     board: &WallKanbanBoard,
     has_attention: bool,
     time: f32,
@@ -2619,10 +2761,15 @@ fn build_kanban_selection_ring(
 
     let y = 0.010;
     let hw = board.width * 0.52;
-    let x0 = board.center.x - hw;
-    let x1 = board.center.x + hw;
-    let z0 = wall_min_z + 0.14;
-    let z1 = board.stand_pos.z + 0.56;
+    let stand_depth = (board.stand_pos - board.wall_origin())
+        .dot(board.normal)
+        .max(0.80);
+    let p_a = board_point(board, -hw, 0.0, 0.14);
+    let p_b = board_point(board, hw, 0.0, stand_depth + 0.42);
+    let x0 = p_a.x.min(p_b.x);
+    let x1 = p_a.x.max(p_b.x);
+    let z0 = p_a.z.min(p_b.z);
+    let z1 = p_a.z.max(p_b.z);
     let t = 0.065;
 
     // Four strictly non-overlapping perimeter strips framing the Kanban viewing zone.
@@ -3504,6 +3651,7 @@ mod tests {
 
         let player = PlayerState::new(layout.spawn_pos);
         let worker_sim = WorkerBreakSim::new();
+        let empty_visuals = HashMap::new();
         let mut empty_dyn = MeshBuilder::default();
         build_dynamic_mesh_with_kanban(
             &mut empty_dyn,
@@ -3511,17 +3659,13 @@ mod tests {
             &[],
             &worker_sim,
             &player,
-            KanbanBoardVisual::default(),
+            &empty_visuals,
             1.0,
         );
 
-        let mut busy_dyn = MeshBuilder::default();
-        build_dynamic_mesh_with_kanban(
-            &mut busy_dyn,
-            &layout,
-            &[],
-            &worker_sim,
-            &player,
+        let mut busy_visuals = HashMap::new();
+        busy_visuals.insert(
+            "alkonost".to_string(),
             KanbanBoardVisual {
                 todo: 7,
                 in_progress: 2,
@@ -3531,6 +3675,27 @@ mod tests {
                 attention: 1,
                 selected: true,
             },
+        );
+        busy_visuals.insert(
+            "macbookpro".to_string(),
+            KanbanBoardVisual {
+                todo: 2,
+                in_progress: 1,
+                in_review: 0,
+                done: 1,
+                blocked: 0,
+                attention: 0,
+                selected: false,
+            },
+        );
+        let mut busy_dyn = MeshBuilder::default();
+        build_dynamic_mesh_with_kanban(
+            &mut busy_dyn,
+            &layout,
+            &[],
+            &worker_sim,
+            &player,
+            &busy_visuals,
             1.0,
         );
         assert!(
@@ -3548,8 +3713,16 @@ mod tests {
             None,
             None,
             None,
-            KanbanBoardVisual::default(),
+            &empty_visuals,
             1.0,
+        );
+        let mut sel_visuals = HashMap::new();
+        sel_visuals.insert(
+            "matrix".to_string(),
+            KanbanBoardVisual {
+                selected: true,
+                ..Default::default()
+            },
         );
         let mut dec_selected = MeshBuilder::default();
         build_decal_mesh_with_kanban(
@@ -3561,15 +3734,12 @@ mod tests {
             None,
             None,
             None,
-            KanbanBoardVisual {
-                selected: true,
-                ..Default::default()
-            },
+            &sel_visuals,
             1.0,
         );
         assert!(
             dec_selected.indices.len() > dec_unselected.indices.len(),
-            "selected wall kanban board should render floor selection ring decals"
+            "selected machine wall kanban board should render floor selection ring decals"
         );
     }
 }
