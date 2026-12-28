@@ -29,7 +29,7 @@ A lightweight, walkable 3D isometric office front-end written in Rust for **`her
 Running half a dozen Claude Code, Codex, build, and swarm sessions across local and remote machines turns into tab-roulette fast. **MidMngmnt** puts every live terminal at a beige CRT desk on a sterile 1990s corporate floor so you can see who is shipping, who is idling, and who is stuck waiting for middle-management approval — at a single glance.
 
 - **Your entire agent fleet, spatialized** — Local and remote `herdr-core` hosts automatically group into color-coded cubicle pods. Glowing CRT monitors pulse amber while working, green when idle, and red when blocked on a permission prompt.
-- **Walk the aisles like it's 1999** — Patrol with `WASD` or click anywhere for A* pathfinding around partitions. Switch between isometric overview and third-person chase cam (`[C]`), flip on retro PS1 vertex & 5-bit color quantization (`[P]`), and soak in procedural 60Hz fluorescent ballast hum (`[U]`).
+- **Walk the aisles like it's 1999** — Patrol with `WASD` or click anywhere for A* pathfinding around partitions. Switch between isometric overview and third-person chase cam (`[C]`), and soak in procedural 60Hz fluorescent ballast hum (`[U]`).
 - **One keypress from cubicle to full-screen terminal** — Press `[E]` at any desk to jump straight into a crisp, `herdr`-inspired full-screen VT500 terminal with 24-bit truecolor, scrollback, host filters, and live PTY input — or stay on the floor and hit `[H]` to send a deadpan corporate nudge (`"Per my last message..."`) and `[F]` to unblock a permission prompt.
 - **Live Antigravity swarm pods** — Automatically discovers active local Antigravity swarms on disk and seats every coordinator and worker in a violet-accented Swarm Pod with live plan, message board, and transcript feeds (strictly observe-only).
 - **Wall Kanban Software Factory** — A 3D Wall Kanban Board mounted on the north back wall is backed by a per-host SQLite WAL queue (`<state_dir>/kanban-<host_id>.db`) with WIP & CPU/RAM/VRAM gating, per-card git worktrees, pluggable harnesses (`agy`, `claude`, `codex`, `mock`), lease heartbeats, and a mandatory human Approve / Reject-and-Resume gate.
@@ -198,7 +198,6 @@ mid-factory board delete <CARD_ID>
 | `N` | Onboard a new persistent worker (`herdr-core terminal.run`) |
 | `G` | Toggle **Antigravity Swarm** pods visible / hidden (`[G] SWARM`) |
 | `C` | Toggle camera mode (`ISO` orthographic ↔ `CHASE` third-person) |
-| `P` | Toggle PS1 vertex & 5-bit color quantization vs smooth PS2 mode |
 | `U` | Mute / unmute fluorescent ballast ambient hum |
 | `M` | Switch between live `herdr-core` and simulated mock workforce (preserves `[G]` swarm setting) |
 | `Esc` | Close active modal, exit full-screen Kanban or terminal/swarm overlay, or unselect agent / board |
@@ -213,7 +212,6 @@ mid-factory board delete <CARD_ID>
 | `--herdr-bin <PATH>` | Explicit path to the `herdr-core` / `hc` binary |
 | `--session <NAME>` | Explicit `HC_SESSION` name to connect to |
 | `--camera <iso\|chase>` | Initial camera mode (`iso` default) |
-| `--ps1` | Enable retro PS1 vertex & color quantization on launch (off by default; `[P]` toggles live) |
 | `--mute` | Disable ambient fluorescent ballast hum and audio output |
 | `--inspect` | Open the `[E] INSPECT` full-screen VT500 terminal overlay immediately on launch |
 | `--kanban` | Open the full-screen inspected Wall Kanban Board overlay immediately on launch |
@@ -257,7 +255,7 @@ MidMngmnt is organized as a lean 5-crate Rust workspace built on `wgpu 30`, `win
 - **`crates/mid-app`** (`midmngmnt` binary) — Procedural PS1/PS2 low-poly 3D engine:
   - 100% procedurally generated 3D meshes (tiled carpet & break room linoleum, cutaway walls, `"THE WORK IS IMPORTANT"` banner, north-wall 3D Kanban Board with live card tiles, filing cabinets, kitchenette with fridge/microwave/coffee maker/clock, desks, keyboards, chunky beige CRTs with live state-driven glowing phosphor screens, articulated low-poly agents with violet lanyard/tie accents for Antigravity swarm workers, and walkable middle-manager avatar).
   - Procedurally generated 512×512 nearest-neighbor pixel-art texture atlas.
-  - Custom WGSL fluorescent-lit office shader with CRT scanlines, ballast micro-flicker, and toggleable PS1 vertex/color quantization (`[P]`).
+  - Custom WGSL fluorescent-lit office shader with CRT scanlines and ballast micro-flicker.
   - Orthographic isometric camera with scroll zoom + A* click-to-walk/select, plus toggleable third-person chase camera (`[C]`), auto-scaling isometric minimap, full-screen VT500 terminal & Factory Kanban overlays, adaptive frame pacing (`--fps`), and headless GPU screenshot mode (`--screenshot <path>`).
 
 ---

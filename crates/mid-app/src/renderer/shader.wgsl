@@ -1,12 +1,12 @@
-// MidMngmnt 3D PS1/PS2 Retro Corporate Office Shader
-// Sterile fluorescent lighting, CRT phosphor glow & UV-locked scanlines, safe optional PS1 mode.
+// MidMngmnt 3D Retro Corporate Office Shader
+// Sterile fluorescent lighting, CRT phosphor glow & UV-locked scanlines.
 
 const MAX_LIGHTS: u32 = 16u;
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
-    // x = time_secs, y = ps1_strength (0..1), z = flicker_amount, w = aspect
+    // x = time_secs, y = unused, z = flicker_amount, w = aspect
     params: vec4<f32>,
     // Up to 16 overhead fluorescent fixtures (xyz = world pos, w = intensity; w <= 0 = unused)
     lights: array<vec4<f32>, 16>,
@@ -49,26 +49,7 @@ fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
-    var clip = u.view_proj * vec4<f32>(in.pos, 1.0);
-
-    // Optional PS1 screen-space vertex quantization (opt-in via [P]).
-    // Guard clip.w and clip bounds so perspective triangles crossing near/behind the camera
-    // never divide by ~0 or blow up, and keep grid fine enough to prevent decal z-fighting.
-    let ps1 = u.params.y;
-    if (ps1 > 0.01 && clip.w > 0.25) {
-        let ndc_x = clip.x / clip.w;
-        let ndc_y = clip.y / clip.w;
-        if (abs(ndc_x) <= 1.5 && abs(ndc_y) <= 1.5) {
-            let grid = mix(2400.0, 900.0, clamp(ps1, 0.0, 1.0));
-            let snapped = vec2<f32>(
-                floor(ndc_x * grid + 0.5) / grid * clip.w,
-                floor(ndc_y * grid + 0.5) / grid * clip.w,
-            );
-            clip = vec4<f32>(snapped, clip.z, clip.w);
-        }
-    }
-
-    out.clip_pos = clip;
+    out.clip_pos = u.view_proj * vec4<f32>(in.pos, 1.0);
     out.world_pos = in.pos;
     out.world_normal = safe_normalize(in.normal, vec3<f32>(0.0, 1.0, 0.0));
     out.uv = in.uv;
@@ -150,13 +131,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Gentle highlight shoulder above 0.85 prevents harsh clipping under overlapping fixtures.
     let excess = max(lit - vec3<f32>(0.85), vec3<f32>(0.0));
     lit = min(lit, vec3<f32>(0.85)) + excess / (vec3<f32>(1.0) + excess * 2.5);
-
-    // Optional PS1 subtle 5-bit color banding (~36 levels per channel) when PS1 mode is enabled.
-    let ps1 = u.params.y;
-    if (ps1 > 0.01) {
-        let levels = mix(255.0, 36.0, clamp(ps1, 0.0, 1.0));
-        lit = floor(lit * levels + 0.5) / levels;
-    }
 
     return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
 }

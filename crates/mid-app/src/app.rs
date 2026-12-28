@@ -86,7 +86,6 @@ pub struct AppConfig {
     pub herdr_bin: Option<PathBuf>,
     pub herdr_session: Option<String>,
     pub initial_camera: CameraMode,
-    pub ps1_mode: bool,
     pub enable_audio: bool,
     pub start_inspect: bool,
     pub start_kanban: bool,
@@ -372,7 +371,6 @@ pub struct MidMngmntCore {
     pub spawn_name: String,
     pub spawn_cmd: String,
     pub spawn_host: String,
-    pub ps1_mode: bool,
     pub time_secs: f32,
     pub memo_toast: Option<(String, f32)>,
     pub speech_bubbles: HashMap<String, SpeechBubble>,
@@ -453,7 +451,6 @@ impl MidMngmntCore {
         let initial_cfo_tab = cfg.initial_cfo_tab;
 
         let mut core = Self {
-            ps1_mode: cfg.ps1_mode,
             cfg,
             layout,
             layout_signature,
@@ -1650,17 +1647,6 @@ impl MidMngmntCore {
                     self.camera.mode = self.camera.mode.toggle();
                     self.set_toast(
                         format!("CAMERA MODE: {}", self.camera.mode.label()),
-                        3.0,
-                    );
-                }
-                HudAction::TogglePs1Mode => {
-                    self.ps1_mode = !self.ps1_mode;
-                    self.set_toast(
-                        if self.ps1_mode {
-                            "RETRO PS1 QUANTIZATION: ENABLED"
-                        } else {
-                            "RETRO PS1 QUANTIZATION: SMOOTH PS2 MODE"
-                        },
                         3.0,
                     );
                 }
@@ -3586,7 +3572,6 @@ impl MidMngmntCore {
                 waveform_bars: &waveform,
                 stt_backend: &stt_backend,
                 tts_backend: &tts_backend,
-                ps1_mode: self.ps1_mode,
                 hum_enabled,
                 swarm_enabled,
                 memo_toast: memo_text.as_deref(),
@@ -3954,17 +3939,6 @@ impl MidMngmntCore {
                 self.camera.mode = self.camera.mode.toggle();
                 self.set_toast(format!("CAMERA MODE: {}", self.camera.mode.label()), 3.0);
             }
-            KeyCode::KeyP => {
-                self.ps1_mode = !self.ps1_mode;
-                self.set_toast(
-                    if self.ps1_mode {
-                        "PS1 VERTEX & COLOR QUANTIZATION: ON"
-                    } else {
-                        "PS1 VERTEX & COLOR QUANTIZATION: OFF"
-                    },
-                    3.0,
-                );
-            }
             KeyCode::KeyU => {
                 let next = !self.voice.hum_enabled();
                 self.voice.set_hum_enabled(next);
@@ -4212,7 +4186,6 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
 
     let params = RenderParams {
         time_secs: core.time_secs,
-        ps1_mode: core.ps1_mode,
         crt_flicker: 1.0,
         skip_3d_scene: core.inspect_open || core.kanban_open || core.cfo_open,
     };
@@ -4537,7 +4510,6 @@ impl ApplicationHandler for WindowedApp {
                                 .create_view(&wgpu::TextureViewDescriptor::default());
                             let params = RenderParams {
                                 time_secs: self.core.time_secs,
-                                ps1_mode: self.core.ps1_mode,
                                 crt_flicker: 1.0,
                                 skip_3d_scene: self.core.inspect_open
                                     || self.core.kanban_open
@@ -4791,7 +4763,6 @@ mod tests {
             herdr_bin: None,
             herdr_session: None,
             initial_camera: CameraMode::Isometric,
-            ps1_mode: false,
             enable_audio: false,
             start_inspect,
             start_kanban: false,
