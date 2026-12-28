@@ -12,7 +12,7 @@ use glam::Vec2;
 use mid_core::dialogue;
 use mid_core::{
     AgentSession, CompositeAdapter, HerdrAdapter, HostInfo, LiveHerdrAdapter, LiveHerdrConfig,
-    MockHerdrAdapter, OfficeLayout, PlayerState,
+    MockHerdrAdapter, OfficeLayout, PlayerState, WorkerBreakSim, WorkerSimEventKind,
 };
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
@@ -42,6 +42,7 @@ pub struct AppConfig {
     pub width: u32,
     pub height: u32,
     pub max_fps: u32,
+    pub sim_secs: Option<f32>,
 }
 
 /// Active VT500/Ghostty-compatible terminal session for the currently inspected agent.
@@ -243,6 +244,7 @@ pub struct MidMngmntCore {
     pub layout_signature: u64,
     pub hosts: Vec<HostInfo>,
     pub player: PlayerState,
+    pub worker_sim: WorkerBreakSim,
     pub camera: OfficeCamera,
     pub adapter: Box<dyn HerdrAdapter>,
     pub voice: VoiceEngine,
@@ -287,6 +289,8 @@ impl MidMngmntCore {
 
         let mut sessions = adapter.poll_sessions();
         layout.assign_cubicle_slots(&mut sessions);
+        let mut worker_sim = WorkerBreakSim::new();
+        let _ = worker_sim.update(0.0, &layout, &sessions);
         let selected_agent_id = if cfg.select_swarm {
             sessions
                 .iter()
@@ -312,6 +316,7 @@ impl MidMngmntCore {
             layout_signature,
             hosts,
             player,
+            worker_sim,
             camera,
             adapter,
             voice,
@@ -569,6 +574,27 @@ impl MidMngmntCore {
         // Tick mock simulation & poll latest live/mock `herdr-core` hosts + sessions.
         self.adapter.tick(dt);
         self.sync_hosts_and_sessions();
+
+        // Advance idle-worker break-room coffee simulation & display deadpan transition bubbles.
+        let worker_events = self.worker_sim.update(dt, &self.layout, &self.sessions);
+        if !self.inspect_open {
+            for ev in worker_events {
+                let ttl = match ev.kind {
+                    WorkerSimEventKind::HeadingForCoffee => 3.8,
+                    WorkerSimEventKind::StartedBrewing => 4.2,
+                    WorkerSimEventKind::GotCoffee => 4.2,
+                    WorkerSimEventKind::InterruptedToWork => 3.6,
+                    WorkerSimEventKind::ReturnedToDesk => 3.0,
+                };
+                self.speech_bubbles.insert(
+                    ev.agent_id,
+                    SpeechBubble {
+                        text: ev.line.to_string(),
+                        ttl,
+                    },
+                );
+            }
+        }
 
         // Player WASD movement (disabled while typing into egui text fields or when inspecting).
         let kb_captured =
@@ -910,9 +936,9 @@ impl MidMngmntCore {
         self.selected_agent_id = Some(id.to_string());
         self.voice.play_chime(ChimeKind::Select);
         if let Some(agent) = self.sessions.iter().find(|s| s.id == id) {
-            let slot = self.layout.cubicle_for_slot(agent.cubicle_slot);
+            let stand_pos = self.worker_sim.worker_inspect_stand_pos(agent, &self.layout);
             self.player.set_walk_destination(
-                Vec2::new(slot.inspect_stand_pos.x, slot.inspect_stand_pos.z),
+                Vec2::new(stand_pos.x, stand_pos.z),
                 &self.layout,
             );
             if self.inspect_open {
@@ -1399,7 +1425,27 @@ impl MidMngmntCore {
             return;
         };
 
-        // 1. Check if user clicked on an occupied agent's cubicle first.
+        // 1a. Check if user clicked directly on a walking / break-room worker first!
+        let mut best_walker: Option<(String, f32)> = None;
+        for agent in &self.sessions {
+            if self
+                .worker_sim
+                .get(&agent.id)
+                .is_some_and(|m| m.phase.is_away_from_desk())
+            {
+                let pos = self.worker_sim.worker_world_pos(agent, &self.layout);
+                let d = Vec2::new(pos.x, pos.z).distance(floor_xz);
+                if d < 0.85 && best_walker.as_ref().is_none_or(|(_, bd)| d < *bd) {
+                    best_walker = Some((agent.id.clone(), d));
+                }
+            }
+        }
+        if let Some((id, _)) = best_walker {
+            self.select_agent_and_walk(&id);
+            return;
+        }
+
+        // 1b. Next check if user clicked on an occupied agent's cubicle.
         for agent in &self.sessions {
             let slot = self.layout.cubicle_for_slot(agent.cubicle_slot);
             let d = Vec2::new(slot.center.x, slot.center.z).distance(floor_xz);
@@ -1474,6 +1520,7 @@ impl MidMngmntCore {
                 adapter_status: &adapter_status,
                 hosts: &self.hosts,
                 sessions: &self.sessions,
+                worker_sim: &self.worker_sim,
                 layout: &self.layout,
                 player: &self.player,
                 camera: &self.camera,
@@ -1948,12 +1995,16 @@ fn create_adapter(cfg: &AppConfig) -> Box<dyn HerdrAdapter> {
 pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<()> {
     let width = cfg.width;
     let height = cfg.height;
+    let sim_secs = cfg.sim_secs.unwrap_or(0.4).clamp(0.05, 600.0);
     let (device, queue) = create_headless_device()?;
     let mut core = MidMngmntCore::new(cfg);
 
-    // Advance a few frames so animations, camera damping, and deterministic summaries settle.
-    for _ in 0..8 {
-        core.update(0.05);
+    // Advance simulation frames (default 0.4s, or `--sim-secs <SECS>`) so animations,
+    // camera damping, and worker break-room routines settle deterministically.
+    let step_dt = 0.05f32;
+    let steps = (sim_secs / step_dt).round().max(1.0) as usize;
+    for _ in 0..steps {
+        core.update(step_dt);
     }
     // Give background local summary helper (or live attach first-paint) a moment to complete.
     if core.inspect_open {
@@ -1988,6 +2039,7 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
         &output_path,
         &core.layout,
         &core.sessions,
+        &core.worker_sim,
         &core.player,
         core.selected_agent_id.as_deref(),
         core.selected_host.as_deref(),
@@ -2405,6 +2457,7 @@ impl ApplicationHandler for WindowedApp {
                                 &view,
                                 &self.core.layout,
                                 &self.core.sessions,
+                                &self.core.worker_sim,
                                 &self.core.player,
                                 self.core.selected_agent_id.as_deref(),
                                 self.core.selected_host.as_deref(),
@@ -2504,6 +2557,7 @@ mod tests {
             width: 1280,
             height: 720,
             max_fps: 30,
+            sim_secs: None,
         }
     }
 
@@ -2836,5 +2890,150 @@ mod tests {
         core.open_spawn_modal(Some(&remote_host));
         let (mut d3, _) = core.run_egui_frame(1280, 720, 1.0); // spawn modal open
         d3.clear();
+    }
+
+    #[test]
+    fn break_room_coffee_visuals_selection_and_mesh_pipeline() {
+        use crate::renderer::mesh::{MeshBuilder, build_decal_mesh, build_dynamic_mesh};
+        use mid_core::{AgentState, WorkerBreakPhase};
+
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+
+        let idle_id = core
+            .sessions
+            .iter()
+            .find(|s| s.state == AgentState::Idle)
+            .expect("mock workforce includes at least one idle worker")
+            .id
+            .clone();
+
+        // Trigger a coffee break and step until the worker reaches the break room & starts brewing.
+        assert!(core.worker_sim.force_start_coffee_break(
+            &idle_id,
+            &core.layout,
+            &core.sessions
+        ));
+
+        let mut saw_walking = false;
+        let mut saw_brewing = false;
+        let mut saw_drinking = false;
+        let mut saw_desk_coffee = false;
+        let mut dyn_mb = MeshBuilder::default();
+        let mut dec_mb = MeshBuilder::default();
+
+        for _ in 0..900 {
+            core.update(0.05);
+            if let Some(m) = core.worker_sim.get(&idle_id).cloned() {
+                match m.phase {
+                    WorkerBreakPhase::WalkingToBreakRoom => saw_walking = true,
+                    WorkerBreakPhase::BrewingCoffee => {
+                        if !saw_brewing {
+                            saw_brewing = true;
+                            // Clicking the worker's live position in the break room selects them
+                            // and routes the manager to the break room rather than their empty desk!
+                            core.clear_selection();
+                            let sp = core
+                                .camera
+                                .world_to_screen(m.pos, 1280.0, 720.0)
+                                .expect("break room worker visible on screen");
+                            core.handle_world_click(sp.x, sp.y, 1280.0, 720.0);
+                            assert_eq!(core.selected_agent_id.as_deref(), Some(idle_id.as_str()));
+                            let walk_goal = core
+                                .player
+                                .walk_target
+                                .expect("manager should walk toward selected break room worker");
+                            assert!(
+                                walk_goal.distance(Vec2::new(m.pos.x, m.pos.z)) < 1.5,
+                                "manager walk target {walk_goal:?} should be near break-room worker {:?}",
+                                m.pos
+                            );
+
+                            // Exercise 3D dynamic/decal meshes & egui HUD while brewing.
+                            build_dynamic_mesh(
+                                &mut dyn_mb,
+                                &core.layout,
+                                &core.sessions,
+                                &core.worker_sim,
+                                &core.player,
+                                core.time_secs,
+                            );
+                            build_decal_mesh(
+                                &mut dec_mb,
+                                &core.layout,
+                                &core.sessions,
+                                &core.worker_sim,
+                                &core.player,
+                                core.selected_agent_id.as_deref(),
+                                core.selected_host.as_deref(),
+                                core.selected_cubicle_slot,
+                                core.time_secs,
+                            );
+                            assert!(!dyn_mb.indices.is_empty());
+                            assert!(!dec_mb.indices.is_empty());
+                            let (mut delta, _) = core.run_egui_frame(1280, 720, 1.0);
+                            delta.clear();
+                        }
+                    }
+                    WorkerBreakPhase::DrinkingCoffee => {
+                        if !saw_drinking && m.holding_coffee {
+                            saw_drinking = true;
+                            build_dynamic_mesh(
+                                &mut dyn_mb,
+                                &core.layout,
+                                &core.sessions,
+                                &core.worker_sim,
+                                &core.player,
+                                core.time_secs,
+                            );
+                            build_decal_mesh(
+                                &mut dec_mb,
+                                &core.layout,
+                                &core.sessions,
+                                &core.worker_sim,
+                                &core.player,
+                                core.selected_agent_id.as_deref(),
+                                core.selected_host.as_deref(),
+                                core.selected_cubicle_slot,
+                                core.time_secs,
+                            );
+                            let (mut delta, _) = core.run_egui_frame(1280, 720, 1.0);
+                            delta.clear();
+                        }
+                    }
+                    WorkerBreakPhase::AtDesk if saw_drinking && m.has_desk_coffee => {
+                        saw_desk_coffee = true;
+                        build_dynamic_mesh(
+                            &mut dyn_mb,
+                            &core.layout,
+                            &core.sessions,
+                            &core.worker_sim,
+                            &core.player,
+                            core.time_secs,
+                        );
+                        build_decal_mesh(
+                            &mut dec_mb,
+                            &core.layout,
+                            &core.sessions,
+                            &core.worker_sim,
+                            &core.player,
+                            core.selected_agent_id.as_deref(),
+                            core.selected_host.as_deref(),
+                            core.selected_cubicle_slot,
+                            core.time_secs,
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(saw_walking, "worker should walk to the break room");
+        assert!(saw_brewing, "worker should brew coffee at the coffee maker");
+        assert!(saw_drinking, "worker should sip coffee in the break room");
+        assert!(
+            saw_desk_coffee,
+            "worker should return to their desk with a fresh coffee mug"
+        );
     }
 }

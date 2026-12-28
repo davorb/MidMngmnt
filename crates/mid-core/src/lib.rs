@@ -6,6 +6,7 @@ pub mod live;
 pub mod mock;
 pub mod model;
 pub mod office;
+pub mod workers;
 
 pub use adapter::HerdrAdapter;
 pub use ag_swarm::{
@@ -21,6 +22,10 @@ pub use model::{
     TerminalSnapshot, derive_hosts_from_sessions, parse_host_from_address,
 };
 pub use office::{
-    ColliderAabb, CubicleSlot, FilingCabinet, HostPod, HostPodSpec, LightFixture, OfficeLayout,
-    PlayerState, WallKind, WallRect,
+    BreakRoomSpot, BreakRoomSpotKind, ColliderAabb, CubicleSlot, FilingCabinet, HostPod,
+    HostPodSpec, LightFixture, OfficeLayout, PlayerState, WallKind, WallRect,
+};
+pub use workers::{
+    BreakSimConfig, WorkerBreakPhase, WorkerBreakSim, WorkerMotionState, WorkerSimEvent,
+    WorkerSimEventKind,
 };

@@ -173,6 +173,25 @@ pub struct FilingCabinet {
     pub yaw: f32,
 }
 
+/// Role of a designated standing spot inside the Break Room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BreakRoomSpotKind {
+    /// Directly in front of the coffee maker on the west kitchenette counter.
+    CoffeeMaker,
+    /// Queuing position waiting for the coffee maker to become available.
+    CoffeeQueue,
+    /// Casual break room standing spot for sipping coffee clear of the counter & doorway.
+    Lounge,
+}
+
+/// Walkable standing spot inside the Break Room with a natural facing yaw.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BreakRoomSpot {
+    pub kind: BreakRoomSpotKind,
+    pub stand_pos: Vec3,
+    pub facing_yaw: f32,
+}
+
 /// Overhead suspended fluorescent ceiling fixture.
 #[derive(Debug, Clone, Copy)]
 pub struct LightFixture {
@@ -465,6 +484,10 @@ pub struct OfficeLayout {
     pub min_z: f32,
     pub max_z: f32,
     pub break_room_bounds: ColliderAabb,
+    /// World-space center of the coffee maker resting on the Break Room left counter.
+    pub coffee_maker_pos: Vec3,
+    /// Ordered walkable Break Room standing spots (index 0 is always `CoffeeMaker`).
+    pub break_room_spots: Vec<BreakRoomSpot>,
     pub host_pods: Vec<HostPod>,
     pub walls: Vec<WallRect>,
     pub cubicles: Vec<CubicleSlot>,
@@ -927,6 +950,32 @@ impl OfficeLayout {
         // Manager spawns in the open main corridor right outside the Break Room doorway.
         let spawn_pos = Vec3::new(-4.20, 0.0, 3.10);
 
+        // Break Room coffee station & well-spaced standing spots (all clear of counters,
+        // fridge, doorway, ajar door leaf, break table + chair meshes, and optional south wall).
+        let coffee_maker_pos = Vec3::new(-9.55, 0.94, 3.58);
+        let coffee_xz = Vec2::new(coffee_maker_pos.x, coffee_maker_pos.z);
+        let table_xz = Vec2::new(-7.80, 5.35);
+        let room_mid_xz = Vec2::new(-7.70, 3.30);
+        let make_spot = |kind: BreakRoomSpotKind, x: f32, z: f32, look_at: Vec2| BreakRoomSpot {
+            kind,
+            stand_pos: Vec3::new(x, 0.0, z),
+            facing_yaw: yaw_toward(Vec2::new(x, z), look_at),
+        };
+        let break_room_spots = vec![
+            // Primary pour spot directly facing the coffee maker on the west counter.
+            make_spot(BreakRoomSpotKind::CoffeeMaker, -8.55, 3.58, coffee_xz),
+            // Two queue positions lined up neatly behind the pour spot, clear of doorway & door leaf.
+            make_spot(BreakRoomSpotKind::CoffeeQueue, -7.65, 3.65, coffee_xz),
+            make_spot(BreakRoomSpotKind::CoffeeQueue, -7.65, 2.75, coffee_xz),
+            // Six lounge sipping spots (>= 0.90m pairwise spacing, outside chair footprint).
+            make_spot(BreakRoomSpotKind::Lounge, -8.55, 2.05, room_mid_xz),
+            make_spot(BreakRoomSpotKind::Lounge, -6.60, 1.85, room_mid_xz),
+            make_spot(BreakRoomSpotKind::Lounge, -7.60, 1.80, room_mid_xz),
+            make_spot(BreakRoomSpotKind::Lounge, -9.25, 5.45, table_xz),
+            make_spot(BreakRoomSpotKind::Lounge, -7.80, 6.60, table_xz),
+            make_spot(BreakRoomSpotKind::Lounge, -6.50, 6.50, table_xz),
+        ];
+
         let nav_grid = NavGrid::build(min_x, max_x, min_z, max_z, &colliders, DEFAULT_NAV_RADIUS);
 
         Self {
@@ -935,6 +984,8 @@ impl OfficeLayout {
             min_z,
             max_z,
             break_room_bounds,
+            coffee_maker_pos,
+            break_room_spots,
             host_pods,
             walls,
             cubicles,
@@ -946,6 +997,11 @@ impl OfficeLayout {
             signature,
             nav_grid,
         }
+    }
+
+    /// Primary Break Room standing spot directly in front of the coffee maker.
+    pub fn coffee_maker_spot(&self) -> BreakRoomSpot {
+        self.break_room_spots[0]
     }
 
     /// Look up the `HostPod` owning a given cubicle slot index.
@@ -1513,7 +1569,16 @@ fn point_to_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     (p - proj).length_squared()
 }
 
-fn wrap_angle(mut a: f32) -> f32 {
+pub(crate) fn yaw_toward(from: Vec2, to: Vec2) -> f32 {
+    let d = to - from;
+    if d.length_squared() > 1e-8 {
+        d.x.atan2(d.y)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn wrap_angle(mut a: f32) -> f32 {
     while a > std::f32::consts::PI {
         a -= std::f32::consts::TAU;
     }

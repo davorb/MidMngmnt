@@ -41,6 +41,44 @@ const AMBIENT_MEMOS: &[&str] = &[
     "IT DESK: Persistent terminals remain alive even after spiritual departure.",
 ];
 
+const COFFEE_DEPARTURE_LINES: &[&str] = &[
+    "Idle threshold exceeded. Heading to the break room for lukewarm coffee.",
+    "Stepping away from workstation for state-sanctioned caffeine replenishment.",
+    "No active directives. Initiating Q4 break room coffee protocol.",
+    "Standing down from blinking cursor. Proceeding to coffee carafe.",
+];
+
+const COFFEE_BREW_LINES: &[&str] = &[
+    "Pouring Compliance Roast. Bitterness remains within nominal tolerances.",
+    "Acquiring hot beverage. The break room coffee is mysterious and important.",
+    "Dispensing corporate caffeine unit. Refill telemetry logged.",
+    "Decaf pot empty as expected. Selecting standard burnt blend.",
+];
+
+const COFFEE_GOT_LINES: &[&str] = &[
+    "Caffeine acquired. Taking a brief supervisory hydration pause.",
+    "Mug secured. Pausing in break room before returning to cubicle.",
+    "Fresh cup obtained. Morale provisionally stabilized.",
+];
+
+const COFFEE_INTERRUPT_LINES: &[&str] = &[
+    "New directive detected. Expediting return to assigned workstation.",
+    "Break terminated by leadership priority. Returning to desk immediately.",
+    "Urgent synergy requested. Accelerating cubicle re-entry.",
+];
+
+const COFFEE_RETURN_LINES: &[&str] = &[
+    "Returned to workstation with beverage. Ready for next directive.",
+    "Back at desk. Coffee mug positioned safely clear of keyboard.",
+    "Workstation re-occupied with fresh coffee. Resuming compliant standby.",
+];
+
+const COFFEE_RETURN_EMPTY_LINES: &[&str] = &[
+    "Back at workstation. Resuming compliant execution.",
+    "Returned to desk ahead of schedule. Caffeine acquisition deferred.",
+    "Cubicle re-occupied. Ready to synergize without beverage.",
+];
+
 pub fn pick_hurry_up_prompt(seed: usize) -> &'static str {
     HURRY_UP_PROMPTS[seed % HURRY_UP_PROMPTS.len()]
 }
@@ -55,6 +93,30 @@ pub fn pick_agent_reply(state: AgentState, seed: usize) -> &'static str {
 
 pub fn pick_ambient_memo(seed: usize) -> &'static str {
     AMBIENT_MEMOS[seed % AMBIENT_MEMOS.len()]
+}
+
+pub fn pick_coffee_departure_line(seed: usize) -> &'static str {
+    COFFEE_DEPARTURE_LINES[seed % COFFEE_DEPARTURE_LINES.len()]
+}
+
+pub fn pick_coffee_brew_line(seed: usize) -> &'static str {
+    COFFEE_BREW_LINES[seed % COFFEE_BREW_LINES.len()]
+}
+
+pub fn pick_coffee_got_line(seed: usize) -> &'static str {
+    COFFEE_GOT_LINES[seed % COFFEE_GOT_LINES.len()]
+}
+
+pub fn pick_coffee_interrupt_line(seed: usize) -> &'static str {
+    COFFEE_INTERRUPT_LINES[seed % COFFEE_INTERRUPT_LINES.len()]
+}
+
+pub fn pick_coffee_return_line(seed: usize) -> &'static str {
+    COFFEE_RETURN_LINES[seed % COFFEE_RETURN_LINES.len()]
+}
+
+pub fn pick_coffee_return_empty_line(seed: usize) -> &'static str {
+    COFFEE_RETURN_EMPTY_LINES[seed % COFFEE_RETURN_EMPTY_LINES.len()]
 }
 
 /// Clean deadpan voice acknowledgment for a newly assigned task.

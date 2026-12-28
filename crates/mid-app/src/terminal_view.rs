@@ -1589,6 +1589,20 @@ fn draw_herdr_terminal_pane(
                         ACCENT_RED,
                         true,
                     );
+                } else if let Some(lbl) = state
+                    .worker_sim
+                    .get(&agent.id)
+                    .and_then(|m| m.phase.label_short())
+                {
+                    let coffee = Color32::from_rgb(226, 178, 114);
+                    draw_micro_badge(
+                        ui,
+                        lbl,
+                        Color32::from_rgba_unmultiplied(226, 178, 114, 24),
+                        coffee,
+                        coffee,
+                        true,
+                    );
                 }
 
                 // Path (~/Work/...) + optional live title

@@ -58,6 +58,10 @@ struct Cli {
     #[arg(long)]
     screenshot: Option<PathBuf>,
 
+    /// Simulation seconds to fast-forward before capturing a `--screenshot` (default: 0.4s).
+    #[arg(long)]
+    sim_secs: Option<f32>,
+
     /// Window / render width in pixels.
     #[arg(long, default_value_t = 1440)]
     width: u32,
@@ -98,6 +102,7 @@ fn main() -> Result<()> {
         width: cli.width,
         height: cli.height,
         max_fps: cli.fps.clamp(10, 120),
+        sim_secs: cli.sim_secs,
     };
 
     if let Some(path) = cli.screenshot {

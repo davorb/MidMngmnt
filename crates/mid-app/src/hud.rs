@@ -8,6 +8,7 @@ use egui::{
 use glam::Vec3;
 use mid_core::{
     AdapterStatus, AgentCounts, AgentSession, AgentState, HostInfo, OfficeLayout, PlayerState,
+    WorkerBreakPhase, WorkerBreakSim,
 };
 use mid_voice::VoiceState;
 use std::collections::HashMap;
@@ -63,6 +64,7 @@ pub struct HudState<'a> {
     pub adapter_status: &'a AdapterStatus,
     pub hosts: &'a [HostInfo],
     pub sessions: &'a [AgentSession],
+    pub worker_sim: &'a WorkerBreakSim,
     pub layout: &'a OfficeLayout,
     pub player: &'a PlayerState,
     pub camera: &'a OfficeCamera,
@@ -98,6 +100,7 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(156, 176, 178);
 const COL_WORKING: Color32 = Color32::from_rgb(242, 194, 78);
 const COL_BLOCKED: Color32 = Color32::from_rgb(238, 86, 76);
 const COL_IDLE: Color32 = Color32::from_rgb(82, 224, 134);
+const COL_COFFEE: Color32 = Color32::from_rgb(226, 178, 114);
 const COL_PHOSPHOR: Color32 = Color32::from_rgb(126, 246, 168);
 const COL_SWARM: Color32 = Color32::from_rgb(176, 132, 248);
 const COL_SWARM_SOFT: Color32 = Color32::from_rgb(206, 178, 255);
@@ -206,10 +209,10 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<
         .sessions
         .iter()
         .filter_map(|a| {
-            let slot = state.layout.cubicle_for_slot(a.cubicle_slot);
+            let anchor = state.worker_sim.worker_label_anchor(a, state.layout);
             state
                 .camera
-                .world_to_screen(slot.label_anchor, state.viewport_w, state.viewport_h)
+                .world_to_screen(anchor, state.viewport_w, state.viewport_h)
                 .map(|p| Pos2::new(p.x, p.y - 24.0))
         })
         .collect();
@@ -473,6 +476,20 @@ fn draw_top_left_header(
                                 .strong()
                                 .color(COL_IDLE),
                         );
+                        let on_break = state.worker_sim.active_break_room_count();
+                        if on_break > 0 {
+                            ui.label(
+                                RichText::new(" | ")
+                                    .font(FontId::monospace(13.0))
+                                    .color(BORDER_SLATE),
+                            );
+                            ui.label(
+                                RichText::new(format!("BREAK: {on_break}"))
+                                    .font(FontId::monospace(13.0))
+                                    .strong()
+                                    .color(COL_COFFEE),
+                            );
+                        }
                     });
                 });
         });
@@ -486,12 +503,37 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
         state.viewport_w + 100.0
     };
 
+    // Reserved HUD rects that world-space nameplates & speech bubbles must avoid.
+    let mut hud_exclusions = build_hud_exclusion_rects(
+        state.viewport_w,
+        state.viewport_h,
+        state.selected_agent_id.is_some() || state.selected_host.is_some(),
+        state.memo_toast.is_some(),
+    );
+    if state.inspect_open {
+        hud_exclusions.push(egui::Rect::from_min_max(
+            Pos2::new(inspect_left, 0.0),
+            Pos2::new(state.viewport_w, state.viewport_h),
+        ));
+    }
+
+    struct VisibleAgent<'a> {
+        agent: &'a AgentSession,
+        screen_pos: glam::Vec2,
+        label_pos: Pos2,
+        label_rect: egui::Rect,
+    }
+
+    let mut placed_label_rects: Vec<egui::Rect> = Vec::with_capacity(state.sessions.len());
+    let mut visible_agents: Vec<VisibleAgent<'_>> = Vec::with_capacity(state.sessions.len());
+
+    // Pass 1: Place every visible agent nameplate cleanly without overlapping earlier labels or HUD.
     for agent in state.sessions {
-        let slot = state.layout.cubicle_for_slot(agent.cubicle_slot);
+        let anchor = state.worker_sim.worker_label_anchor(agent, state.layout);
         let Some(screen_pos) =
             state
                 .camera
-                .world_to_screen(slot.label_anchor, state.viewport_w, state.viewport_h)
+                .world_to_screen(anchor, state.viewport_w, state.viewport_h)
         else {
             continue;
         };
@@ -506,12 +548,47 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
             continue;
         }
 
+        let (label_pos, label_rect) = place_world_rect(
+            Pos2::new(screen_pos.x, screen_pos.y - 6.0),
+            Vec2::new(178.0, 44.0),
+            state.viewport_w,
+            state.viewport_h,
+            &hud_exclusions,
+            &placed_label_rects,
+            &[],
+            &LABEL_CANDIDATE_OFFSETS,
+        );
+        placed_label_rects.push(label_rect);
+        visible_agents.push(VisibleAgent {
+            agent,
+            screen_pos,
+            label_pos,
+            label_rect,
+        });
+    }
+
+    // Render all placed nameplates.
+    for vis in &visible_agents {
+        let agent = vis.agent;
+        let motion = state.worker_sim.get(&agent.id);
         let is_selected = state.selected_agent_id == Some(agent.id.as_str());
-        let (border_col, badge_col) = match agent.state {
-            AgentState::Working => (COL_WORKING, COL_WORKING),
-            AgentState::Blocked => (COL_BLOCKED, COL_BLOCKED),
-            AgentState::Idle => (COL_IDLE, COL_IDLE),
+        let state_col = match agent.state {
+            AgentState::Working => COL_WORKING,
+            AgentState::Blocked => COL_BLOCKED,
+            AgentState::Idle => COL_IDLE,
         };
+        let (border_col, badge_col, badge_text) = if let Some(m) = motion
+            && let Some(break_badge) = m.phase.badge_text()
+        {
+            if m.hurrying_back {
+                (state_col, state_col, break_badge)
+            } else {
+                (COL_COFFEE, COL_COFFEE, break_badge)
+            }
+        } else {
+            (state_col, state_col, agent.state.badge_text())
+        };
+        let has_desk_coffee = motion.is_some_and(|m| m.phase.is_seated() && m.has_desk_coffee);
         let is_swarm = agent.is_swarm();
         let host_col = if is_swarm {
             COL_SWARM
@@ -531,7 +608,8 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
 
         egui::Area::new(egui::Id::unique(("agent_label", &agent.id)))
             .fade_in(false)
-            .fixed_pos(Pos2::new(screen_pos.x - 76.0, screen_pos.y - 46.0))
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(vis.label_pos)
             .order(egui::Order::Background)
             .show(ctx, |ui| {
                 let frame = Frame::new()
@@ -561,11 +639,18 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
                                 }
                                 ui.label(tag_rt);
                                 ui.label(
-                                    RichText::new(agent.state.badge_text())
+                                    RichText::new(badge_text)
                                         .font(FontId::monospace(10.5))
                                         .strong()
                                         .color(badge_col),
                                 );
+                                if has_desk_coffee {
+                                    ui.label(
+                                        RichText::new("[CUP]")
+                                            .font(FontId::monospace(9.0))
+                                            .color(COL_COFFEE),
+                                    );
+                                }
                             });
                         });
                     })
@@ -578,33 +663,219 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
                     actions.push(HudAction::SelectAgent(agent.id.clone()));
                 }
             });
+    }
 
-        // Deadpan speech bubble above the label when an agent replies!
-        if let Some(bubble) = state.speech_bubbles.get(&agent.id) {
-            egui::Area::new(egui::Id::unique(("speech_bubble", &agent.id)))
-                .fade_in(false)
-                .fixed_pos(Pos2::new(
-                    (screen_pos.x - 115.0).clamp(16.0, state.viewport_w - 250.0),
-                    (screen_pos.y - 88.0).max(88.0),
-                ))
-                .order(egui::Order::Middle)
-                .show(ctx, |ui| {
-                    Frame::new()
-                        .fill(Color32::from_rgba_premultiplied(232, 230, 218, 245))
-                        .stroke(Stroke::new(1.5, Color32::from_rgb(52, 58, 56)))
-                        .corner_radius(CornerRadius::same(3))
-                        .inner_margin(Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.set_max_width(225.0);
-                            ui.label(
-                                RichText::new(format!("\"{}\"", bubble.text))
-                                    .font(FontId::monospace(10.5))
-                                    .color(Color32::from_rgb(26, 30, 28)),
-                            );
-                        });
-                });
+    // Pass 2: Place & render deadpan speech bubbles clear of HUD, all nameplates, and each other.
+    let mut placed_bubble_rects: Vec<egui::Rect> = Vec::new();
+    for vis in &visible_agents {
+        let Some(bubble) = state.speech_bubbles.get(&vis.agent.id) else {
+            continue;
+        };
+        let est_lines = ((bubble.text.len() + 2) as f32 / 29.0)
+            .ceil()
+            .clamp(1.0, 4.0);
+        let bubble_size = Vec2::new(244.0, 18.0 + est_lines * 15.0);
+        let natural_anchor = Pos2::new(
+            vis.label_pos.x,
+            vis.label_rect.top() - 6.0,
+        );
+        let _ = vis.screen_pos;
+        let (bubble_pos, bubble_rect) = place_world_rect(
+            natural_anchor,
+            bubble_size,
+            state.viewport_w,
+            state.viewport_h,
+            &hud_exclusions,
+            &placed_bubble_rects,
+            &placed_label_rects,
+            &BUBBLE_CANDIDATE_OFFSETS,
+        );
+        placed_bubble_rects.push(bubble_rect);
+
+        egui::Area::new(egui::Id::unique(("speech_bubble", &vis.agent.id)))
+            .fade_in(false)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(bubble_pos)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_premultiplied(232, 230, 218, 245))
+                    .stroke(Stroke::new(1.5, Color32::from_rgb(52, 58, 56)))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_max_width(225.0);
+                        ui.label(
+                            RichText::new(format!("\"{}\"", bubble.text))
+                                .font(FontId::monospace(10.5))
+                                .color(Color32::from_rgb(26, 30, 28)),
+                        );
+                    });
+            });
+    }
+}
+
+const LABEL_CANDIDATE_OFFSETS: [(f32, f32); 23] = [
+    (0.0, 0.0),
+    (0.0, -48.0),
+    (0.0, 48.0),
+    (0.0, -96.0),
+    (0.0, 96.0),
+    (96.0, 0.0),
+    (-96.0, 0.0),
+    (96.0, 48.0),
+    (-96.0, 48.0),
+    (96.0, -48.0),
+    (-96.0, -48.0),
+    (0.0, 144.0),
+    (0.0, -144.0),
+    (186.0, 0.0),
+    (186.0, 48.0),
+    (186.0, -48.0),
+    (-186.0, 48.0),
+    (96.0, 96.0),
+    (-96.0, 96.0),
+    (186.0, 96.0),
+    (0.0, 192.0),
+    (186.0, 144.0),
+    (276.0, 48.0),
+];
+
+const BUBBLE_CANDIDATE_OFFSETS: [(f32, f32); 22] = [
+    (0.0, 0.0),
+    (0.0, -68.0),
+    (138.0, 0.0),
+    (-138.0, 0.0),
+    (0.0, 118.0),
+    (138.0, 56.0),
+    (-138.0, 56.0),
+    (138.0, -62.0),
+    (-138.0, -62.0),
+    (246.0, 12.0),
+    (246.0, 74.0),
+    (-246.0, 12.0),
+    (0.0, 184.0),
+    (138.0, 118.0),
+    (-138.0, 118.0),
+    (246.0, -56.0),
+    (246.0, 136.0),
+    (0.0, -134.0),
+    (340.0, 24.0),
+    (340.0, 92.0),
+    (138.0, 184.0),
+    (246.0, 198.0),
+];
+
+fn build_hud_exclusion_rects(
+    viewport_w: f32,
+    viewport_h: f32,
+    has_selection_menu: bool,
+    has_memo_toast: bool,
+) -> Vec<egui::Rect> {
+    let mut rects = Vec::with_capacity(5);
+    // Top-left status header (`MidMngmnt v1.0.0 ... WORKING | BLOCKED | IDLE | BREAK`).
+    rects.push(egui::Rect::from_min_max(
+        Pos2::new(0.0, 0.0),
+        Pos2::new(476.0, 166.0),
+    ));
+    // Bottom-left voice bar.
+    rects.push(egui::Rect::from_min_max(
+        Pos2::new(0.0, (viewport_h - 114.0).max(0.0)),
+        Pos2::new(330.0, viewport_h),
+    ));
+    // Bottom-right minimap + quick toggles bar.
+    rects.push(egui::Rect::from_min_max(
+        Pos2::new((viewport_w - 384.0).max(0.0), (viewport_h - 210.0).max(0.0)),
+        Pos2::new(viewport_w, viewport_h),
+    ));
+    if has_selection_menu {
+        rects.push(egui::Rect::from_min_max(
+            Pos2::new((viewport_w - 296.0).max(0.0), 0.0),
+            Pos2::new(viewport_w, 224.0),
+        ));
+    }
+    if has_memo_toast {
+        rects.push(egui::Rect::from_min_max(
+            Pos2::new((viewport_w * 0.5 - 275.0).max(0.0), 0.0),
+            Pos2::new((viewport_w * 0.5 + 275.0).min(viewport_w), 58.0),
+        ));
+    }
+    rects
+}
+
+fn rect_overlap_area(a: egui::Rect, b: egui::Rect) -> f32 {
+    let inter = a.intersect(b);
+    if inter.is_positive() {
+        inter.width() * inter.height()
+    } else {
+        0.0
+    }
+}
+
+/// Place a bottom-centered world-space UI box (`size`) near `anchor` while avoiding
+/// `hard_exclusions` (HUD panels), `peer_rects` (same-layer labels/bubbles), and
+/// `soft_rects` (e.g. nameplates when placing speech bubbles).
+#[allow(clippy::too_many_arguments)]
+fn place_world_rect(
+    anchor: Pos2,
+    size: Vec2,
+    viewport_w: f32,
+    viewport_h: f32,
+    hard_exclusions: &[egui::Rect],
+    peer_rects: &[egui::Rect],
+    soft_rects: &[egui::Rect],
+    offsets: &[(f32, f32)],
+) -> (Pos2, egui::Rect) {
+    let half_w = size.x * 0.5;
+    let margin = 8.0;
+    let min_x = (half_w + margin).min(viewport_w * 0.5);
+    let max_x = (viewport_w - half_w - margin).max(min_x);
+    let min_bottom_y = (size.y + margin).min(viewport_h);
+    let max_bottom_y = (viewport_h - margin).max(min_bottom_y);
+
+    let mut best: Option<(f32, Pos2, egui::Rect)> = None;
+
+    for &(dx, dy) in offsets {
+        let cx = (anchor.x + dx).clamp(min_x, max_x);
+        let bottom_y = (anchor.y + dy).clamp(min_bottom_y, max_bottom_y);
+        let rect = egui::Rect::from_min_max(
+            Pos2::new(cx - half_w, bottom_y - size.y),
+            Pos2::new(cx + half_w, bottom_y),
+        );
+        let padded = rect.expand(3.0);
+
+        let mut penalty = 0.0f32;
+        for &hud in hard_exclusions {
+            penalty += rect_overlap_area(padded, hud) * 16.0;
+        }
+        for &peer in peer_rects {
+            penalty += rect_overlap_area(padded, peer) * 12.0;
+        }
+        for &soft in soft_rects {
+            penalty += rect_overlap_area(padded, soft) * 6.0;
+        }
+
+        // Small distance tie-breaker favors staying close to the natural anchor.
+        let dist_sq = (cx - anchor.x).powi(2) + (bottom_y - anchor.y).powi(2);
+        let score = penalty + dist_sq * 0.002;
+
+        if penalty <= 0.01 && dist_sq < 1.0 {
+            return (Pos2::new(cx, bottom_y), rect);
+        }
+        if best.is_none_or(|(bs, _, _)| score < bs) {
+            best = Some((score, Pos2::new(cx, bottom_y), rect));
         }
     }
+
+    best.map(|(_, pos, rect)| (pos, rect)).unwrap_or_else(|| {
+        let cx = anchor.x.clamp(min_x, max_x);
+        let bottom_y = anchor.y.clamp(min_bottom_y, max_bottom_y);
+        let rect = egui::Rect::from_min_max(
+            Pos2::new(cx - half_w, bottom_y - size.y),
+            Pos2::new(cx + half_w, bottom_y),
+        );
+        (Pos2::new(cx, bottom_y), rect)
+    })
 }
 
 /// Top-Right Manager Context Action Menu anchored cleanly in the non-overlapping top-right corner
@@ -680,6 +951,56 @@ fn draw_top_right_action_menu(
                                 },
                             );
                         });
+                        if let Some(m) = state.worker_sim.get(&agent.id) {
+                            let status_line: Option<(String, Color32)> = match m.phase {
+                                WorkerBreakPhase::AtDesk if m.has_desk_coffee => Some((
+                                    "AT DESK // FRESH COFFEE".to_string(),
+                                    COL_COFFEE,
+                                )),
+                                WorkerBreakPhase::AtDesk => None,
+                                WorkerBreakPhase::WalkingToBreakRoom => Some((
+                                    "LOC: CORRIDOR // COFFEE RUN".to_string(),
+                                    COL_COFFEE,
+                                )),
+                                WorkerBreakPhase::WaitingForCoffee => Some((
+                                    "LOC: BREAK ROOM // COFFEE QUEUE".to_string(),
+                                    COL_COFFEE,
+                                )),
+                                WorkerBreakPhase::BrewingCoffee => Some((
+                                    format!(
+                                        "LOC: BREAK ROOM // BREWING {:>3}%",
+                                        (m.phase_progress * 100.0).round() as u32
+                                    ),
+                                    COL_COFFEE,
+                                )),
+                                WorkerBreakPhase::DrinkingCoffee => Some((
+                                    "LOC: BREAK ROOM // SIPPING COFFEE".to_string(),
+                                    COL_COFFEE,
+                                )),
+                                WorkerBreakPhase::WalkingToDesk => Some((
+                                    if m.hurrying_back {
+                                        "LOC: CORRIDOR // HURRYING TO DESK".to_string()
+                                    } else if m.holding_coffee {
+                                        "LOC: CORRIDOR // RETURNING W/ COFFEE".to_string()
+                                    } else {
+                                        "LOC: CORRIDOR // RETURNING TO DESK".to_string()
+                                    },
+                                    if m.hurrying_back {
+                                        COL_WORKING
+                                    } else {
+                                        COL_COFFEE
+                                    },
+                                )),
+                            };
+                            if let Some((line, col)) = status_line {
+                                ui.label(
+                                    RichText::new(line)
+                                        .font(FontId::monospace(9.5))
+                                        .strong()
+                                        .color(col),
+                                );
+                            }
+                        }
                         ui.separator();
                         ui.add_space(2.0);
 
@@ -1215,19 +1536,28 @@ fn draw_bottom_right_minimap(
                             }
                         }
 
-                        // Agent status dots
+                        // Agent status dots (tracking live world position into the break room!)
                         for agent in state.sessions {
-                            let slot = state.layout.cubicle_for_slot(agent.cubicle_slot);
-                            let p = project_iso(slot.center.x, slot.center.z);
+                            let motion = state.worker_sim.get(&agent.id);
+                            let away = motion.is_some_and(|m| m.phase.is_away_from_desk());
+                            let wpos = state.worker_sim.worker_world_pos(agent, state.layout);
+                            let p = project_iso(wpos.x, wpos.z);
                             let col = match agent.state {
                                 AgentState::Working => COL_WORKING,
                                 AgentState::Blocked => COL_BLOCKED,
                                 AgentState::Idle => COL_IDLE,
                             };
                             let is_sel = state.selected_agent_id == Some(agent.id.as_str());
+                            if away {
+                                painter.circle_stroke(p, 4.6, Stroke::new(1.1, COL_COFFEE));
+                            }
                             if is_sel {
                                 let r = 5.8 + (state.time_secs * 5.0).sin() * 1.0;
-                                painter.circle_stroke(p, r, Stroke::new(1.4, col));
+                                painter.circle_stroke(
+                                    p,
+                                    r,
+                                    Stroke::new(1.4, if away { COL_COFFEE } else { col }),
+                                );
                             }
                             painter.circle_filled(p, 3.3, col);
                         }
@@ -1269,8 +1599,8 @@ fn draw_bottom_right_minimap(
                         {
                             let mut best: Option<(&str, f32)> = None;
                             for agent in state.sessions {
-                                let slot = state.layout.cubicle_for_slot(agent.cubicle_slot);
-                                let ap = project_iso(slot.center.x, slot.center.z);
+                                let wpos = state.worker_sim.worker_world_pos(agent, state.layout);
+                                let ap = project_iso(wpos.x, wpos.z);
                                 let d = ap.distance(pos);
                                 if d < 16.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
                                     best = Some((agent.id.as_str(), d));
@@ -1482,4 +1812,79 @@ fn draw_spawn_modal(ctx: &Context, state: &mut HudState<'_>, actions: &mut Vec<H
                     });
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_label_and_bubble_placement_avoids_hud_and_peer_overlap() {
+        let hud = build_hud_exclusion_rects(1440.0, 810.0, true, false);
+        let mut labels = Vec::new();
+        // Simulate 4 workers clustered in the break room right underneath the top-left HUD header.
+        let anchors = [
+            Pos2::new(360.0, 230.0),
+            Pos2::new(385.0, 245.0),
+            Pos2::new(340.0, 265.0),
+            Pos2::new(410.0, 255.0),
+        ];
+        for a in anchors {
+            let (_, rect) = place_world_rect(
+                a,
+                Vec2::new(178.0, 44.0),
+                1440.0,
+                810.0,
+                &hud,
+                &labels,
+                &[],
+                &LABEL_CANDIDATE_OFFSETS,
+            );
+            for &h in &hud {
+                assert_eq!(
+                    rect_overlap_area(rect, h),
+                    0.0,
+                    "label rect {rect:?} overlapped HUD exclusion {h:?}"
+                );
+            }
+            for &prev in &labels {
+                assert_eq!(
+                    rect_overlap_area(rect, prev),
+                    0.0,
+                    "label rect {rect:?} overlapped earlier label {prev:?}"
+                );
+            }
+            labels.push(rect);
+        }
+
+        // Now place 2 simultaneous break-room speech bubbles — must avoid HUD, labels, and each other.
+        let mut bubbles = Vec::new();
+        for lr in &labels[..2] {
+            let (_, brect) = place_world_rect(
+                Pos2::new(lr.center().x, lr.top() - 6.0),
+                Vec2::new(244.0, 63.0),
+                1440.0,
+                810.0,
+                &hud,
+                &bubbles,
+                &labels,
+                &BUBBLE_CANDIDATE_OFFSETS,
+            );
+            for &h in &hud {
+                assert_eq!(
+                    rect_overlap_area(brect, h),
+                    0.0,
+                    "bubble rect {brect:?} overlapped HUD exclusion {h:?}"
+                );
+            }
+            for &prev in &bubbles {
+                assert_eq!(
+                    rect_overlap_area(brect, prev),
+                    0.0,
+                    "bubble rect {brect:?} overlapped earlier bubble {prev:?}"
+                );
+            }
+            bubbles.push(brect);
+        }
+    }
 }

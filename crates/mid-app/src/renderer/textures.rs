@@ -60,10 +60,12 @@ pub mod tiles {
     pub const MICROWAVE: AtlasUv = AtlasUv::cell(5, 2);
     pub const COFFEE_MAKER: AtlasUv = AtlasUv::cell(6, 2);
     pub const WALK_RETICLE: AtlasUv = AtlasUv::cell(7, 2);
+    pub const COFFEE_STEAM: AtlasUv = AtlasUv::cell(0, 3);
 
     // Wide signage banners:
     pub const WALL_BANNER: AtlasUv = AtlasUv::span(0, 4, 8, 1);
     pub const BREAK_SIGN: AtlasUv = AtlasUv::span(0, 5, 4, 1);
+    pub const COFFEE_SIGN: AtlasUv = AtlasUv::span(4, 5, 4, 1);
 }
 
 /// Generate the entire retro PS1/PS2 procedural nearest-neighbor texture atlas in memory.
@@ -96,9 +98,11 @@ pub fn build_office_atlas() -> RgbaImage {
     paint_microwave(&mut img, 5, 2);
     paint_coffee_maker(&mut img, 6, 2);
     paint_walk_reticle(&mut img, 7, 2);
+    paint_coffee_steam(&mut img, 0, 3);
 
     paint_work_is_important_banner(&mut img, 0, 4);
     paint_break_room_sign(&mut img, 0, 5);
+    paint_coffee_station_sign(&mut img, 4, 5);
 
     img
 }
@@ -576,22 +580,88 @@ fn paint_coffee_maker(img: &mut RgbaImage, col: u32, row: u32) {
     let (ox, oy) = cell_origin(col, row);
     for y in 0..CELL_PX {
         for x in 0..CELL_PX {
-            let carafe = x >= 14 && x <= 48 && y >= 30 && y <= 56;
-            let led = x >= 46 && x <= 52 && y >= 14 && y <= 20;
+            let trim = !(4..CELL_PX - 4).contains(&y) || !(4..CELL_PX - 4).contains(&x);
+            let brew_head = (4..=20).contains(&y);
+            let carafe = (13..=49).contains(&x) && (27..=57).contains(&y);
+            let carafe_rim = carafe && (x == 13 || x == 49 || y == 27 || y == 57);
+            let highlight = (18..=21).contains(&x) && (31..=53).contains(&y);
+            let led = (45..=53).contains(&x) && (9..=15).contains(&y);
+            let switch = (11..=22).contains(&x) && (10..=14).contains(&y);
             let c = if led {
-                Rgba([228, 66, 56, 255])
+                Rgba([232, 74, 58, 255])
+            } else if switch {
+                Rgba([164, 168, 166, 255])
+            } else if carafe_rim {
+                Rgba([146, 156, 158, 255])
             } else if carafe {
-                if y > 40 {
-                    Rgba([54, 34, 24, 255])
+                if y > 38 {
+                    if highlight {
+                        Rgba([96, 66, 48, 255])
+                    } else {
+                        Rgba([48, 28, 18, 255])
+                    }
+                } else if highlight {
+                    Rgba([186, 198, 200, 255])
                 } else {
-                    Rgba([116, 126, 128, 255])
+                    Rgba([116, 128, 130, 255])
                 }
+            } else if trim {
+                Rgba([42, 44, 46, 255])
+            } else if brew_head {
+                Rgba([76, 80, 82, 255])
             } else {
-                Rgba([58, 60, 62, 255])
+                Rgba([54, 56, 58, 255])
             };
             img.put_pixel(ox + x, oy + y, c);
         }
     }
+}
+
+fn paint_coffee_steam(img: &mut RgbaImage, col: u32, row: u32) {
+    let (ox, oy) = cell_origin(col, row);
+    for y in 0..CELL_PX {
+        for x in 0..CELL_PX {
+            // Soft wispy curling steam puff with smooth edge falloff.
+            let nx = (x as f32 - 31.5) / 26.0;
+            let ny = (y as f32 - 31.5) / 28.0;
+            let curl = (ny * 3.1).sin() * 0.22;
+            let dx = nx - curl;
+            let d = (dx * dx * 1.45 + ny * ny).sqrt();
+            let puff = (1.0 - d).clamp(0.0, 1.0).powf(1.65);
+            let grain = 0.88 + 0.12 * (((hash2(x / 2, y / 2) & 15) as f32) / 15.0);
+            let a = (puff * grain * 155.0).clamp(0.0, 255.0) as u8;
+            img.put_pixel(ox + x, oy + y, Rgba([244, 240, 232, a]));
+        }
+    }
+}
+
+fn paint_coffee_station_sign(img: &mut RgbaImage, col: u32, row: u32) {
+    let (ox, oy) = cell_origin(col, row);
+    let w = CELL_PX * 4;
+    let h = CELL_PX;
+    for y in 0..h {
+        for x in 0..w {
+            let border = !(4..h - 4).contains(&y) || !(4..w - 4).contains(&x);
+            let accent = (4..10).contains(&y) && (4..w - 4).contains(&x);
+            let c = if border {
+                Rgba([72, 62, 54, 255])
+            } else if accent {
+                Rgba([118, 78, 48, 255])
+            } else {
+                Rgba([230, 224, 210, 255])
+            };
+            img.put_pixel(ox + x, oy + y, c);
+        }
+    }
+    draw_text_5x7(img, ox + 16, oy + 16, "COFFEE STATION", Rgba([46, 38, 32, 255]), 2);
+    draw_text_5x7(
+        img,
+        ox + 42,
+        oy + 42,
+        "FUEL IS MANDATORY",
+        Rgba([112, 82, 54, 255]),
+        1,
+    );
 }
 
 fn paint_walk_reticle(img: &mut RgbaImage, col: u32, row: u32) {

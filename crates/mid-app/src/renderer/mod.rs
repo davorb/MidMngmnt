@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use egui::{ClippedPrimitive, TexturesDelta};
 use glam::Vec3;
-use mid_core::{AgentSession, OfficeLayout, PlayerState};
+use mid_core::{AgentSession, OfficeLayout, PlayerState, WorkerBreakSim};
 use std::path::Path;
 use wgpu::util::DeviceExt;
 
@@ -390,6 +390,7 @@ impl OfficeRenderer {
         target_view: &wgpu::TextureView,
         layout: &OfficeLayout,
         sessions: &[AgentSession],
+        worker_sim: &WorkerBreakSim,
         player: &PlayerState,
         selected_agent_id: Option<&str>,
         selected_host: Option<&str>,
@@ -458,6 +459,7 @@ impl OfficeRenderer {
                 &mut self.dynamic_mesh,
                 layout,
                 sessions,
+                worker_sim,
                 player,
                 params.time_secs,
             );
@@ -465,6 +467,7 @@ impl OfficeRenderer {
                 &mut self.decal_mesh,
                 layout,
                 sessions,
+                worker_sim,
                 player,
                 selected_agent_id,
                 selected_host,
@@ -571,6 +574,7 @@ impl OfficeRenderer {
         output_path: &Path,
         layout: &OfficeLayout,
         sessions: &[AgentSession],
+        worker_sim: &WorkerBreakSim,
         player: &PlayerState,
         selected_agent_id: Option<&str>,
         selected_host: Option<&str>,
@@ -601,6 +605,7 @@ impl OfficeRenderer {
             &view,
             layout,
             sessions,
+            worker_sim,
             player,
             selected_agent_id,
             selected_host,

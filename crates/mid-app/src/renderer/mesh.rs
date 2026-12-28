@@ -2,7 +2,10 @@ use crate::renderer::textures::{AtlasUv, tiles};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
 use mid_core::office::WallKind;
-use mid_core::{AgentSession, AgentState, CubicleSlot, HostPod, OfficeLayout, PlayerState};
+use mid_core::{
+    AgentSession, AgentState, CubicleSlot, HostPod, OfficeLayout, PlayerState, WorkerBreakPhase,
+    WorkerBreakSim, WorkerMotionState,
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -544,11 +547,109 @@ fn build_break_room(mb: &mut MeshBuilder) {
         [0.64, 0.68, 0.68, 1.0],
         0.0,
     );
-    // Coffee maker on counter
+    // Commercial 90s drip coffee station on left counter centered at (-9.55, 0.94, 3.58)
+    // Hotplate base
     mb.push_box(
-        Vec3::new(-9.75, 0.94, 3.40),
-        Vec3::new(-9.35, 1.34, 3.76),
+        Vec3::new(-9.78, 0.94, 3.36),
+        Vec3::new(-9.32, 1.00, 3.80),
+        tiles::SOLID_WHITE,
+        [0.24, 0.25, 0.26, 1.0],
+        0.0,
+    );
+    // Rear water reservoir column
+    mb.push_box(
+        Vec3::new(-9.78, 1.00, 3.38),
+        Vec3::new(-9.57, 1.38, 3.78),
+        tiles::SOLID_WHITE,
+        [0.28, 0.30, 0.31, 1.0],
+        0.0,
+    );
+    // Upper brew-head overhang with stainless trim
+    mb.push_box(
+        Vec3::new(-9.78, 1.27, 3.38),
+        Vec3::new(-9.32, 1.38, 3.78),
+        tiles::SOLID_WHITE,
+        [0.34, 0.36, 0.38, 1.0],
+        0.0,
+    );
+    // Front coffee maker faceplate facing +X (slightly proud of rear reservoir)
+    mb.push_quad(
+        Vec3::new(-9.565, 1.01, 3.76),
+        Vec3::new(-9.565, 1.01, 3.40),
+        Vec3::new(-9.565, 1.37, 3.40),
+        Vec3::new(-9.565, 1.37, 3.76),
+        Vec3::X,
         tiles::COFFEE_MAKER,
+        WHITE,
+        0.0,
+    );
+    // Glass carafe resting on the warming plate (dark roast bottom + glass top + handle)
+    mb.push_box(
+        Vec3::new(-9.53, 1.00, 3.48),
+        Vec3::new(-9.37, 1.12, 3.68),
+        tiles::SOLID_WHITE,
+        [0.24, 0.14, 0.09, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-9.53, 1.12, 3.48),
+        Vec3::new(-9.37, 1.21, 3.68),
+        tiles::SOLID_WHITE,
+        [0.64, 0.70, 0.72, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-9.37, 1.04, 3.55),
+        Vec3::new(-9.32, 1.18, 3.61),
+        tiles::SOLID_WHITE,
+        [0.16, 0.16, 0.17, 1.0],
+        0.0,
+    );
+    // Clean ceramic corporate mugs lined up beside the coffee maker (Z = 3.06..3.30)
+    for &(mx, mz, tint) in &[
+        (-9.42f32, 3.10f32, [0.92, 0.90, 0.85, 1.0]),
+        (-9.60, 3.16, [0.80, 0.86, 0.84, 1.0]),
+        (-9.42, 3.24, [0.94, 0.92, 0.88, 1.0]),
+    ] {
+        build_coffee_mug(mb, Mat4::from_translation(Vec3::new(mx, 0.94, mz)), tint, false);
+    }
+    // Sugar & creamer canisters + stirrer jar on counter south of brewer (Z = 3.88..4.16)
+    mb.push_box(
+        Vec3::new(-9.70, 0.94, 3.88),
+        Vec3::new(-9.54, 1.13, 4.04),
+        tiles::SOLID_WHITE,
+        [0.86, 0.82, 0.72, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-9.71, 1.13, 3.87),
+        Vec3::new(-9.53, 1.17, 4.05),
+        tiles::SOLID_WHITE,
+        [0.42, 0.30, 0.22, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-9.46, 0.94, 3.92),
+        Vec3::new(-9.32, 1.10, 4.06),
+        tiles::SOLID_WHITE,
+        [0.72, 0.80, 0.78, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-9.52, 0.94, 4.10),
+        Vec3::new(-9.40, 1.07, 4.22),
+        tiles::SOLID_WHITE,
+        [0.34, 0.36, 0.38, 1.0],
+        0.0,
+    );
+    // "COFFEE STATION // FUEL IS MANDATORY" placard on west wall above coffee maker
+    mb.push_quad(
+        Vec3::new(-9.97, 1.54, 4.28),
+        Vec3::new(-9.97, 1.54, 3.12),
+        Vec3::new(-9.97, 1.88, 3.12),
+        Vec3::new(-9.97, 1.88, 4.28),
+        Vec3::X,
+        tiles::COFFEE_SIGN,
         WHITE,
         0.0,
     );
@@ -607,6 +708,23 @@ fn build_break_room(mb: &mut MeshBuilder) {
         Vec3::new(tx + 0.08, 0.72, tz + 0.08),
         tiles::SOLID_WHITE,
         [0.32, 0.34, 0.34, 1.0],
+        0.0,
+    );
+    // Corporate pastry / donut box + napkin stack on the break table
+    let box_xform =
+        Mat4::from_translation(Vec3::new(tx + 0.08, 0.815, tz - 0.06)) * Mat4::from_rotation_y(0.24);
+    mb.push_box_xform(
+        box_xform,
+        Vec3::new(0.17, 0.035, 0.14),
+        tiles::SOLID_WHITE,
+        [0.92, 0.82, 0.80, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(tx - 0.32, 0.78, tz + 0.10),
+        Vec3::new(tx - 0.16, 0.815, tz + 0.24),
+        tiles::SOLID_WHITE,
+        [0.94, 0.93, 0.88, 1.0],
         0.0,
     );
     for &(cx, cz, back_dx) in &[(tx - 0.72, tz, -0.18), (tx + 0.72, tz, 0.18)] {
@@ -816,24 +934,53 @@ fn build_fluorescent_fixture(mb: &mut MeshBuilder, pos: Vec3, length: f32, along
 }
 
 /// Build all dynamic OPAQUE per-frame geometry: state-driven glowing CRT monitors,
-/// seated animated low-poly agents, and the walkable middle-manager player avatar.
+/// seated/walking animated low-poly agents, active coffee-maker brewing indicator,
+/// fresh desk mugs, and the walkable middle-manager player avatar.
 pub fn build_dynamic_mesh(
     mb: &mut MeshBuilder,
     layout: &OfficeLayout,
     sessions: &[AgentSession],
+    worker_sim: &WorkerBreakSim,
     player: &PlayerState,
     time: f32,
 ) {
     mb.clear();
 
-    // 1. CRT monitors at all dynamic cubicles (glowing based on live agent state, or powered off if vacant).
+    // 1. Dynamic coffee-maker brew status LED & dark pour stream while brewing!
+    let cm = layout.coffee_maker_pos;
+    let is_brewing = worker_sim.is_coffee_brewing();
+    let led_col = if is_brewing {
+        let pulse = 0.75 + 0.25 * (time * 8.0).sin().abs();
+        [0.34 * pulse, 0.96, 0.56 * pulse, 1.0]
+    } else {
+        [0.88, 0.28, 0.22, 1.0]
+    };
+    mb.push_box(
+        Vec3::new(cm.x + 0.225, cm.y + 0.36, cm.z + 0.10),
+        Vec3::new(cm.x + 0.245, cm.y + 0.40, cm.z + 0.15),
+        tiles::SOLID_WHITE,
+        led_col,
+        1.0,
+    );
+    if is_brewing {
+        let wobble = (time * 22.0).sin() * 0.004;
+        mb.push_box(
+            Vec3::new(cm.x + 0.08 + wobble, cm.y + 0.20, cm.z - 0.012),
+            Vec3::new(cm.x + 0.11 + wobble, cm.y + 0.33, cm.z + 0.012),
+            tiles::SOLID_WHITE,
+            [0.24, 0.13, 0.07, 1.0],
+            0.0,
+        );
+    }
+
+    // 2. CRT monitors at all dynamic cubicles + seated or walking/break-room workers.
     for slot in &layout.cubicles {
         let occupant = sessions.iter().find(|s| s.cubicle_slot == slot.slot_index);
         let crt_state = occupant.map(|s| s.state);
         build_crt_monitor(mb, slot.crt_pos, crt_state, time);
 
         if let Some(agent) = occupant {
-            build_seated_agent(mb, slot, agent, time);
+            render_worker(mb, slot, agent, worker_sim.get(&agent.id), time);
         }
     }
 
@@ -842,22 +989,53 @@ pub fn build_dynamic_mesh(
         if agent.cubicle_slot >= layout.cubicles.len() {
             let slot = layout.cubicle_for_slot(agent.cubicle_slot);
             build_crt_monitor(mb, slot.crt_pos, Some(agent.state), time);
-            build_seated_agent(mb, &slot, agent, time);
+            render_worker(mb, &slot, agent, worker_sim.get(&agent.id), time);
         }
     }
 
-    // 2. Walkable Middle-Manager Player Avatar!
+    // 3. Walkable Middle-Manager Player Avatar!
     build_player_manager(mb, player);
 }
 
-/// Build all translucent floor decals (rendered AFTER opaque meshes with depth writes disabled):
-/// host pod floor accent borders, contact shadow discs, A* path breadcrumbs, walk target reticle,
-/// and non-overlapping selected-cubicle floor ring.
+fn render_worker(
+    mb: &mut MeshBuilder,
+    slot: &CubicleSlot,
+    agent: &AgentSession,
+    motion: Option<&WorkerMotionState>,
+    time: f32,
+) {
+    if let Some(m) = motion
+        && m.phase.is_away_from_desk()
+    {
+        build_standing_agent(mb, agent, m, time);
+    } else {
+        build_seated_agent(mb, slot, agent, time);
+        if motion.is_some_and(|m| m.has_desk_coffee) {
+            let mug_pos = desk_coffee_pos(slot);
+            build_coffee_mug(
+                mb,
+                Mat4::from_translation(mug_pos) * Mat4::from_rotation_y(-0.45),
+                [0.95, 0.93, 0.88, 1.0],
+                true,
+            );
+        }
+    }
+}
+
+/// Canonical spot on the front-right of a cubicle desk for a freshly fetched steaming mug.
+fn desk_coffee_pos(slot: &CubicleSlot) -> Vec3 {
+    Vec3::new(slot.desk_pos.x + 0.54, 0.76, slot.desk_pos.z + 0.20)
+}
+
+/// Build all translucent floor decals & rising coffee steam wisps (rendered AFTER opaque meshes
+/// with depth writes disabled): host pod floor accent borders, contact shadow discs, A* path
+/// breadcrumbs, walk target reticle, selection rings, and subtle coffee steam.
 #[allow(clippy::too_many_arguments)]
 pub fn build_decal_mesh(
     mb: &mut MeshBuilder,
     layout: &OfficeLayout,
     sessions: &[AgentSession],
+    worker_sim: &WorkerBreakSim,
     player: &PlayerState,
     selected_agent_id: Option<&str>,
     selected_host: Option<&str>,
@@ -872,36 +1050,22 @@ pub fn build_decal_mesh(
         build_host_pod_floor_border(mb, pod, is_selected_host, time);
     }
 
-    // 2. Soft contact shadow discs under seated agents & middle manager (y = 0.004).
-    for slot in &layout.cubicles {
-        if sessions.iter().any(|s| s.cubicle_slot == slot.slot_index) {
-            let c = slot.chair_pos;
-            mb.push_floor_quad(
-                c.x - 0.52,
-                c.x + 0.52,
-                c.z - 0.52,
-                c.z + 0.52,
-                0.004,
-                tiles::SHADOW_DISC,
-                WHITE,
-                0.0,
-            );
-        }
-    }
+    // 2. Soft contact shadow discs under agents (tracking live position when walking!) & manager.
     for agent in sessions {
-        if agent.cubicle_slot >= layout.cubicles.len() {
-            let c = layout.cubicle_for_slot(agent.cubicle_slot).chair_pos;
-            mb.push_floor_quad(
-                c.x - 0.52,
-                c.x + 0.52,
-                c.z - 0.52,
-                c.z + 0.52,
-                0.004,
-                tiles::SHADOW_DISC,
-                WHITE,
-                0.0,
-            );
-        }
+        let motion = worker_sim.get(&agent.id);
+        let away = motion.is_some_and(|m| m.phase.is_away_from_desk());
+        let pos = worker_sim.worker_world_pos(agent, layout);
+        let sr = if away { 0.40 } else { 0.52 };
+        mb.push_floor_quad(
+            pos.x - sr,
+            pos.x + sr,
+            pos.z - sr,
+            pos.z + sr,
+            0.004,
+            tiles::SHADOW_DISC,
+            WHITE,
+            0.0,
+        );
     }
     let p = player.pos;
     let sr = 0.42;
@@ -936,12 +1100,30 @@ pub fn build_decal_mesh(
         );
     }
 
-    // 5. Non-overlapping glowing selection perimeter ring around the selected cubicle (y = 0.010).
+    // 5. Non-overlapping glowing selection perimeter ring around the selected worker / cubicle.
     if let Some(sel_id) = selected_agent_id
         && let Some(agent) = sessions.iter().find(|s| s.id == sel_id)
     {
         let slot = layout.cubicle_for_slot(agent.cubicle_slot);
-        build_selection_ring(mb, slot.center, agent.state, time);
+        let motion = worker_sim.get(&agent.id);
+        if let Some(m) = motion
+            && m.phase.is_away_from_desk()
+        {
+            // Highlight worker's live feet position strongly + faint outline on home cubicle.
+            let ring_col = if m.hurrying_back {
+                match agent.state {
+                    AgentState::Working => [0.95, 0.78, 0.30, 0.92],
+                    AgentState::Blocked => [0.96, 0.30, 0.28, 0.94],
+                    AgentState::Idle => [0.88, 0.70, 0.44, 0.90],
+                }
+            } else {
+                [0.88, 0.70, 0.44, 0.92]
+            };
+            build_worker_selection_ring(mb, m.pos, ring_col, time);
+            build_selection_ring_alpha(mb, slot.center, agent.state, time, 0.36);
+        } else {
+            build_selection_ring(mb, slot.center, agent.state, time);
+        }
     } else if let Some(slot_idx) = selected_cubicle_slot
         && let Some(slot) = layout.cubicles.get(slot_idx)
     {
@@ -959,6 +1141,30 @@ pub fn build_decal_mesh(
             })
             .unwrap_or([0.49, 0.96, 0.66, 1.0]);
         build_vacant_selection_ring(mb, slot.center, accent, time);
+    }
+
+    // 6. Subtle rising coffee steam wisps from the coffee maker, carried mugs, and desk mugs.
+    let cm = layout.coffee_maker_pos;
+    if worker_sim.is_coffee_brewing() {
+        push_steam_plume(mb, Vec3::new(cm.x + 0.10, cm.y + 0.26, cm.z), time, 3, 0.85, 0.0);
+    } else {
+        push_steam_plume(mb, Vec3::new(cm.x + 0.10, cm.y + 0.24, cm.z), time, 1, 0.42, 0.5);
+    }
+
+    for agent in sessions {
+        let Some(m) = worker_sim.get(&agent.id) else {
+            continue;
+        };
+        let seed_off = (agent.appearance_seed as f32) * 0.43;
+        if m.phase.is_away_from_desk() && m.holding_coffee {
+            let mug_top = worker_held_mug_pos(m, agent.appearance_seed, time) + Vec3::new(0.0, 0.09, 0.0);
+            push_steam_plume(mb, mug_top, time, 2, 0.68, seed_off);
+        } else if m.phase.is_seated() && m.has_desk_coffee {
+            let slot = layout.cubicle_for_slot(agent.cubicle_slot);
+            let fade = (m.desk_coffee_remaining / 6.0).clamp(0.25, 1.0);
+            let mug_top = desk_coffee_pos(&slot) + Vec3::new(0.0, 0.10, 0.0);
+            push_steam_plume(mb, mug_top, time, 2, 0.55 * fade, seed_off);
+        }
     }
 }
 
@@ -1123,11 +1329,21 @@ fn build_crt_monitor(mb: &mut MeshBuilder, crt_base: Vec3, state: Option<AgentSt
 }
 
 fn build_selection_ring(mb: &mut MeshBuilder, center: Vec3, state: AgentState, time: f32) {
+    build_selection_ring_alpha(mb, center, state, time, 1.0);
+}
+
+fn build_selection_ring_alpha(
+    mb: &mut MeshBuilder,
+    center: Vec3,
+    state: AgentState,
+    time: f32,
+    alpha_scale: f32,
+) {
     let pulse = 0.75 + 0.25 * (time * 5.0).sin();
     let col = match state {
-        AgentState::Working => [0.95 * pulse, 0.78 * pulse, 0.30, 0.90],
-        AgentState::Blocked => [0.96 * pulse, 0.30, 0.28, 0.92],
-        AgentState::Idle => [0.32, 0.88 * pulse, 0.54 * pulse, 0.88],
+        AgentState::Working => [0.95 * pulse, 0.78 * pulse, 0.30, 0.90 * alpha_scale],
+        AgentState::Blocked => [0.96 * pulse, 0.30, 0.28, 0.92 * alpha_scale],
+        AgentState::Idle => [0.32, 0.88 * pulse, 0.54 * pulse, 0.88 * alpha_scale],
     };
     let y = 0.010;
     let x0 = center.x - 1.24;
@@ -1141,6 +1357,110 @@ fn build_selection_ring(mb: &mut MeshBuilder, center: Vec3, state: AgentState, t
     mb.push_floor_quad(x0, x1, z0, z0 + t, y, tiles::SOLID_WHITE, col, 1.0);
     mb.push_floor_quad(x0, x0 + t, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);
     mb.push_floor_quad(x1 - t, x1, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);
+}
+
+fn build_worker_selection_ring(mb: &mut MeshBuilder, pos: Vec3, base_col: [f32; 4], time: f32) {
+    let pulse = 0.78 + 0.22 * (time * 5.2).sin();
+    let col = [
+        (base_col[0] * pulse).min(1.0),
+        (base_col[1] * pulse).min(1.0),
+        (base_col[2] * pulse).min(1.0),
+        base_col[3],
+    ];
+    let r = 0.44 + 0.03 * (time * 5.2).sin();
+    let y = 0.011;
+    mb.push_floor_quad(
+        pos.x - r,
+        pos.x + r,
+        pos.z - r,
+        pos.z + r,
+        y,
+        tiles::WALK_RETICLE,
+        col,
+        1.0,
+    );
+}
+
+/// Render a small low-poly ceramic corporate coffee mug (base sits on local `y = 0`).
+fn build_coffee_mug(mb: &mut MeshBuilder, xform: Mat4, mug_color: [f32; 4], filled: bool) {
+    // Ceramic cylinder-like body
+    mb.push_box_xform(
+        xform * Mat4::from_translation(Vec3::new(0.0, 0.048, 0.0)),
+        Vec3::new(0.042, 0.048, 0.042),
+        tiles::SOLID_WHITE,
+        mug_color,
+        0.0,
+    );
+    // Ceramic handle on +X side
+    mb.push_box_xform(
+        xform * Mat4::from_translation(Vec3::new(0.052, 0.050, 0.0)),
+        Vec3::new(0.014, 0.026, 0.010),
+        tiles::SOLID_WHITE,
+        [mug_color[0] * 0.90, mug_color[1] * 0.90, mug_color[2] * 0.90, 1.0],
+        0.0,
+    );
+    // Dark coffee liquid surface inside the rim
+    if filled {
+        mb.push_box_xform(
+            xform * Mat4::from_translation(Vec3::new(0.0, 0.097, 0.0)),
+            Vec3::new(0.033, 0.004, 0.033),
+            tiles::SOLID_WHITE,
+            [0.22, 0.13, 0.08, 1.0],
+            0.0,
+        );
+    }
+}
+
+/// Emit subtle rising alpha-blended crossed steam quads visible from both iso and chase cameras.
+fn push_steam_plume(
+    mb: &mut MeshBuilder,
+    origin: Vec3,
+    time: f32,
+    count: usize,
+    strength: f32,
+    phase_offset: f32,
+) {
+    for i in 0..count {
+        let cycle = ((time * 0.55 + phase_offset + i as f32 / count.max(1) as f32).fract()).clamp(0.0, 1.0);
+        let rise = 0.05 + cycle * 0.36;
+        let drift_x = (time * 1.4 + phase_offset + i as f32 * 2.1).sin() * 0.042 * cycle;
+        let drift_z = (time * 1.1 + phase_offset + i as f32 * 1.7).cos() * 0.042 * cycle;
+        let size = 0.068 + cycle * 0.068;
+        let fade = (cycle * 3.2).min(1.0) * (1.0 - cycle).powf(0.80);
+        let alpha = (fade * strength * 0.78).clamp(0.0, 0.80);
+        if alpha < 0.04 {
+            continue;
+        }
+        let col = [0.96, 0.94, 0.90, alpha];
+        let c = origin + Vec3::new(drift_x, rise, drift_z);
+
+        // Two crossed double-sided vertical quads so steam never back-face culls from any yaw.
+        for &(ax, az) in &[(0.707f32, -0.707f32), (0.707, 0.707)] {
+            let right = Vec3::new(ax * size, 0.0, az * size);
+            let up = Vec3::new(0.0, size * 1.15, 0.0);
+            let n = Vec3::new(-az, 0.0, ax);
+            mb.push_quad(
+                c - right - up,
+                c + right - up,
+                c + right + up,
+                c - right + up,
+                n,
+                tiles::COFFEE_STEAM,
+                col,
+                1.0,
+            );
+            mb.push_quad(
+                c + right - up,
+                c - right - up,
+                c - right + up,
+                c + right + up,
+                -n,
+                tiles::COFFEE_STEAM,
+                col,
+                1.0,
+            );
+        }
+    }
 }
 
 fn build_vacant_selection_ring(mb: &mut MeshBuilder, center: Vec3, accent: [f32; 4], time: f32) {
@@ -1359,6 +1679,226 @@ fn build_seated_agent(mb: &mut MeshBuilder, slot: &CubicleSlot, agent: &AgentSes
             skin,
             0.0,
         );
+    }
+}
+
+/// Compute the world-space base position of a standing/walking worker's carried coffee mug
+/// so the opaque mug and translucent steam puffs stay aligned.
+fn worker_held_mug_pos(motion: &WorkerMotionState, appearance_seed: u32, time: f32) -> Vec3 {
+    let (_, _, _, r_arm_pitch, bob, torso_lean) =
+        standing_worker_pose(motion, appearance_seed, time);
+    let base = Mat4::from_translation(Vec3::new(motion.pos.x, bob, motion.pos.z))
+        * Mat4::from_rotation_y(motion.yaw);
+    let torso = base
+        * Mat4::from_translation(Vec3::new(0.0, 1.02, 0.0))
+        * Mat4::from_rotation_x(torso_lean);
+    let shoulder = torso
+        * Mat4::from_translation(Vec3::new(0.25, 0.18, 0.0))
+        * Mat4::from_rotation_x(r_arm_pitch);
+    let hand_world = shoulder.transform_point3(Vec3::new(0.0, -0.44, 0.05));
+    hand_world + Vec3::new(0.0, -0.02, 0.0)
+}
+
+/// Shared pose solver for standing/walking break-room workers:
+/// returns `(leg_swing, head_yaw, head_pitch, r_arm_pitch, bob, torso_lean)`.
+fn standing_worker_pose(
+    motion: &WorkerMotionState,
+    appearance_seed: u32,
+    time: f32,
+) -> (f32, f32, f32, f32, f32, f32) {
+    let phase = time + (appearance_seed as f32) * 0.37;
+    if motion.is_moving {
+        let swing = motion.walk_cycle.sin() * 0.52;
+        let bob = (motion.walk_cycle * 2.0).sin().abs() * 0.04;
+        let lean = if motion.hurrying_back { 0.12 } else { 0.03 };
+        let r_arm = if motion.holding_coffee {
+            -0.84 + (motion.walk_cycle * 2.0).sin() * 0.04
+        } else {
+            swing * 0.68
+        };
+        (swing, 0.0, 0.02, r_arm, bob, lean)
+    } else {
+        match motion.phase {
+            WorkerBreakPhase::BrewingCoffee => {
+                // Slight forward lean & arm extended holding mug under coffee spout
+                let pour_bob = (phase * 3.0).sin() * 0.02;
+                (0.0, 0.0, 0.15, -1.08 + pour_bob, 0.0, 0.07)
+            }
+            WorkerBreakPhase::DrinkingCoffee => {
+                // Slow deadpan periodic sip: lift mug smoothly toward mouth every few seconds
+                let sip_wave = ((phase * 1.15).sin() - 0.35).clamp(0.0, 0.65) / 0.65;
+                let sip_smooth = sip_wave * sip_wave * (3.0 - 2.0 * sip_wave);
+                let head_yaw = (phase * 0.65).sin() * 0.24 * (1.0 - sip_smooth);
+                let head_pitch = -0.10 * sip_smooth;
+                let r_arm = -0.88 - 0.58 * sip_smooth;
+                (0.0, head_yaw, head_pitch, r_arm, 0.0, 0.01)
+            }
+            WorkerBreakPhase::WaitingForCoffee => {
+                let look = (phase * 0.85).sin() * 0.26;
+                (0.0, look, 0.03, -0.10, 0.0, 0.0)
+            }
+            _ => (0.0, 0.0, 0.0, -0.10, 0.0, 0.0),
+        }
+    }
+}
+
+/// Render an articulated standing/walking AI worker away from their cubicle (coffee run / break room).
+fn build_standing_agent(
+    mb: &mut MeshBuilder,
+    agent: &AgentSession,
+    motion: &WorkerMotionState,
+    time: f32,
+) {
+    let (suit, base_tie, skin, hair) = suit_palette(agent.appearance_seed);
+    let is_swarm = agent.is_swarm();
+    let tie = if is_swarm {
+        [0.64, 0.44, 0.96, 1.0]
+    } else {
+        base_tie
+    };
+    let pants = [suit[0] * 0.85, suit[1] * 0.85, suit[2] * 0.85, 1.0];
+    let phase = time + (agent.appearance_seed as f32) * 0.37;
+    let breathe = (phase * 2.1).sin() * 0.007;
+
+    let (swing, head_yaw, head_pitch, r_arm_pitch, bob, torso_lean) =
+        standing_worker_pose(motion, agent.appearance_seed, time);
+    let l_arm_pitch = if motion.is_moving {
+        -swing * 0.68
+    } else if motion.phase == WorkerBreakPhase::BrewingCoffee {
+        -0.22
+    } else {
+        -0.08
+    };
+
+    let base = Mat4::from_translation(Vec3::new(motion.pos.x, bob, motion.pos.z))
+        * Mat4::from_rotation_y(motion.yaw);
+
+    // Legs & shoes (shoe bottom at rest: 0.72 - 0.655 - 0.055 = 0.010 >= 0.008)
+    for (side, leg_ang) in [(-0.10f32, swing), (0.10f32, -swing)] {
+        let hip = base
+            * Mat4::from_translation(Vec3::new(side, 0.72, 0.0))
+            * Mat4::from_rotation_x(leg_ang);
+        mb.push_box_xform(
+            hip * Mat4::from_translation(Vec3::new(0.0, -0.33, 0.0)),
+            Vec3::new(0.072, 0.33, 0.080),
+            tiles::SUIT_FABRIC,
+            pants,
+            0.0,
+        );
+        mb.push_box_xform(
+            hip * Mat4::from_translation(Vec3::new(0.0, -0.655, 0.038)),
+            Vec3::new(0.075, 0.055, 0.125),
+            tiles::SOLID_WHITE,
+            [0.14, 0.13, 0.13, 1.0],
+            0.0,
+        );
+    }
+
+    // Suit jacket torso
+    let torso = base
+        * Mat4::from_translation(Vec3::new(0.0, 1.02 + breathe, 0.0))
+        * Mat4::from_rotation_x(torso_lean);
+    mb.push_box_xform(
+        torso,
+        Vec3::new(0.21, 0.28, 0.12),
+        tiles::SUIT_FABRIC,
+        suit,
+        0.0,
+    );
+    // White shirt V + tie
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.0, 0.06, 0.122)),
+        Vec3::new(0.064, 0.15, 0.012),
+        tiles::SOLID_WHITE,
+        [0.94, 0.95, 0.93, 1.0],
+        0.0,
+    );
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.0, 0.02, 0.130)),
+        Vec3::new(0.024, 0.17, 0.01),
+        tiles::SOLID_WHITE,
+        tie,
+        0.0,
+    );
+    // Corporate ID badge (+ violet lanyard for swarm workers)
+    let (badge_col, badge_emissive) = if is_swarm {
+        ([0.78, 0.64, 1.0, 1.0], 0.35)
+    } else {
+        ([0.92, 0.94, 0.90, 1.0], 0.0)
+    };
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.09, 0.04, 0.130)),
+        Vec3::new(0.032, 0.045, 0.008),
+        tiles::SOLID_WHITE,
+        badge_col,
+        badge_emissive,
+    );
+    if is_swarm {
+        let lanyard_col = [0.64, 0.44, 0.96, 1.0];
+        mb.push_box_xform(
+            torso * Mat4::from_translation(Vec3::new(0.0, 0.282, -0.052)),
+            Vec3::new(0.112, 0.014, 0.066),
+            tiles::SOLID_WHITE,
+            lanyard_col,
+            0.25,
+        );
+        mb.push_box_xform(
+            torso * Mat4::from_translation(Vec3::new(0.09, 0.155, 0.128)),
+            Vec3::new(0.012, 0.120, 0.007),
+            tiles::SOLID_WHITE,
+            lanyard_col,
+            0.25,
+        );
+    }
+
+    // Head + hair cap
+    let head = torso
+        * Mat4::from_translation(Vec3::new(0.0, 0.42, 0.0))
+        * Mat4::from_rotation_y(head_yaw)
+        * Mat4::from_rotation_x(head_pitch);
+    mb.push_box_xform(
+        head,
+        Vec3::new(0.125, 0.138, 0.125),
+        tiles::SOLID_WHITE,
+        skin,
+        0.0,
+    );
+    mb.push_box_xform(
+        head * Mat4::from_translation(Vec3::new(0.0, 0.09, -0.015)),
+        Vec3::new(0.132, 0.065, 0.135),
+        tiles::SOLID_WHITE,
+        hair,
+        0.0,
+    );
+
+    // Left & right articulated arms
+    for (side, arm_ang) in [(-1.0f32, l_arm_pitch), (1.0f32, r_arm_pitch)] {
+        let shoulder = torso
+            * Mat4::from_translation(Vec3::new(side * 0.25, 0.18, 0.0))
+            * Mat4::from_rotation_x(arm_ang);
+        mb.push_box_xform(
+            shoulder * Mat4::from_translation(Vec3::new(0.0, -0.20, 0.0)),
+            Vec3::new(0.064, 0.22, 0.068),
+            tiles::SUIT_FABRIC,
+            suit,
+            0.0,
+        );
+        mb.push_box_xform(
+            shoulder * Mat4::from_translation(Vec3::new(0.0, -0.43, 0.0)),
+            Vec3::new(0.052, 0.052, 0.055),
+            tiles::SOLID_WHITE,
+            skin,
+            0.0,
+        );
+    }
+
+    // Upright ceramic coffee mug held in right hand while brewing, sipping, or carrying back!
+    let show_mug = motion.holding_coffee || motion.phase == WorkerBreakPhase::BrewingCoffee;
+    if show_mug {
+        let mug_pos = worker_held_mug_pos(motion, agent.appearance_seed, time);
+        let filled = motion.holding_coffee || motion.phase_progress > 0.35;
+        let mug_xform = Mat4::from_translation(mug_pos) * Mat4::from_rotation_y(motion.yaw);
+        build_coffee_mug(mb, mug_xform, [0.95, 0.93, 0.88, 1.0], filled);
     }
 }
 
