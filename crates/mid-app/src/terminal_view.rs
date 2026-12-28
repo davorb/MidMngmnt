@@ -262,7 +262,7 @@ pub fn copy_to_clipboard(text: &str, primary: bool) -> bool {
     let text = text.to_string();
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     std::thread::spawn(move || {
-        let candidates: Vec<(&str, &[&str])> = if primary {
+        let mut candidates: Vec<(&str, &[&str])> = if primary {
             if is_wayland {
                 vec![
                     ("wl-copy", &["--primary"]),
@@ -289,6 +289,9 @@ pub fn copy_to_clipboard(text: &str, primary: bool) -> bool {
                 ("wl-copy", &[]),
             ]
         };
+        if cfg!(target_os = "macos") && !primary {
+            candidates.insert(0, ("pbcopy", &[]));
+        }
 
         for (bin, args) in candidates {
             if let Ok(mut child) = Command::new(bin)
@@ -312,30 +315,85 @@ pub fn copy_to_clipboard(text: &str, primary: bool) -> bool {
     true
 }
 
-/// Read text from the system clipboard (or Linux PRIMARY selection with clipboard fallback).
+/// Read plain UTF-8 text from the system clipboard (or Linux PRIMARY selection with clipboard
+/// fallback). Requests explicit text MIME types on Wayland/X11 so binary clipboard entries
+/// (such as copied screenshots) are never pasted as raw bytes into text inputs.
 pub fn paste_from_clipboard(primary: bool) -> Option<String> {
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    if cfg!(target_os = "macos") && !primary {
+        candidates.push(("pbpaste", &[]));
+    }
     if primary {
         if is_wayland {
-            candidates.push(("wl-paste", &["--primary", "--no-newline"]));
-            candidates.push(("wl-paste", &["--no-newline"]));
+            candidates.push((
+                "wl-paste",
+                &["--primary", "--no-newline", "--type", "text/plain;charset=utf-8"],
+            ));
+            candidates.push((
+                "wl-paste",
+                &["--primary", "--no-newline", "--type", "text/plain"],
+            ));
+            candidates.push((
+                "wl-paste",
+                &["--primary", "--no-newline", "--type", "UTF8_STRING"],
+            ));
+            candidates.push((
+                "wl-paste",
+                &["--no-newline", "--type", "text/plain;charset=utf-8"],
+            ));
+            candidates.push(("wl-paste", &["--no-newline", "--type", "text/plain"]));
+            candidates.push(("wl-paste", &["--no-newline", "--type", "UTF8_STRING"]));
+            candidates.push(("xclip", &["-selection", "primary", "-o", "-t", "UTF8_STRING"]));
             candidates.push(("xclip", &["-selection", "primary", "-o"]));
+            candidates.push((
+                "xclip",
+                &["-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
+            ));
             candidates.push(("xclip", &["-selection", "clipboard", "-o"]));
         } else {
+            candidates.push(("xclip", &["-selection", "primary", "-o", "-t", "UTF8_STRING"]));
             candidates.push(("xclip", &["-selection", "primary", "-o"]));
             candidates.push(("xsel", &["--primary", "--output"]));
+            candidates.push((
+                "xclip",
+                &["-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
+            ));
             candidates.push(("xclip", &["-selection", "clipboard", "-o"]));
-            candidates.push(("wl-paste", &["--primary", "--no-newline"]));
+            candidates.push((
+                "wl-paste",
+                &["--primary", "--no-newline", "--type", "text/plain;charset=utf-8"],
+            ));
+            candidates.push((
+                "wl-paste",
+                &["--primary", "--no-newline", "--type", "text/plain"],
+            ));
         }
     } else if is_wayland {
-        candidates.push(("wl-paste", &["--no-newline"]));
+        candidates.push((
+            "wl-paste",
+            &["--no-newline", "--type", "text/plain;charset=utf-8"],
+        ));
+        candidates.push(("wl-paste", &["--no-newline", "--type", "text/plain"]));
+        candidates.push(("wl-paste", &["--no-newline", "--type", "UTF8_STRING"]));
+        candidates.push((
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
+        ));
         candidates.push(("xclip", &["-selection", "clipboard", "-o"]));
         candidates.push(("xsel", &["--clipboard", "--output"]));
     } else {
+        candidates.push((
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
+        ));
         candidates.push(("xclip", &["-selection", "clipboard", "-o"]));
         candidates.push(("xsel", &["--clipboard", "--output"]));
-        candidates.push(("wl-paste", &["--no-newline"]));
+        candidates.push((
+            "wl-paste",
+            &["--no-newline", "--type", "text/plain;charset=utf-8"],
+        ));
+        candidates.push(("wl-paste", &["--no-newline", "--type", "text/plain"]));
     }
 
     for (bin, args) in candidates {

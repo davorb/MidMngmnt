@@ -726,6 +726,13 @@ fn harness_presets_and_herdr_structured_params() {
         blocked_kind: None,
         blocked_at: None,
         sort_order: 0,
+        review_stage: mid_kanban::ReviewStage::None,
+        reviewer_session_id: None,
+        pre_review_rounds: 0,
+        pre_review_summary: None,
+        pending_review_summary: None,
+        pending_review_diff_ref: None,
+        verification_commands: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -1739,10 +1746,21 @@ fn approve_merges_card_branch_into_base_branch_and_guards_dirty_and_conflicts() 
     svc.claim_card(&c1.id, "w1", &ActorKind::agent("w1")).unwrap();
     let wt1 = svc.prepare_workdir(&c1.id, &ActorKind::agent("w1")).unwrap();
 
-    // Uncommitted change in worktree blocks approval and leaves card in IN_REVIEW.
+    // Uncommitted change in worktree is bounced at submit_review by the clean-worktree gate.
     std::fs::write(wt1.join("feature_a.txt"), "hello from card 1\n").unwrap();
+    let review_dirty_err = svc
+        .submit_review(&c1.id, &ActorKind::agent("w1"), "Added feature_a", None)
+        .unwrap_err();
+    assert!(matches!(review_dirty_err, KanbanError::VerificationFailed { .. }));
+    assert_eq!(svc.get_card(&c1.id).unwrap().status, CardStatus::InProgress);
+
+    // Commit in worktree, submit for review cleanly, then dirty worktree post-review to verify
+    // approve's own dirty-worktree guard too.
+    run_git_ok(&wt1, &["add", "feature_a.txt"]);
+    run_git_ok(&wt1, &["commit", "-m", "Add feature_a.txt"]);
     svc.submit_review(&c1.id, &ActorKind::agent("w1"), "Added feature_a", None)
         .unwrap();
+    std::fs::write(wt1.join("untracked_after_review.txt"), "dirty\n").unwrap();
     let dirty_err = svc
         .approve(&c1.id, &ActorKind::human("davor"), None)
         .unwrap_err();
@@ -1750,9 +1768,8 @@ fn approve_merges_card_branch_into_base_branch_and_guards_dirty_and_conflicts() 
     assert_eq!(svc.get_card(&c1.id).unwrap().status, CardStatus::InReview);
     assert!(!repo.join("feature_a.txt").exists());
 
-    // Commit in worktree, then approve -> fast-forwards main and marks DONE.
-    run_git_ok(&wt1, &["add", "feature_a.txt"]);
-    run_git_ok(&wt1, &["commit", "-m", "Add feature_a.txt"]);
+    // Remove the post-review stray file, then approve -> fast-forwards main and marks DONE.
+    std::fs::remove_file(wt1.join("untracked_after_review.txt")).unwrap();
     let done1 = svc
         .approve(&c1.id, &ActorKind::human("davor"), Some("LGTM"))
         .unwrap();
@@ -3119,82 +3136,640 @@ fn reorder_card_changes_priority_order_and_claim_next_picks_top() {
 }
 
 #[test]
-fn migration_v4_backfills_sort_order_for_existing_v3_database() {
-    let tmp = TempDir::new("migration-v4");
+fn verification_gate_bounces_dirty_worktree_and_failing_commands_with_stderr_before_review() {
+    let tmp = TempDir::new("verify-gate");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+
+    // Configure board verification commands: a passing check + a check asserting "PASS_TOKEN" in check.txt.
+    let vcfg = mid_kanban::VerificationConfig {
+        require_clean_worktree: true,
+        commands: vec![
+            mid_kanban::VerificationCommand::new("echo-ok", "echo build-ok"),
+            mid_kanban::VerificationCommand::new(
+                "unit-check",
+                "grep -q PASS_TOKEN check.txt || (echo 'ERROR: PASS_TOKEN missing from check.txt' >&2; exit 1)",
+            ),
+        ],
+        pre_review: mid_kanban::PreReviewConfig::default(),
+    };
+    let saved = svc.set_verification_config(&vcfg).unwrap();
+    assert_eq!(saved.commands.len(), 2);
+
+    let card = svc
+        .create_card(
+            NewCardRequest::new("Verified Feature", "Must pass gate", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&card.id, "w-ver", &ActorKind::agent("w-ver"))
+        .unwrap();
+    let wt = svc
+        .prepare_workdir(&card.id, &ActorKind::agent("w-ver"))
+        .unwrap();
+
+    // 1. Dirty worktree bounces before running shell commands or entering IN_REVIEW.
+    std::fs::write(wt.join("check.txt"), "BROKEN\n").unwrap();
+    let dirty_err = svc
+        .submit_review(&card.id, &ActorKind::agent("w-ver"), "Trying dirty", None)
+        .unwrap_err();
+    match dirty_err {
+        KanbanError::VerificationFailed { ref report, .. } => {
+            assert!(!report.passed);
+            assert_eq!(report.steps.len(), 1);
+            assert_eq!(report.steps[0].name, "clean-worktree");
+            assert!(report.steps[0].stderr.contains("check.txt"));
+        }
+        other => panic!("expected VerificationFailed on dirty worktree, got {other}"),
+    }
+    assert_eq!(svc.get_card(&card.id).unwrap().status, CardStatus::InProgress);
+
+    // 2. Commit failing code -> clean-worktree passes, echo-ok passes, unit-check fails with stderr!
+    run_git_ok(&wt, &["add", "check.txt"]);
+    run_git_ok(&wt, &["commit", "-m", "Add broken check.txt"]);
+    let fail_err = svc
+        .submit_review(&card.id, &ActorKind::agent("w-ver"), "Trying failing code", None)
+        .unwrap_err();
+    let err_display = fail_err.to_string();
+    assert!(err_display.contains("PASS_TOKEN missing from check.txt"));
+    match fail_err {
+        KanbanError::VerificationFailed { ref report, .. } => {
+            assert!(!report.passed);
+            assert_eq!(report.steps.len(), 3);
+            assert!(report.steps[0].passed); // clean-worktree
+            assert!(report.steps[1].passed); // echo-ok
+            assert!(!report.steps[2].passed); // unit-check
+            assert_eq!(report.steps[2].exit_code, Some(1));
+            assert!(report.steps[2].stderr.contains("PASS_TOKEN missing"));
+        }
+        other => panic!("expected VerificationFailed on failing check, got {other}"),
+    }
+    assert_eq!(svc.get_card(&card.id).unwrap().status, CardStatus::InProgress);
+    let evs_after_fail = svc.list_card_events(&card.id).unwrap();
+    assert!(evs_after_fail.iter().any(|e| e.event_type == "verification_failed"));
+
+    // 3. Fix check.txt, commit, re-submit -> passes gate and transitions to IN_REVIEW!
+    std::fs::write(wt.join("check.txt"), "PASS_TOKEN\n").unwrap();
+    run_git_ok(&wt, &["add", "check.txt"]);
+    run_git_ok(&wt, &["commit", "-m", "Fix check.txt with PASS_TOKEN"]);
+    let reviewed = svc
+        .submit_review(&card.id, &ActorKind::agent("w-ver"), "All green now", None)
+        .unwrap();
+    assert_eq!(reviewed.status, CardStatus::InReview);
+    assert_eq!(reviewed.review_stage, mid_kanban::ReviewStage::ReadyForHuman);
+    let evs = svc.list_card_events(&card.id).unwrap();
+    assert!(evs.iter().any(|e| e.event_type == "verification_passed"));
+    assert!(evs.iter().any(|e| e.event_type == "submitted_for_review"));
+}
+
+#[test]
+fn verification_config_layering_repo_file_per_card_override_and_timeout() {
+    let tmp = TempDir::new("verify-layering");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+
+    // 1. Repo-local `.mid-factory.json` overrides board commands.
+    std::fs::write(
+        repo.join(mid_kanban::REPO_FACTORY_CONFIG_FILE),
+        r#"{"require_clean_worktree": true, "commands": [{"name": "repo-lint", "command": "test -f ok.flag || (echo 'repo-lint failed' >&2; exit 2)", "timeout_secs": 30}]}"#,
+    )
+    .unwrap();
+    run_git_ok(&repo, &["add", mid_kanban::REPO_FACTORY_CONFIG_FILE]);
+    run_git_ok(&repo, &["commit", "-m", "Add .mid-factory.json"]);
+
+    let c1 = svc
+        .create_card(
+            NewCardRequest::new("Repo Config Card", "Uses .mid-factory.json", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&c1.id, "w1", &ActorKind::agent("w1")).unwrap();
+    let wt1 = svc.prepare_workdir(&c1.id, &ActorKind::agent("w1")).unwrap();
+    let err = svc
+        .submit_review(&c1.id, &ActorKind::agent("w1"), "Submit without flag", None)
+        .unwrap_err();
+    assert!(err.to_string().contains("repo-lint failed"));
+
+    std::fs::write(wt1.join("ok.flag"), "1\n").unwrap();
+    run_git_ok(&wt1, &["add", "ok.flag"]);
+    run_git_ok(&wt1, &["commit", "-m", "Add ok.flag"]);
+    assert_eq!(
+        svc.submit_review(&c1.id, &ActorKind::agent("w1"), "With flag", None)
+            .unwrap()
+            .status,
+        CardStatus::InReview
+    );
+
+    // 2. Per-card verification command overrides `.mid-factory.json` and enforces timeouts.
+    let mut req2 = NewCardRequest::new("Timeout Card", "Times out fast", repo.to_string_lossy());
+    req2.verification_commands = Some(vec![
+        mid_kanban::VerificationCommand::new("slow-cmd", "sleep 5").with_timeout(1),
+    ]);
+    let c2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
+    svc.claim_card(&c2.id, "w2", &ActorKind::agent("w2")).unwrap();
+    let _wt2 = svc.prepare_workdir(&c2.id, &ActorKind::agent("w2")).unwrap();
+    let timeout_err = svc
+        .submit_review(&c2.id, &ActorKind::agent("w2"), "Slow check", None)
+        .unwrap_err();
+    match timeout_err {
+        KanbanError::VerificationFailed { ref report, .. } => {
+            let failed = report.failed_step().expect("failed timeout step");
+            assert_eq!(failed.name, "slow-cmd");
+            assert!(failed.timed_out);
+            assert!(failed.stderr.contains("timed out"));
+        }
+        other => panic!("expected VerificationFailed timeout, got {other}"),
+    }
+    assert_eq!(svc.get_card(&c2.id).unwrap().status, CardStatus::InProgress);
+}
+
+#[test]
+fn review_preview_captures_commits_diff_stats_merge_readiness_and_conflicts() {
+    let tmp = TempDir::new("review-preview");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+
+    let card = svc
+        .create_card(
+            NewCardRequest::new("Diff Preview Card", "Add two commits", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&card.id, "w1", &ActorKind::agent("w1")).unwrap();
+    let wt = svc.prepare_workdir(&card.id, &ActorKind::agent("w1")).unwrap();
+
+    // Commit 1: add new file
+    std::fs::write(wt.join("feature.rs"), "pub fn answer() -> u32 {\n    42\n}\n").unwrap();
+    run_git_ok(&wt, &["add", "feature.rs"]);
+    run_git_ok(&wt, &["commit", "-m", "Add feature.rs"]);
+    let sha1 = run_git_ok(&wt, &["rev-parse", "HEAD"]);
+
+    // Commit 2: modify README.md
+    std::fs::write(wt.join("README.md"), "# Test Repo\n\nUpdated by agent.\n").unwrap();
+    run_git_ok(&wt, &["add", "README.md"]);
+    run_git_ok(&wt, &["commit", "-m", "Update README.md"]);
+
+    svc.submit_review(&card.id, &ActorKind::agent("w1"), "Implemented answer()", Some("pr#7"))
+        .unwrap();
+
+    // Full branch preview -> FastForward, 2 commits, 2 files, unified diff hunks, submission summary + verification report.
+    let preview = svc.review_preview(&card.id, None).unwrap();
+    assert_eq!(preview.merge_readiness, mid_kanban::MergeReadiness::FastForward);
+    assert_eq!(preview.ahead_count, 2);
+    assert_eq!(preview.behind_count, 0);
+    assert!(!preview.is_dirty);
+    assert_eq!(preview.commits.len(), 2);
+    assert_eq!(preview.commits[0].subject, "Update README.md");
+    assert_eq!(preview.commits[1].subject, "Add feature.rs");
+    assert_eq!(preview.files.len(), 2);
+    assert!(preview.total_additions >= 5);
+    assert!(preview.diff_files.iter().any(|d| d.path == "feature.rs"
+        && d.lines.iter().any(|l| l.contains("+pub fn answer()"))));
+    assert_eq!(preview.latest_submission_summary.as_deref(), Some("Implemented answer()"));
+    assert_eq!(preview.latest_diff_ref.as_deref(), Some("pr#7"));
+    assert!(preview.latest_verification.as_ref().is_some_and(|r| r.passed));
+
+    // Single-commit preview filters to commit 1 only.
+    let single = svc.review_preview(&card.id, Some(&sha1)).unwrap();
+    assert_eq!(single.selected_commit.as_deref(), Some(sha1.as_str()));
+    assert_eq!(single.files.len(), 1);
+    assert_eq!(single.files[0].path, "feature.rs");
+
+    // Advance main with non-conflicting file -> CleanMerge & behind_count == 1.
+    std::fs::write(repo.join("other.txt"), "main work\n").unwrap();
+    run_git_ok(&repo, &["add", "other.txt"]);
+    run_git_ok(&repo, &["commit", "-m", "Non-conflicting main commit"]);
+    let clean_preview = svc.review_preview(&card.id, None).unwrap();
+    assert_eq!(clean_preview.behind_count, 1);
+    assert_eq!(clean_preview.merge_readiness, mid_kanban::MergeReadiness::CleanMerge);
+
+    // Advance main with conflicting README.md edit -> Conflict predicted non-destructively!
+    std::fs::write(repo.join("README.md"), "# Conflicting Main Header\n").unwrap();
+    run_git_ok(&repo, &["add", "README.md"]);
+    run_git_ok(&repo, &["commit", "-m", "Conflicting main README"]);
+    let conflict_preview = svc.review_preview(&card.id, None).unwrap();
+    assert_eq!(conflict_preview.behind_count, 2);
+    match &conflict_preview.merge_readiness {
+        mid_kanban::MergeReadiness::Conflict { files, .. } => {
+            assert!(
+                files.iter().any(|f| f.contains("README.md")),
+                "expected README.md in conflict list, got {files:?}"
+            );
+        }
+        other => panic!("expected MergeReadiness::Conflict, got {other:?}"),
+    }
+    // Repo must remain completely clean after dry-run conflict prediction.
+    assert!(run_git_ok(&repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn pre_human_reviewer_stage_dispatches_bounces_passes_escalates_and_recovers_crash() {
+    let tmp = TempDir::new("pre-review-stage");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    // Enable verification command + optional pre-human QA/breaker stage (max 2 rounds).
+    let vcfg = mid_kanban::VerificationConfig {
+        require_clean_worktree: true,
+        commands: vec![mid_kanban::VerificationCommand::new("ok", "true")],
+        pre_review: mid_kanban::PreReviewConfig {
+            enabled: true,
+            harness: Some("mock".to_string()),
+            role: "qa-breaker".to_string(),
+            instructions: "Check for edge cases and missing tests.".to_string(),
+            max_rounds: 2,
+        },
+    };
+    svc.set_verification_config(&vcfg).unwrap();
+
+    // --- Card 1: Reject Round 1 -> Bounce to live primary agent -> Pass Round 2 ---
+    let mut req1 = NewCardRequest::new("Pre-Review Pass Flow", "Implement parser", repo.to_string_lossy());
+    req1.harness = Some("mock".into());
+    let c1 = svc.create_card(req1, &ActorKind::human("davor")).unwrap();
+    let d1 = dispatcher.dispatch_card(&c1.id, "worker-1").unwrap();
+    let primary_sid = d1.session.herdr_session_id.clone().unwrap();
+
+    std::fs::write(d1.workdir.join("parser.rs"), "pub fn parse() {}\n").unwrap();
+    run_git_ok(&d1.workdir, &["add", "parser.rs"]);
+    run_git_ok(&d1.workdir, &["commit", "-m", "Initial parser"]);
+
+    // Submit review -> passes verification -> launches QA/breaker reviewer (stays IN_PROGRESS!).
+    let sub1 = dispatcher
+        .submit_review(&c1.id, &ActorKind::agent("worker-1"), "Parser ready", None)
+        .unwrap();
+    assert!(sub1.pre_review_dispatched);
+    assert_eq!(sub1.card.status, CardStatus::InProgress);
+    assert_eq!(sub1.card.review_stage, mid_kanban::ReviewStage::AutoReviewing);
+    // Primary session MUST be preserved separately from reviewer session!
+    assert_eq!(sub1.card.herdr_session_id.as_deref(), Some(primary_sid.as_str()));
+    let qa_sid_1 = sub1.card.reviewer_session_id.clone().expect("reviewer session set");
+    assert_ne!(qa_sid_1, primary_sid);
+
+    // Verify reviewer prompt file contains spec, diff summary, custom instructions, and verdict commands.
+    let qa_prompt_path = svc.config().prompts_dir().join(format!("{}-qa-r1.md", c1.id));
+    let qa_prompt = std::fs::read_to_string(&qa_prompt_path).unwrap();
+    assert!(qa_prompt.contains("qa-breaker"));
+    assert!(qa_prompt.contains("Check for edge cases and missing tests."));
+    assert!(qa_prompt.contains("pre-review-pass"));
+    assert!(qa_prompt.contains("pre-review-reject"));
+    assert!(qa_prompt.contains("parser.rs"));
+
+    // Round 1: QA rejects with findings -> reviewer session terminated, findings bounced to live primary session!
+    let bounce1 = dispatcher
+        .pre_review_reject_and_bounce(
+            &c1.id,
+            &ActorKind::agent("qa-breaker"),
+            "Missing empty-input handling in parser.rs",
+            "worker-1",
+        )
+        .unwrap();
+    assert!(!bounce1.escalated_to_human);
+    assert_eq!(bounce1.card.status, CardStatus::InProgress);
+    assert_eq!(bounce1.card.review_stage, mid_kanban::ReviewStage::AutoRejected);
+    assert_eq!(bounce1.card.pre_review_rounds, 1);
+    assert!(bounce1.card.reviewer_session_id.is_none());
+    assert!(matches!(
+        launcher.session_state(&qa_sid_1).unwrap(),
+        SessionState::Exited { .. }
+    ));
+    let bounced_disp = bounce1.bounced_dispatch.expect("bounced to primary agent");
+    assert!(bounced_disp.resumed);
+    assert_eq!(
+        bounced_disp.resume_strategy.as_deref(),
+        Some("live_console_followup")
+    );
+    let followups = launcher.followups();
+    assert!(
+        followups
+            .iter()
+            .any(|(sid, msg)| sid == &primary_sid && msg.contains("Missing empty-input handling"))
+    );
+
+    // Primary agent fixes & re-submits -> Round 2 QA launches -> QA passes -> escalates to IN_REVIEW!
+    std::fs::write(d1.workdir.join("parser.rs"), "pub fn parse(s: &str) -> bool { !s.is_empty() }\n").unwrap();
+    run_git_ok(&d1.workdir, &["add", "parser.rs"]);
+    run_git_ok(&d1.workdir, &["commit", "-m", "Handle empty input"]);
+
+    let sub2 = dispatcher
+        .submit_review(&c1.id, &ActorKind::agent("worker-1"), "Fixed empty input", None)
+        .unwrap();
+    assert!(sub2.pre_review_dispatched);
+    let qa_sid_2 = sub2.card.reviewer_session_id.clone().unwrap();
+
+    let passed_card = dispatcher
+        .pre_review_pass(
+            &c1.id,
+            &ActorKind::agent("qa-breaker"),
+            "Verified edge cases; safe for human review",
+        )
+        .unwrap();
+    assert_eq!(passed_card.status, CardStatus::InReview);
+    assert_eq!(passed_card.review_stage, mid_kanban::ReviewStage::ReadyForHuman);
+    assert_eq!(
+        passed_card.pre_review_summary.as_deref(),
+        Some("Verified edge cases; safe for human review")
+    );
+    assert!(passed_card.reviewer_session_id.is_none());
+    assert!(matches!(
+        launcher.session_state(&qa_sid_2).unwrap(),
+        SessionState::Exited { .. }
+    ));
+    // Primary session is still live until human approves!
+    assert_eq!(launcher.session_state(&primary_sid).unwrap(), SessionState::Running);
+
+    // --- Card 2: Max QA bounce rounds escalates to IN_REVIEW with needs_human_attention ---
+    let mut req2 = NewCardRequest::new("Max Rounds Escalation", "Spec", repo.to_string_lossy());
+    req2.harness = Some("mock".into());
+    let c2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
+    let _d2 = dispatcher.dispatch_card(&c2.id, "worker-2").unwrap();
+    dispatcher
+        .submit_review(&c2.id, &ActorKind::agent("worker-2"), "Try 1", None)
+        .unwrap();
+    let r1 = dispatcher
+        .pre_review_reject_and_bounce(&c2.id, &ActorKind::agent("qa-breaker"), "Issue 1", "worker-2")
+        .unwrap();
+    assert!(!r1.escalated_to_human);
+    dispatcher
+        .submit_review(&c2.id, &ActorKind::agent("worker-2"), "Try 2", None)
+        .unwrap();
+    let r2 = dispatcher
+        .pre_review_reject_and_bounce(&c2.id, &ActorKind::agent("qa-breaker"), "Still broken", "worker-2")
+        .unwrap();
+    assert!(r2.escalated_to_human);
+    assert_eq!(r2.card.status, CardStatus::InReview);
+    assert!(r2.card.needs_human_attention);
+    assert_eq!(r2.card.pre_review_rounds, 2);
+
+    // --- Card 3: QA crash without verdict escalates cleanly during reconcile ---
+    let mut req3 = NewCardRequest::new("QA Crash Card", "Spec", repo.to_string_lossy());
+    req3.harness = Some("mock".into());
+    let c3 = svc.create_card(req3, &ActorKind::human("davor")).unwrap();
+    let _d3 = dispatcher.dispatch_card(&c3.id, "worker-3").unwrap();
+    let sub3 = dispatcher
+        .submit_review(&c3.id, &ActorKind::agent("worker-3"), "Ready", None)
+        .unwrap();
+    let qa_sid_3 = sub3.card.reviewer_session_id.clone().unwrap();
+    launcher.set_state(&qa_sid_3, SessionState::Exited { code: Some(137) });
+
+    dispatcher.reconcile_active_sessions().unwrap();
+    let after_crash = svc.get_card(&c3.id).unwrap();
+    assert_eq!(after_crash.status, CardStatus::InReview);
+    assert!(after_crash.needs_human_attention);
+    assert!(after_crash.reviewer_session_id.is_none());
+    assert!(
+        after_crash
+            .pre_review_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("137"))
+    );
+}
+
+#[test]
+fn cli_verify_config_preview_and_pre_review_commands_end_to_end() {
+    let tmp = TempDir::new("cli-gates");
+    let state_s = tmp.path().join("state").to_string_lossy().to_string();
+    let repo = init_temp_git_repo(tmp.path());
+    let repo_s = repo.to_string_lossy().to_string();
+
+    // 1. Configure verification command + pre-review via CLI.
+    let cfg_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "gate-cli",
+        "--direct",
+        "board",
+        "verify-config",
+        "--clean-worktree",
+        "on",
+        "--add-cmd",
+        "unit=test -f verified.txt || (echo 'missing verified.txt' >&2; exit 1)",
+        "--pre-review",
+        "on",
+        "--reviewer-harness",
+        "mock",
+        "--reviewer-role",
+        "breaker",
+        "--max-rounds",
+        "2",
+        "--json",
+    ])
+    .unwrap();
+    let vcfg: mid_kanban::VerificationConfig = serde_json::from_str(&cfg_json).unwrap();
+    assert!(vcfg.require_clean_worktree);
+    assert_eq!(vcfg.commands.len(), 1);
+    assert_eq!(vcfg.commands[0].name, "unit");
+    assert!(vcfg.pre_review.enabled);
+    assert_eq!(vcfg.pre_review.role, "breaker");
+
+    // 2. Create, dispatch, and attempt review before creating verified.txt -> CLI bounces with stderr!
+    let created_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "gate-cli",
+        "--direct",
+        "board",
+        "create",
+        "--title",
+        "CLI Gate Card",
+        "--spec",
+        "Create verified.txt",
+        "--repo",
+        &repo_s,
+        "--harness",
+        "mock",
+        "--json",
+    ])
+    .unwrap();
+    let card: mid_kanban::Card = serde_json::from_str(&created_json).unwrap();
+
+    run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "gate-cli",
+        "--direct",
+        "board",
+        "dispatch",
+        &card.id,
+        "--owner",
+        "cli-w",
+    ])
+    .unwrap();
+
+    let fail_res = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "gate-cli",
+        "--direct",
+        "board",
+        "review",
+        &card.id,
+        "--actor",
+        "agent:cli-w",
+        "--summary",
+        "Should bounce",
+    ]);
+    assert!(fail_res.is_err());
+    assert!(fail_res.unwrap_err().to_string().contains("missing verified.txt"));
+
+    // 3. Commit verified.txt in worktree -> board verify passes -> board review dispatches QA -> pre-review-pass moves to IN_REVIEW!
+    let wt = tmp.path().join("state/worktrees").join(&card.id);
+    std::fs::write(wt.join("verified.txt"), "ok\n").unwrap();
+    run_git_ok(&wt, &["add", "verified.txt"]);
+    run_git_ok(&wt, &["commit", "-m", "Add verified.txt"]);
+
+    let ver_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "gate-cli",
+        "--direct",
+        "board",
+        "verify",
+        &card.id,
+        "--json",
+    ])
+    .unwrap();
+    let rep: mid_kanban::VerificationReport = serde_json::from_str(&ver_json).unwrap();
+    assert!(rep.passed);
+
+    let rev_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "gate-cli",
+        "--direct",
+        "board",
+        "review",
+        &card.id,
+        "--actor",
+        "agent:cli-w",
+        "--summary",
+        "Added verified.txt",
+    ])
+    .unwrap();
+    assert!(rev_out.contains("pre-human reviewer"));
+
+    let preview_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "gate-cli",
+        "--direct",
+        "board",
+        "preview",
+        &card.id,
+        "--json",
+    ])
+    .unwrap();
+    let preview: mid_kanban::ReviewPreview = serde_json::from_str(&preview_json).unwrap();
+    assert_eq!(preview.commits.len(), 1);
+    assert_eq!(preview.files[0].path, "verified.txt");
+
+    let pass_json = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "gate-cli",
+        "--direct",
+        "board",
+        "pre-review-pass",
+        &card.id,
+        "--actor",
+        "agent:breaker",
+        "--summary",
+        "QA looks solid",
+        "--json",
+    ])
+    .unwrap();
+    let final_card: mid_kanban::Card = serde_json::from_str(&pass_json).unwrap();
+    assert_eq!(final_card.status, CardStatus::InReview);
+    assert_eq!(final_card.review_stage, mid_kanban::ReviewStage::ReadyForHuman);
+}
+
+#[test]
+fn schema_v3_to_v5_migration_preserves_existing_cards_and_backfills_sort_order() {
+    let tmp = TempDir::new("mig-v3-v5");
     let cfg = test_config(tmp.path());
     std::fs::create_dir_all(cfg.db_path().parent().unwrap()).unwrap();
-
-    // Manually construct a pre-v4 (schema version 3) SQLite database without `sort_order`.
     {
         let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
         conn.execute_batch(
             "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-             INSERT INTO schema_migrations VALUES (1, 100), (2, 100), (3, 100);
              CREATE TABLE cards (
-                id TEXT PRIMARY KEY,
-                host_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                spec TEXT NOT NULL,
-                repo_path TEXT NOT NULL,
-                base_branch TEXT NOT NULL,
-                status TEXT NOT NULL,
-                harness TEXT NOT NULL DEFAULT 'agy',
-                use_worktree INTEGER NOT NULL DEFAULT 1,
-                worktree_path TEXT,
-                branch_name TEXT,
-                weight INTEGER NOT NULL DEFAULT 1,
-                est_ram_gb REAL,
-                est_vram_gb REAL,
-                herdr_session_id TEXT,
-                harness_session_id TEXT,
-                lease_owner TEXT,
-                lease_expires_at INTEGER,
-                heartbeat_at INTEGER,
-                retry_count INTEGER NOT NULL DEFAULT 0,
+                id TEXT PRIMARY KEY, host_id TEXT NOT NULL, title TEXT NOT NULL,
+                spec TEXT NOT NULL, repo_path TEXT NOT NULL, base_branch TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE')),
+                harness TEXT NOT NULL DEFAULT 'agy', use_worktree INTEGER NOT NULL DEFAULT 1,
+                worktree_path TEXT, branch_name TEXT, weight INTEGER NOT NULL DEFAULT 1,
+                est_ram_gb REAL, est_vram_gb REAL, herdr_session_id TEXT,
+                harness_session_id TEXT, lease_owner TEXT, lease_expires_at INTEGER,
+                heartbeat_at INTEGER, retry_count INTEGER NOT NULL DEFAULT 0,
                 max_retries INTEGER NOT NULL DEFAULT 2,
                 needs_human_attention INTEGER NOT NULL DEFAULT 0,
-                is_blocked INTEGER NOT NULL DEFAULT 0,
-                blocked_reason TEXT,
-                blocked_kind TEXT,
-                blocked_at INTEGER,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                is_blocked INTEGER NOT NULL DEFAULT 0, blocked_reason TEXT,
+                blocked_kind TEXT, blocked_at INTEGER,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
              );
              CREATE TABLE card_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
-                actor TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                actor TEXT NOT NULL, event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
              );
              CREATE TABLE board_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
+                key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
              );
-             INSERT INTO cards (id, host_id, title, spec, repo_path, base_branch, status, created_at, updated_at)
-             VALUES
-                ('card-b', 'test-host-01', 'Later', '', '/tmp', 'main', 'TODO', 200, 200),
-                ('card-a', 'test-host-01', 'Earlier', '', '/tmp', 'main', 'TODO', 100, 100),
-                ('card-c', 'test-host-01', 'Done One', '', '/tmp', 'main', 'DONE', 150, 150);",
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, 100), (2, 100), (3, 100);
+             INSERT INTO cards (
+                id, host_id, title, spec, repo_path, base_branch, status, harness,
+                use_worktree, weight, retry_count, max_retries, needs_human_attention,
+                is_blocked, created_at, updated_at
+             ) VALUES
+                ('card-legacyv3', 'test-host-01', 'Legacy v3 Card', 'Spec', '/tmp', 'main',
+                 'IN_REVIEW', 'agy', 1, 1, 0, 2, 0, 0, 100, 100),
+                ('card-b', 'test-host-01', 'Later', '', '/tmp', 'main',
+                 'TODO', 'agy', 1, 1, 0, 2, 0, 0, 200, 200),
+                ('card-a', 'test-host-01', 'Earlier', '', '/tmp', 'main',
+                 'TODO', 'agy', 1, 1, 0, 2, 0, 0, 100, 100);",
         )
         .unwrap();
     }
 
-    let svc =
-        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let card = svc.get_card("card-legacyv3").unwrap();
+    assert_eq!(card.title, "Legacy v3 Card");
+    assert_eq!(card.status, CardStatus::InReview);
+    assert_eq!(card.review_stage, mid_kanban::ReviewStage::None);
+    assert!(card.reviewer_session_id.is_none());
+    assert_eq!(card.pre_review_rounds, 0);
+    assert_eq!(card.sort_order, 0);
+
     let todos = svc.list_cards(Some(CardStatus::Todo)).unwrap();
     assert_eq!(todos.len(), 2);
     assert_eq!(todos[0].id, "card-a");
     assert_eq!(todos[0].sort_order, 0);
     assert_eq!(todos[1].id, "card-b");
     assert_eq!(todos[1].sort_order, 1);
-
-    let dones = svc.list_cards(Some(CardStatus::Done)).unwrap();
-    assert_eq!(dones.len(), 1);
-    assert_eq!(dones[0].id, "card-c");
-    assert_eq!(dones[0].sort_order, 0);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use crate::resources::ResourceSnapshot;
+use crate::verify::{VerificationCommand, VerificationConfig, VerificationReport};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -13,6 +14,74 @@ pub enum CardStatus {
     InProgress,
     InReview,
     Done,
+}
+
+/// Optional automated pre-human review sub-stage for a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewStage {
+    #[default]
+    None,
+    /// Passed automated verification; waiting for the second-pass QA/breaker reviewer agent.
+    PendingAutoReview,
+    /// Second-pass QA/breaker reviewer agent is currently reviewing the card.
+    AutoReviewing,
+    /// Passed automated gates (and optional pre-human reviewer); ready for human decision.
+    ReadyForHuman,
+    /// Automated pre-human reviewer found issues and bounced work back (or escalated after max rounds).
+    AutoRejected,
+}
+
+impl ReviewStage {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ReviewStage::None => "NONE",
+            ReviewStage::PendingAutoReview => "PENDING_AUTO_REVIEW",
+            ReviewStage::AutoReviewing => "AUTO_REVIEWING",
+            ReviewStage::ReadyForHuman => "READY_FOR_HUMAN",
+            ReviewStage::AutoRejected => "AUTO_REJECTED",
+        }
+    }
+
+    pub const fn display_label(&self) -> &'static str {
+        match self {
+            ReviewStage::None => "NONE",
+            ReviewStage::PendingAutoReview => "QA QUEUED",
+            ReviewStage::AutoReviewing => "QA REVIEWING",
+            ReviewStage::ReadyForHuman => "READY FOR HUMAN",
+            ReviewStage::AutoRejected => "QA BOUNCED",
+        }
+    }
+
+    pub const fn is_auto_review_active(&self) -> bool {
+        matches!(
+            self,
+            ReviewStage::PendingAutoReview | ReviewStage::AutoReviewing
+        )
+    }
+}
+
+impl fmt::Display for ReviewStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReviewStage {
+    type Err = KanbanError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "" | "NONE" => Ok(ReviewStage::None),
+            "PENDING_AUTO_REVIEW" | "PENDING-AUTO-REVIEW" => Ok(ReviewStage::PendingAutoReview),
+            "AUTO_REVIEWING" | "AUTO-REVIEWING" => Ok(ReviewStage::AutoReviewing),
+            "READY_FOR_HUMAN" | "READY-FOR-HUMAN" => Ok(ReviewStage::ReadyForHuman),
+            "AUTO_REJECTED" | "AUTO-REJECTED" => Ok(ReviewStage::AutoRejected),
+            other => Err(KanbanError::Validation(format!(
+                "Invalid review stage '{other}'"
+            ))),
+        }
+    }
 }
 
 impl CardStatus {
@@ -239,6 +308,28 @@ pub struct Card {
     /// Explicit vertical display & priority order within the card's status column (smaller = higher priority / top).
     #[serde(default)]
     pub sort_order: i64,
+    /// Automated pre-human review stage (for optional QA / breaker second-pass review).
+    #[serde(default)]
+    pub review_stage: ReviewStage,
+    /// Console session ID of the active second-pass automated reviewer agent (kept separate
+    /// from `herdr_session_id` so the primary agent can still be resumed on QA rejection).
+    #[serde(default)]
+    pub reviewer_session_id: Option<String>,
+    /// Number of automated pre-human QA rejection rounds completed on this card.
+    #[serde(default)]
+    pub pre_review_rounds: u32,
+    /// Latest verdict summary or findings emitted by the automated pre-human reviewer.
+    #[serde(default)]
+    pub pre_review_summary: Option<String>,
+    /// Primary agent's submission summary stored while awaiting automated pre-human review.
+    #[serde(default)]
+    pub pending_review_summary: Option<String>,
+    /// Optional diff/PR reference stored while awaiting automated pre-human review.
+    #[serde(default)]
+    pub pending_review_diff_ref: Option<String>,
+    /// Optional per-card verification command overrides (layered over board/repo config).
+    #[serde(default)]
+    pub verification_commands: Option<Vec<VerificationCommand>>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -281,6 +372,9 @@ pub struct NewCardRequest {
     #[serde(default)]
     pub resource_profile: ResourceProfile,
     pub max_retries: Option<u32>,
+    /// Optional per-card verification command overrides (e.g. `cargo test`).
+    #[serde(default)]
+    pub verification_commands: Option<Vec<VerificationCommand>>,
 }
 
 impl NewCardRequest {
@@ -298,6 +392,7 @@ impl NewCardRequest {
             use_worktree: Some(true),
             resource_profile: ResourceProfile::default(),
             max_retries: Some(2),
+            verification_commands: None,
         }
     }
 }
@@ -313,6 +408,8 @@ pub struct UpdateCardRequest {
     pub use_worktree: Option<bool>,
     pub resource_profile: Option<ResourceProfile>,
     pub max_retries: Option<u32>,
+    #[serde(default)]
+    pub verification_commands: Option<Option<Vec<VerificationCommand>>>,
 }
 
 /// Aggregate column & health counters for quick HUD / 3D board rendering.
@@ -344,6 +441,8 @@ pub struct BoardSnapshot {
     pub min_free_vram_gb: f64,
     #[serde(default)]
     pub auto_dispatch: bool,
+    #[serde(default)]
+    pub verification: VerificationConfig,
 }
 
 impl BoardSnapshot {
@@ -420,6 +519,13 @@ pub enum KanbanError {
 
     #[error("validation error: {0}")]
     Validation(String),
+
+    #[error("verification gate failed for card {card_id}:\n{}", report.format_bounce_message())]
+    VerificationFailed {
+        card_id: String,
+        summary: String,
+        report: Box<VerificationReport>,
+    },
 
     #[error("git worktree error: {0}")]
     Worktree(String),

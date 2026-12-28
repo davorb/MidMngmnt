@@ -5,7 +5,9 @@ use egui::{
 };
 use mid_core::AgentSession;
 use mid_kanban::{
-    BoardSnapshot, Card, CardEvent, CardStatus, NewCardRequest, ResourceProfile, now_epoch_secs,
+    BoardSnapshot, Card, CardEvent, CardStatus, MergeReadiness, NewCardRequest, PreReviewConfig,
+    ResourceProfile, ReviewFileDiff, ReviewPreview, ReviewStage, VerificationCommand,
+    VerificationConfig, VerificationReport, now_epoch_secs,
 };
 
 // Retro corporate-slate palette matching `terminal_view.rs` & `hud.rs`.
@@ -30,6 +32,13 @@ const COL_DONE: Color32 = Color32::from_rgb(82, 224, 134);
 const COL_RED: Color32 = Color32::from_rgb(244, 96, 86);
 const COL_RED_SOFT: Color32 = Color32::from_rgb(252, 178, 172);
 const COL_PHOSPHOR: Color32 = Color32::from_rgb(126, 246, 168);
+const DIFF_ADD_BG: Color32 = Color32::from_rgb(14, 38, 24);
+const DIFF_ADD_FG: Color32 = Color32::from_rgb(138, 244, 168);
+const DIFF_DEL_BG: Color32 = Color32::from_rgb(46, 17, 20);
+const DIFF_DEL_FG: Color32 = Color32::from_rgb(252, 152, 146);
+const DIFF_HUNK_BG: Color32 = Color32::from_rgb(22, 26, 44);
+const DIFF_HUNK_FG: Color32 = Color32::from_rgb(168, 186, 252);
+const DIFF_META_FG: Color32 = Color32::from_rgb(120, 172, 214);
 
 const HARNESS_PRESETS: [&str; 4] = ["agy", "claude", "codex", "mock"];
 pub const MAX_UI_WIP_LIMIT: usize = 99;
@@ -59,6 +68,7 @@ pub struct CreateCardForm {
     pub weight_str: String,
     pub est_ram_gb_str: String,
     pub est_vram_gb_str: String,
+    pub verify_commands_text: String,
     pub validation_error: Option<String>,
 }
 
@@ -77,6 +87,7 @@ impl Default for CreateCardForm {
             weight_str: "1".to_string(),
             est_ram_gb_str: String::new(),
             est_vram_gb_str: String::new(),
+            verify_commands_text: String::new(),
             validation_error: None,
         }
     }
@@ -146,6 +157,12 @@ impl CreateCardForm {
             Some(self.harness.trim().to_string())
         };
 
+        let parsed_verify_cmds: Vec<VerificationCommand> = self
+            .verify_commands_text
+            .lines()
+            .filter_map(VerificationCommand::parse_spec)
+            .collect();
+
         self.validation_error = None;
         Some(NewCardRequest {
             title: title.to_string(),
@@ -160,6 +177,127 @@ impl CreateCardForm {
                 est_vram_gb,
             },
             max_retries: Some(2),
+            verification_commands: (!parsed_verify_cmds.is_empty()).then_some(parsed_verify_cmds),
+        })
+    }
+}
+
+/// Editable row for a single verification command in the Gate Config modal.
+#[derive(Debug, Clone)]
+pub struct GateCommandDraft {
+    pub name: String,
+    pub command: String,
+    pub timeout_secs_str: String,
+}
+
+/// Form state for the board-level Verification Gate & Pre-Human Reviewer settings modal.
+#[derive(Debug, Clone)]
+pub struct GateConfigForm {
+    pub require_clean_worktree: bool,
+    pub commands: Vec<GateCommandDraft>,
+    pub pre_review_enabled: bool,
+    pub pre_review_harness: String,
+    pub pre_review_role: String,
+    pub pre_review_instructions: String,
+    pub pre_review_max_rounds_str: String,
+    pub validation_error: Option<String>,
+}
+
+impl Default for GateConfigForm {
+    fn default() -> Self {
+        Self::from_config(&VerificationConfig::default())
+    }
+}
+
+impl GateConfigForm {
+    pub fn from_config(cfg: &VerificationConfig) -> Self {
+        Self {
+            require_clean_worktree: cfg.require_clean_worktree,
+            commands: cfg
+                .commands
+                .iter()
+                .map(|c| GateCommandDraft {
+                    name: c.name.clone(),
+                    command: c.command.clone(),
+                    timeout_secs_str: c.timeout_secs.to_string(),
+                })
+                .collect(),
+            pre_review_enabled: cfg.pre_review.enabled,
+            pre_review_harness: cfg
+                .pre_review
+                .harness
+                .clone()
+                .unwrap_or_else(|| "inherit".to_string()),
+            pre_review_role: cfg.pre_review.role.clone(),
+            pre_review_instructions: cfg.pre_review.instructions.clone(),
+            pre_review_max_rounds_str: cfg.pre_review.max_rounds.to_string(),
+            validation_error: None,
+        }
+    }
+
+    pub fn try_build_config(&mut self) -> Option<VerificationConfig> {
+        let mut cmds = Vec::new();
+        for (idx, row) in self.commands.iter().enumerate() {
+            let cmd_str = row.command.trim();
+            if cmd_str.is_empty() {
+                continue;
+            }
+            let timeout_secs = match row.timeout_secs_str.trim().parse::<u64>() {
+                Ok(v) if v >= 1 => v,
+                _ => {
+                    self.validation_error = Some(format!(
+                        "Command #{} timeout must be a positive integer (seconds).",
+                        idx + 1
+                    ));
+                    return None;
+                }
+            };
+            let name = if row.name.trim().is_empty() {
+                format!("check-{}", idx + 1)
+            } else {
+                row.name.trim().to_string()
+            };
+            cmds.push(VerificationCommand {
+                name,
+                command: cmd_str.to_string(),
+                timeout_secs,
+            });
+        }
+
+        let max_rounds = match self.pre_review_max_rounds_str.trim().parse::<u32>() {
+            Ok(v) if (1..=10).contains(&v) => v,
+            _ => {
+                self.validation_error =
+                    Some("Pre-review max rounds must be between 1 and 10.".to_string());
+                return None;
+            }
+        };
+
+        let harness = {
+            let h = self.pre_review_harness.trim();
+            if h.is_empty() || h.eq_ignore_ascii_case("inherit") {
+                None
+            } else {
+                Some(h.to_string())
+            }
+        };
+        let role = if self.pre_review_role.trim().is_empty() {
+            "qa-breaker".to_string()
+        } else {
+            self.pre_review_role.trim().to_string()
+        };
+
+        self.validation_error = None;
+        Some(VerificationConfig {
+            require_clean_worktree: self.require_clean_worktree,
+            commands: cmds,
+            pre_review: PreReviewConfig {
+                enabled: self.pre_review_enabled,
+                harness,
+                role,
+                instructions: self.pre_review_instructions.trim().to_string(),
+                max_rounds,
+            },
         })
     }
 }
@@ -231,6 +369,12 @@ pub struct KanbanUiState {
     pub selected_card_id: Option<String>,
     pub create_modal_open: bool,
     pub create_form: CreateCardForm,
+    pub gate_config_modal_open: bool,
+    pub gate_config_form: GateConfigForm,
+    pub review_surface_open: bool,
+    pub review_selected_commit: Option<String>,
+    pub review_selected_file: Option<String>,
+    pub review_expanded_verify_step: Option<usize>,
     pub wip_edit_active: bool,
     pub wip_edit_just_opened: bool,
     pub wip_limit_input: String,
@@ -275,6 +419,9 @@ pub fn draw_fullscreen_kanban_workspace(
     viewport_h: f32,
     snapshot: Option<&BoardSnapshot>,
     selected_card_events: &[CardEvent],
+    review_preview: Option<&ReviewPreview>,
+    review_loading: bool,
+    verify_running: bool,
     sessions: &[AgentSession],
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
@@ -294,6 +441,35 @@ pub fn draw_fullscreen_kanban_workspace(
 
             let gutter = if viewport_w < 960.0 { 8.0 } else { 12.0 };
             let inner = screen_rect.shrink2(Vec2::new(gutter, gutter));
+
+            // If full-width Review Surface is active and we have a selected card, render it!
+            if ui_state.review_surface_open
+                && let Some(snap) = snapshot
+                && let Some(card) = ui_state
+                    .selected_card_id
+                    .as_deref()
+                    .and_then(|id| snap.cards.iter().find(|c| c.id == id))
+            {
+                let mut rev_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                rev_ui.set_clip_rect(inner);
+                draw_full_review_surface(
+                    &mut rev_ui,
+                    inner,
+                    card,
+                    review_preview.filter(|p| p.card_id == card.id),
+                    review_loading,
+                    verify_running,
+                    sessions,
+                    now_epoch,
+                    ui_state,
+                    actions,
+                );
+                return;
+            }
 
             let header_h = 66.0;
             let header_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), header_h));
@@ -327,7 +503,11 @@ pub fn draw_fullscreen_kanban_workspace(
             };
 
             // Validate any active drag against the current board snapshot and Escape/modal state.
-            if ui_state.create_modal_open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ui_state.create_modal_open
+                || ui_state.gate_config_modal_open
+                || ui_state.review_surface_open
+                || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
                 ui_state.active_drag = None;
             } else if let Some(drag) = ui_state.active_drag.as_mut() {
                 let col_pos = snap
@@ -440,6 +620,10 @@ pub fn draw_fullscreen_kanban_workspace(
                 selected_card,
                 selected_column_order,
                 selected_card_events,
+                selected_card
+                    .and_then(|c| review_preview.filter(|p| p.card_id == c.id)),
+                review_loading,
+                verify_running,
                 sessions,
                 now_epoch,
                 ui_state,
@@ -466,6 +650,9 @@ pub fn draw_fullscreen_kanban_workspace(
 
     if ui_state.create_modal_open {
         draw_create_card_modal(ctx, ui_state, actions);
+    }
+    if ui_state.gate_config_modal_open {
+        draw_gate_config_modal(ctx, ui_state, actions);
     }
 }
 
@@ -544,6 +731,19 @@ fn draw_kanban_header(
                         actions.push(HudAction::KanbanSweep);
                     }
                     if let Some(snap) = snapshot {
+                        let gate_lbl = format_gates_button_label(&snap.verification);
+                        let gate_col = if snap.verification.pre_review.enabled {
+                            COL_REV
+                        } else if !snap.verification.commands.is_empty() {
+                            COL_DONE
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        if header_btn(ui, &gate_lbl, gate_col, gate_col) {
+                            ui_state.gate_config_form =
+                                GateConfigForm::from_config(&snap.verification);
+                            ui_state.gate_config_modal_open = true;
+                        }
                         auto_dispatch_toggle(ui, snap.auto_dispatch, actions);
                     }
                     if header_btn(ui, "[DISPATCH NEXT]", COL_PHOSPHOR, COL_PHOSPHOR) {
@@ -848,6 +1048,27 @@ fn draw_kanban_column(
                                     } else {
                                         mini_tag(ui, "IN-PLACE", TEXT_MUTED);
                                     }
+                                    match card.review_stage {
+                                        ReviewStage::PendingAutoReview => {
+                                            mini_tag(ui, "QA QUEUED", COL_REV);
+                                        }
+                                        ReviewStage::AutoReviewing => {
+                                            mini_tag(ui, "QA REVIEWING", COL_REV);
+                                        }
+                                        ReviewStage::AutoRejected => {
+                                            mini_tag(
+                                                ui,
+                                                &format!("QA BOUNCED R{}", card.pre_review_rounds),
+                                                COL_RED,
+                                            );
+                                        }
+                                        ReviewStage::ReadyForHuman
+                                            if card.pre_review_summary.is_some() =>
+                                        {
+                                            mini_tag(ui, "QA PASS", COL_DONE);
+                                        }
+                                        _ => {}
+                                    }
                                     if card.status == CardStatus::InProgress
                                         && let Some(rem) = card.lease_remaining_secs(now_epoch)
                                     {
@@ -909,13 +1130,23 @@ fn draw_kanban_column(
                                 });
                                 ui_state.selected_card_id = Some(card.id.clone());
                                 ui_state.reject_validation_error = None;
+                                ui_state.review_selected_commit = None;
+                                ui_state.review_selected_file = None;
                                 actions.push(HudAction::KanbanSelectCard(card.id.clone()));
                             }
                         }
 
-                        if resp.clicked() && ui_state.active_drag.is_none() {
+                        if resp.double_clicked() && ui_state.active_drag.is_none() {
                             ui_state.selected_card_id = Some(card.id.clone());
                             ui_state.reject_validation_error = None;
+                            ui_state.review_selected_commit = None;
+                            ui_state.review_selected_file = None;
+                            actions.push(HudAction::KanbanOpenReviewSurface(card.id.clone()));
+                        } else if resp.clicked() && ui_state.active_drag.is_none() {
+                            ui_state.selected_card_id = Some(card.id.clone());
+                            ui_state.reject_validation_error = None;
+                            ui_state.review_selected_commit = None;
+                            ui_state.review_selected_file = None;
                             actions.push(HudAction::KanbanSelectCard(card.id.clone()));
                         }
                         ui.add_space(CARD_GAP);
@@ -1060,6 +1291,9 @@ fn draw_card_inspector(
     card: Option<&Card>,
     column_order: Option<(usize, usize)>,
     card_events: &[CardEvent],
+    review_preview: Option<&ReviewPreview>,
+    review_loading: bool,
+    verify_running: bool,
     sessions: &[AgentSession],
     now_epoch: i64,
     ui_state: &mut KanbanUiState,
@@ -1261,6 +1495,34 @@ fn draw_card_inspector(
                         "RETRIES",
                         &format!("{}/{}", card.retry_count, card.max_retries),
                     );
+                    if card.review_stage != ReviewStage::None {
+                        kv_row(
+                            ui,
+                            "REVIEW STAGE",
+                            &format!(
+                                "{} (QA rounds={})",
+                                card.review_stage.display_label(),
+                                card.pre_review_rounds
+                            ),
+                        );
+                    }
+                    if let Some(rsid) = &card.reviewer_session_id {
+                        kv_row(ui, "QA SESSION", rsid);
+                    }
+
+                    // Compact Code Review, Verification & Pre-Human QA Summary Panel
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    draw_inspector_review_preview(
+                        ui,
+                        card,
+                        review_preview,
+                        review_loading,
+                        verify_running,
+                        sessions,
+                        actions,
+                    );
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -1371,8 +1633,27 @@ fn draw_card_inspector(
                         ui.add_space(4.0);
                     }
 
+                    // Active Automated Pre-Human QA Controls
+                    if card.status == CardStatus::InProgress
+                        && card.review_stage.is_auto_review_active()
+                    {
+                        if action_btn(ui, "[ESCALATE TO HUMAN REVIEW NOW]", COL_REV) {
+                            actions.push(HudAction::KanbanEscalatePreReview(card.id.clone()));
+                        }
+                        ui.add_space(4.0);
+                    }
+
                     // Mandatory Human Review Gate (`IN_REVIEW` -> `DONE` or `IN_PROGRESS` with note).
                     if card.status == CardStatus::InReview {
+                        ui.horizontal(|ui| {
+                            if action_btn(ui, "[OPEN DIFF & COMMIT REVIEW]", COL_REV) {
+                                actions.push(HudAction::KanbanOpenReviewSurface(card.id.clone()));
+                            }
+                            if action_btn(ui, "[RUN QA AGENT]", COL_TODO) {
+                                actions.push(HudAction::KanbanDispatchPreReview(card.id.clone()));
+                            }
+                        });
+                        ui.add_space(6.0);
                         Frame::new()
                             .fill(Color32::from_rgb(20, 24, 34))
                             .stroke(Stroke::new(1.2, COL_REV))
@@ -1482,7 +1763,9 @@ fn draw_card_inspector(
                                 | "branch_merged"
                                 | "worktree_cleaned"
                                 | "card_unblocked"
-                                | "session_closed" => COL_DONE,
+                                | "session_closed"
+                                | "verification_passed"
+                                | "pre_review_passed" => COL_DONE,
                                 "rejected"
                                 | "failed"
                                 | "execution_failed"
@@ -1491,8 +1774,15 @@ fn draw_card_inspector(
                                 | "resume_attempt_failed"
                                 | "card_blocked"
                                 | "session_close_failed"
-                                | "merge_failed" => COL_RED,
-                                "submitted_for_review" | "review_submitted" => COL_REV,
+                                | "merge_failed"
+                                | "verification_failed"
+                                | "pre_review_rejected"
+                                | "pre_review_failed" => COL_RED,
+                                "submitted_for_review"
+                                | "review_submitted"
+                                | "pre_review_queued"
+                                | "pre_review_started"
+                                | "pre_review_escalated" => COL_REV,
                                 "claimed"
                                 | "card_claimed"
                                 | "dispatched"
@@ -1702,6 +1992,19 @@ fn draw_create_card_modal(
                         });
                     });
 
+                    ui.add_space(6.0);
+                    field_label(
+                        ui,
+                        "VERIFY COMMANDS OVERRIDE (OPT, ONE PER LINE: `cargo test` OR `lint=cargo clippy`):",
+                    );
+                    ui.add(
+                        TextEdit::multiline(&mut form.verify_commands_text)
+                            .desired_rows(2)
+                            .desired_width(440.0)
+                            .font(FontId::monospace(10.5))
+                            .hint_text("Leave blank to inherit board / .mid-factory.json checks"),
+                    );
+
                     if let Some(err) = &form.validation_error {
                         ui.add_space(6.0);
                         ui.label(
@@ -1722,6 +2025,1406 @@ fn draw_create_card_modal(
                         }
                         if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
                             ui_state.create_modal_open = false;
+                        }
+                    });
+                });
+        });
+}
+
+fn format_gates_button_label(cfg: &VerificationConfig) -> String {
+    let n = cfg.commands.len();
+    match (n > 0, cfg.pre_review.enabled) {
+        (true, true) => format!("[GATES: {n} CMD + QA]"),
+        (true, false) => format!("[GATES: {n} CMD]"),
+        (false, true) => "[GATES: QA]".to_string(),
+        (false, false) => {
+            if cfg.require_clean_worktree {
+                "[GATES: CLEAN]".to_string()
+            } else {
+                "[GATES: OFF]".to_string()
+            }
+        }
+    }
+}
+
+fn find_live_reviewer_session<'a>(
+    card: &Card,
+    sessions: &'a [AgentSession],
+) -> Option<&'a str> {
+    let raw = card.reviewer_session_id.as_deref()?.trim();
+    if raw.is_empty() || raw.starts_with("direct:") {
+        return None;
+    }
+    if let Some(exact) = sessions.iter().find(|s| s.id == raw) {
+        return Some(exact.id.as_str());
+    }
+    let suffix = format!("/{raw}");
+    sessions
+        .iter()
+        .find(|s| s.id.ends_with(&suffix))
+        .map(|s| s.id.as_str())
+}
+
+fn merge_readiness_color(mr: &MergeReadiness) -> Color32 {
+    match mr {
+        MergeReadiness::FastForward | MergeReadiness::CleanMerge | MergeReadiness::AlreadyMerged => {
+            COL_DONE
+        }
+        MergeReadiness::Conflict { .. } | MergeReadiness::DirtyWorktree { .. } => COL_RED,
+        MergeReadiness::Unknown { .. } => TEXT_MUTED,
+    }
+}
+
+fn file_status_color(status: &str) -> Color32 {
+    match status {
+        "A" => COL_DONE,
+        "D" => COL_RED,
+        "R" => COL_REV,
+        _ => COL_PROG,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inspector_review_preview(
+    ui: &mut egui::Ui,
+    card: &Card,
+    review_preview: Option<&ReviewPreview>,
+    review_loading: bool,
+    verify_running: bool,
+    sessions: &[AgentSession],
+    actions: &mut Vec<HudAction>,
+) {
+    ui.horizontal(|ui| {
+        section_label(ui, "CODE REVIEW & VERIFICATION");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let ver_lbl = if verify_running {
+                "[VERIFYING...]"
+            } else {
+                "[RUN VERIFY]"
+            };
+            if ui
+                .add_enabled(
+                    !verify_running,
+                    egui::Button::new(
+                        RichText::new(ver_lbl)
+                            .font(FontId::monospace(9.5))
+                            .strong()
+                            .color(COL_PHOSPHOR),
+                    )
+                    .fill(Color32::from_rgb(16, 26, 30))
+                    .stroke(Stroke::new(0.9, COL_PHOSPHOR)),
+                )
+                .clicked()
+            {
+                actions.push(HudAction::KanbanRunVerification(card.id.clone()));
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if review_loading { "[...]" } else { "[REFRESH]" })
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .fill(Color32::from_rgb(18, 24, 30))
+                    .stroke(Stroke::new(0.8, BORDER_SLATE)),
+                )
+                .clicked()
+            {
+                actions.push(HudAction::KanbanRefreshReviewPreview(card.id.clone()));
+            }
+        });
+    });
+
+    Frame::new()
+        .fill(Color32::from_rgb(11, 16, 22))
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::same(7))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(100.0));
+
+            if let Some(preview) = review_preview {
+                // Status pills row: Merge Readiness + Ahead/Behind + Diff stats
+                ui.horizontal_wrapped(|ui| {
+                    let mr_col = merge_readiness_color(&preview.merge_readiness);
+                    mini_tag(ui, preview.merge_readiness.short_label(), mr_col);
+                    if preview.ahead_count > 0 {
+                        mini_tag(
+                            ui,
+                            &format!("+{} COMMIT{}", preview.ahead_count, if preview.ahead_count == 1 { "" } else { "S" }),
+                            COL_TODO,
+                        );
+                    }
+                    if preview.behind_count > 0 {
+                        mini_tag(ui, &format!("{} BEHIND", preview.behind_count), COL_PROG);
+                    }
+                    if !preview.files.is_empty() {
+                        mini_tag(
+                            ui,
+                            &format!(
+                                "{} FILES +{} -{}",
+                                preview.files.len(),
+                                preview.total_additions,
+                                preview.total_deletions
+                            ),
+                            TEXT_SECONDARY,
+                        );
+                    }
+                });
+
+                if let Some(err) = &preview.error {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(err)
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                // Latest agent summary
+                if let Some(summary) = &preview.latest_submission_summary {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("SUMMARY: {}", truncate_right(summary, 140)))
+                            .font(FontId::monospace(10.0))
+                            .color(TEXT_BRIGHT),
+                    );
+                }
+
+                // Latest verification gate report badges
+                if let Some(report) = &preview.latest_verification {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let (lbl, col) = if report.passed {
+                            (
+                                format!("VERIFY PASS {}/{}", report.passed_count(), report.steps.len()),
+                                COL_DONE,
+                            )
+                        } else {
+                            (
+                                format!("VERIFY FAIL {}/{}", report.passed_count(), report.steps.len()),
+                                COL_RED,
+                            )
+                        };
+                        mini_tag(ui, &lbl, col);
+                        for step in &report.steps {
+                            let scol = if step.passed { COL_DONE } else { COL_RED };
+                            mini_tag(ui, &format!("{}: {}ms", step.name, step.duration_ms), scol);
+                        }
+                    });
+                }
+
+                // Automated Pre-Human QA/Breaker verdict
+                if let Some(qa) = &preview.latest_pre_review_summary {
+                    ui.add_space(4.0);
+                    let qa_col = match card.review_stage {
+                        ReviewStage::AutoRejected => COL_RED,
+                        ReviewStage::ReadyForHuman => COL_DONE,
+                        _ => COL_REV,
+                    };
+                    ui.label(
+                        RichText::new(format!("QA VERDICT: {}", truncate_right(qa, 140)))
+                            .font(FontId::monospace(9.8))
+                            .color(qa_col),
+                    );
+                }
+
+                if let Some(qa_sid) = find_live_reviewer_session(card, sessions) {
+                    ui.add_space(4.0);
+                    if action_btn(ui, &format!("[ATTACH QA REVIEWER TERMINAL: {qa_sid}]"), COL_REV) {
+                        actions.push(HudAction::KanbanAttachTerminal(qa_sid.to_string()));
+                    }
+                }
+
+                // Compact recent commits preview (up to 3)
+                if !preview.commits.is_empty() {
+                    ui.add_space(4.0);
+                    for commit in preview.commits.iter().take(3) {
+                        ui.label(
+                            RichText::new(format!(
+                                "• {} {}",
+                                commit.short_sha,
+                                truncate_right(&commit.subject, 48)
+                            ))
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_SECONDARY),
+                        );
+                    }
+                    if preview.commits.len() > 3 {
+                        ui.label(
+                            RichText::new(format!("  (+{} more commits)", preview.commits.len() - 3))
+                                .font(FontId::monospace(9.0))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                }
+            } else if review_loading {
+                ui.label(
+                    RichText::new("Loading git commits, diff, and merge check...")
+                        .font(FontId::monospace(10.0))
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Click [OPEN REVIEW SURFACE] or [REFRESH] to inspect diff.")
+                        .font(FontId::monospace(10.0))
+                        .color(TEXT_MUTED),
+                );
+            }
+
+            ui.add_space(6.0);
+            if action_btn(ui, "[OPEN REVIEW SURFACE (DIFF & COMMITS)]", COL_REV) {
+                actions.push(HudAction::KanbanOpenReviewSurface(card.id.clone()));
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_full_review_surface(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    card: &Card,
+    review_preview: Option<&ReviewPreview>,
+    review_loading: bool,
+    verify_running: bool,
+    sessions: &[AgentSession],
+    now_epoch: i64,
+    ui_state: &mut KanbanUiState,
+    actions: &mut Vec<HudAction>,
+) {
+    let gutter = 8.0;
+    let top_bar_h = 62.0;
+    let top_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), top_bar_h));
+    let body_rect = Rect::from_min_max(
+        Pos2::new(rect.left(), top_rect.bottom() + gutter),
+        rect.max,
+    );
+
+    // 1. Top Review Surface Bar
+    let mut top_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(top_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    top_ui.set_clip_rect(top_rect);
+    Frame::new()
+        .fill(HEADER_BG)
+        .stroke(Stroke::new(1.2, COL_REV))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(12, 7))
+        .show(&mut top_ui, |ui| {
+            ui.set_min_size(Vec2::new(top_rect.width() - 24.0, top_rect.height() - 14.0));
+            ui.horizontal(|ui| {
+                if header_btn(ui, "[← BOARD (ESC)]", TEXT_BRIGHT, BORDER_SLATE) {
+                    actions.push(HudAction::KanbanCloseReviewSurface);
+                }
+                ui.add_space(6.0);
+                badge_pill(ui, card.status.display_label(), status_accent(card.status));
+                ui.label(
+                    RichText::new(format!("{}  {}", short_card_id(&card.id), card.title))
+                        .font(FontId::monospace(13.5))
+                        .strong()
+                        .color(TEXT_BRIGHT),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(live_sid) = match_live_terminal_session(card, sessions)
+                        && header_btn(ui, &format!("[AGENT: {live_sid}]"), COL_PHOSPHOR, COL_PHOSPHOR)
+                    {
+                        actions.push(HudAction::KanbanAttachTerminal(live_sid.to_string()));
+                    }
+                    if let Some(qa_sid) = find_live_reviewer_session(card, sessions)
+                        && header_btn(ui, &format!("[QA: {qa_sid}]"), COL_REV, COL_REV)
+                    {
+                        actions.push(HudAction::KanbanAttachTerminal(qa_sid.to_string()));
+                    }
+                    if card.status == CardStatus::InReview {
+                        if header_btn(ui, "[RUN QA AGENT]", COL_REV, COL_REV) {
+                            actions.push(HudAction::KanbanDispatchPreReview(card.id.clone()));
+                        }
+                    } else if card.status == CardStatus::InProgress
+                        && card.review_stage.is_auto_review_active()
+                        && header_btn(ui, "[ESCALATE TO HUMAN]", COL_PROG, COL_PROG)
+                    {
+                        actions.push(HudAction::KanbanEscalatePreReview(card.id.clone()));
+                    }
+                    let ver_lbl = if verify_running {
+                        "[VERIFYING...]"
+                    } else {
+                        "[RUN VERIFY]"
+                    };
+                    if ui
+                        .add_enabled(
+                            !verify_running,
+                            egui::Button::new(
+                                RichText::new(ver_lbl)
+                                    .font(FontId::monospace(10.5))
+                                    .strong()
+                                    .color(COL_DONE),
+                            )
+                            .fill(Color32::from_rgb(20, 29, 36))
+                            .stroke(Stroke::new(1.0, COL_DONE)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(HudAction::KanbanRunVerification(card.id.clone()));
+                    }
+                    if header_btn(
+                        ui,
+                        if review_loading { "[LOADING...]" } else { "[REFRESH DIFF]" },
+                        COL_TODO,
+                        COL_TODO,
+                    ) {
+                        actions.push(HudAction::KanbanRefreshReviewPreview(card.id.clone()));
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let branch = card.branch_name.as_deref().unwrap_or("HEAD");
+                let head_sha = review_preview
+                    .and_then(|p| p.head_sha.as_deref())
+                    .unwrap_or("—");
+                ui.label(
+                    RichText::new(format!("{branch} -> {}  @ {head_sha}", card.base_branch))
+                        .font(FontId::monospace(10.5))
+                        .color(COL_TODO),
+                );
+
+                if let Some(preview) = review_preview {
+                    ui.add_space(8.0);
+                    badge_pill(
+                        ui,
+                        preview.merge_readiness.short_label(),
+                        merge_readiness_color(&preview.merge_readiness),
+                    );
+                    badge_pill(
+                        ui,
+                        &format!("+{} / -{} COMMITS", preview.ahead_count, preview.behind_count),
+                        if preview.behind_count > 0 { COL_PROG } else { COL_TODO },
+                    );
+                    badge_pill(
+                        ui,
+                        &format!(
+                            "{} FILES  +{} -{}",
+                            preview.files.len(),
+                            preview.total_additions,
+                            preview.total_deletions
+                        ),
+                        TEXT_SECONDARY,
+                    );
+                    if let Some(report) = &preview.latest_verification {
+                        let (lbl, col) = if report.passed {
+                            (
+                                format!("VERIFIED {}/{}", report.passed_count(), report.steps.len()),
+                                COL_DONE,
+                            )
+                        } else {
+                            (
+                                format!("VERIFY FAILED {}/{}", report.passed_count(), report.steps.len()),
+                                COL_RED,
+                            )
+                        };
+                        badge_pill(ui, &lbl, col);
+                    }
+                }
+                if card.review_stage != ReviewStage::None {
+                    let st_col = match card.review_stage {
+                        ReviewStage::ReadyForHuman => COL_DONE,
+                        ReviewStage::AutoRejected => COL_RED,
+                        _ => COL_REV,
+                    };
+                    badge_pill(ui, card.review_stage.display_label(), st_col);
+                }
+
+                if let Some(banner) = &ui_state.last_status_banner {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(banner)
+                                .font(FontId::monospace(10.0))
+                                .color(COL_PROG),
+                        );
+                    });
+                }
+            });
+        });
+
+    // 2. Main Split: Left Sidebar (28%: Summary, Verification, QA, Commits, Files) + Right Diff & Decision Bar (72%)
+    let sidebar_w = (body_rect.width() * 0.28).clamp(280.0, 390.0);
+    let left_rect = Rect::from_min_size(body_rect.min, Vec2::new(sidebar_w, body_rect.height()));
+    let right_rect = Rect::from_min_max(
+        Pos2::new(left_rect.right() + gutter, body_rect.top()),
+        body_rect.max,
+    );
+
+    // Left Sidebar
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    left_ui.set_clip_rect(left_rect);
+    Frame::new()
+        .fill(INSPECTOR_BG)
+        .stroke(Stroke::new(1.1, BORDER_SLATE))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::same(8))
+        .show(&mut left_ui, |ui| {
+            ui.set_min_size(Vec2::new(left_rect.width() - 16.0, left_rect.height() - 16.0));
+            ScrollArea::vertical()
+                .id_salt("review_surface_left_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Agent Submission Summary
+                    section_label(ui, "SUBMISSION SUMMARY");
+                    Frame::new()
+                        .fill(Color32::from_rgb(10, 14, 19))
+                        .stroke(Stroke::new(0.9, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 2.0).max(80.0));
+                            let summary_txt = review_preview
+                                .and_then(|p| p.latest_submission_summary.as_deref())
+                                .or(card.pending_review_summary.as_deref())
+                                .unwrap_or("(no submission summary recorded yet)");
+                            ui.label(
+                                RichText::new(summary_txt)
+                                    .font(FontId::monospace(10.5))
+                                    .color(TEXT_BRIGHT),
+                            );
+                            if let Some(dref) = review_preview
+                                .and_then(|p| p.latest_diff_ref.as_deref())
+                                .or(card.pending_review_diff_ref.as_deref())
+                            {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(format!("DIFF REF: {dref}"))
+                                        .font(FontId::monospace(9.5))
+                                        .color(COL_TODO),
+                                );
+                            }
+                        });
+
+                    // Verification Gate Checklist (expandable stderr/stdout per step!)
+                    ui.add_space(8.0);
+                    section_label(ui, "VERIFICATION GATE");
+                    if let Some(report) = review_preview.and_then(|p| p.latest_verification.as_ref())
+                    {
+                        draw_verification_report_panel(ui, report, ui_state);
+                    } else {
+                        ui.label(
+                            RichText::new("No verification run recorded. Click [RUN VERIFY] above.")
+                                .font(FontId::monospace(9.5))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+
+                    // Pre-Human QA/Breaker Stage
+                    if card.review_stage != ReviewStage::None
+                        || review_preview.is_some_and(|p| p.latest_pre_review_summary.is_some())
+                    {
+                        ui.add_space(8.0);
+                        section_label(
+                            ui,
+                            &format!(
+                                "PRE-HUMAN QA REVIEW (ROUNDS: {})",
+                                card.pre_review_rounds
+                            ),
+                        );
+                        let qa_col = match card.review_stage {
+                            ReviewStage::ReadyForHuman => COL_DONE,
+                            ReviewStage::AutoRejected => COL_RED,
+                            _ => COL_REV,
+                        };
+                        Frame::new()
+                            .fill(Color32::from_rgb(16, 18, 28))
+                            .stroke(Stroke::new(1.0, qa_col))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 2.0).max(80.0));
+                                ui.label(
+                                    RichText::new(card.review_stage.display_label())
+                                        .font(FontId::monospace(10.0))
+                                        .strong()
+                                        .color(qa_col),
+                                );
+                                if let Some(qa_txt) = review_preview
+                                    .and_then(|p| p.latest_pre_review_summary.as_deref())
+                                    .or(card.pre_review_summary.as_deref())
+                                {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(qa_txt)
+                                            .font(FontId::monospace(10.0))
+                                            .color(TEXT_BRIGHT),
+                                    );
+                                }
+                            });
+                    }
+
+                    // Commits Selector
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(5.0);
+                    let commit_count = review_preview.map(|p| p.commits.len()).unwrap_or(0);
+                    section_label(ui, &format!("COMMITS ({commit_count})"));
+                    if let Some(preview) = review_preview {
+                        let all_active = ui_state.review_selected_commit.is_none();
+                        if selectable_row(
+                            ui,
+                            &format!("ALL CHANGES ({}..HEAD)", preview.base_branch),
+                            all_active,
+                            COL_TODO,
+                        ) {
+                            ui_state.review_selected_commit = None;
+                            ui_state.review_selected_file = None;
+                            actions.push(HudAction::KanbanSelectReviewCommit {
+                                card_id: card.id.clone(),
+                                commit: None,
+                            });
+                        }
+                        for c in &preview.commits {
+                            let is_sel = ui_state.review_selected_commit.as_deref()
+                                == Some(c.sha.as_str());
+                            let lbl = format!(
+                                "{} {} ({})",
+                                c.short_sha,
+                                truncate_right(&c.subject, 30),
+                                format_age(now_epoch, c.timestamp)
+                            );
+                            if selectable_row(ui, &lbl, is_sel, COL_REV) {
+                                ui_state.review_selected_commit = Some(c.sha.clone());
+                                ui_state.review_selected_file = None;
+                                actions.push(HudAction::KanbanSelectReviewCommit {
+                                    card_id: card.id.clone(),
+                                    commit: Some(c.sha.clone()),
+                                });
+                            }
+                        }
+                        if preview.commits.is_empty() {
+                            ui.label(
+                                RichText::new("No commits ahead of base branch.")
+                                    .font(FontId::monospace(9.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    }
+
+                    // Changed Files Selector
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(5.0);
+                    let file_count = review_preview.map(|p| p.files.len()).unwrap_or(0);
+                    section_label(ui, &format!("CHANGED FILES ({file_count})"));
+                    if let Some(preview) = review_preview {
+                        if !preview.files.is_empty() {
+                            let all_files = ui_state.review_selected_file.is_none();
+                            if selectable_row(
+                                ui,
+                                &format!(
+                                    "ALL FILES (+{} -{})",
+                                    preview.total_additions, preview.total_deletions
+                                ),
+                                all_files,
+                                COL_PHOSPHOR,
+                            ) {
+                                ui_state.review_selected_file = None;
+                            }
+                            for f in &preview.files {
+                                let is_sel = ui_state.review_selected_file.as_deref()
+                                    == Some(f.path.as_str());
+                                let stat_txt = if f.is_binary {
+                                    "bin".to_string()
+                                } else {
+                                    format!("+{} -{}", f.additions, f.deletions)
+                                };
+                                let lbl = format!(
+                                    "[{}] {} ({})",
+                                    f.status,
+                                    truncate_left(&f.path, 28),
+                                    stat_txt
+                                );
+                                if selectable_row(ui, &lbl, is_sel, file_status_color(&f.status)) {
+                                    if is_sel {
+                                        ui_state.review_selected_file = None;
+                                    } else {
+                                        ui_state.review_selected_file = Some(f.path.clone());
+                                    }
+                                }
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("No file changes.")
+                                    .font(FontId::monospace(9.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    }
+                });
+        });
+
+    // Right Pane: Unified Diff Viewer + Sticky Bottom Human Decision Bar
+    let decision_h = if card.status == CardStatus::InReview {
+        118.0
+    } else {
+        0.0
+    };
+    let diff_rect = if decision_h > 0.0 {
+        Rect::from_min_max(
+            right_rect.min,
+            Pos2::new(right_rect.right(), right_rect.bottom() - decision_h - gutter),
+        )
+    } else {
+        right_rect
+    };
+
+    let mut diff_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(diff_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    diff_ui.set_clip_rect(diff_rect);
+    Frame::new()
+        .fill(COLUMN_BG)
+        .stroke(Stroke::new(1.1, BORDER_SLATE))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::same(8))
+        .show(&mut diff_ui, |ui| {
+            ui.set_min_size(Vec2::new(diff_rect.width() - 16.0, diff_rect.height() - 16.0));
+            draw_diff_viewer_pane(ui, review_preview, review_loading, ui_state);
+        });
+
+    // Sticky Bottom Human Decision Bar for `IN_REVIEW` cards
+    if decision_h > 0.0 {
+        let dec_rect = Rect::from_min_max(
+            Pos2::new(right_rect.left(), diff_rect.bottom() + gutter),
+            right_rect.max,
+        );
+        let mut dec_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(dec_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        dec_ui.set_clip_rect(dec_rect);
+        Frame::new()
+            .fill(Color32::from_rgb(18, 22, 32))
+            .stroke(Stroke::new(1.3, COL_REV))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(&mut dec_ui, |ui| {
+                ui.set_min_size(Vec2::new(dec_rect.width() - 20.0, dec_rect.height() - 14.0));
+                let conflict_or_dirty = review_preview
+                    .is_some_and(|p| p.merge_readiness.is_conflict_or_dirty());
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("HUMAN REVIEW DECISION GATE")
+                            .font(FontId::monospace(10.5))
+                            .strong()
+                            .color(COL_REV),
+                    );
+                    if conflict_or_dirty {
+                        ui.add_space(8.0);
+                        mini_tag(
+                            ui,
+                            "WARNING: MERGE CONFLICT OR DIRTY WORKTREE DETECTED",
+                            COL_RED,
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+
+                ui.columns(2, |cols| {
+                    // Left: Approve & Merge
+                    cols[0].label(
+                        RichText::new("Approval note (optional):")
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_MUTED),
+                    );
+                    cols[0].add(
+                        TextEdit::singleline(&mut ui_state.approve_note)
+                            .desired_width(cols[0].available_width() - 8.0)
+                            .font(FontId::monospace(10.5))
+                            .hint_text("e.g. LGTM, diff & tests verified"),
+                    );
+                    cols[0].add_space(4.0);
+                    let approve_lbl = if card.branch_name.is_some() {
+                        format!("[APPROVE & MERGE -> {}]", card.base_branch)
+                    } else {
+                        "[APPROVE -> DONE]".to_string()
+                    };
+                    if action_btn(&mut cols[0], &approve_lbl, COL_DONE) {
+                        let note = ui_state.approve_note.trim();
+                        actions.push(HudAction::KanbanApproveCard {
+                            card_id: card.id.clone(),
+                            note: (!note.is_empty()).then(|| note.to_string()),
+                        });
+                        ui_state.approve_note.clear();
+                    }
+
+                    // Right: Reject & Resume
+                    cols[1].label(
+                        RichText::new("Rejection note (required to bounce back to agent):")
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_MUTED),
+                    );
+                    cols[1].add(
+                        TextEdit::singleline(&mut ui_state.reject_note)
+                            .desired_width(cols[1].available_width() - 4.0)
+                            .font(FontId::monospace(10.5))
+                            .hint_text("Explain required fixes..."),
+                    );
+                    cols[1].add_space(4.0);
+                    cols[1].horizontal(|ui| {
+                        if action_btn(ui, "[REJECT & RESUME -> IN_PROGRESS]", COL_RED) {
+                            let note = ui_state.reject_note.trim();
+                            if note.is_empty() {
+                                ui_state.reject_validation_error =
+                                    Some("Enter a review note before rejecting.".to_string());
+                            } else {
+                                ui_state.reject_validation_error = None;
+                                actions.push(HudAction::KanbanRejectAndResume {
+                                    card_id: card.id.clone(),
+                                    note: note.to_string(),
+                                });
+                                ui_state.reject_note.clear();
+                                ui_state.review_surface_open = false;
+                            }
+                        }
+                        if let Some(err) = &ui_state.reject_validation_error {
+                            ui.label(
+                                RichText::new(err)
+                                    .font(FontId::monospace(9.5))
+                                    .color(COL_RED),
+                            );
+                        }
+                    });
+                });
+            });
+    }
+}
+
+fn draw_verification_report_panel(
+    ui: &mut egui::Ui,
+    report: &VerificationReport,
+    ui_state: &mut KanbanUiState,
+) {
+    let overall_col = if report.passed { COL_DONE } else { COL_RED };
+    Frame::new()
+        .fill(Color32::from_rgb(10, 14, 19))
+        .stroke(Stroke::new(1.0, overall_col))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::same(6))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(80.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if report.passed {
+                        format!(
+                            "PASSED ({}/{})",
+                            report.passed_count(),
+                            report.steps.len()
+                        )
+                    } else {
+                        format!(
+                            "FAILED ({}/{})",
+                            report.passed_count(),
+                            report.steps.len()
+                        )
+                    })
+                    .font(FontId::monospace(10.0))
+                    .strong()
+                    .color(overall_col),
+                );
+                if let Some(sha) = &report.head_commit {
+                    ui.label(
+                        RichText::new(format!("@ {sha}"))
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+            ui.add_space(3.0);
+
+            for (idx, step) in report.steps.iter().enumerate() {
+                let scol = if step.passed { COL_DONE } else { COL_RED };
+                let tag = if step.passed {
+                    "PASS"
+                } else if step.timed_out {
+                    "TIME"
+                } else {
+                    "FAIL"
+                };
+                let expanded = ui_state.review_expanded_verify_step == Some(idx);
+                let has_output =
+                    !step.stderr.trim().is_empty() || !step.stdout.trim().is_empty();
+                let header = format!(
+                    "{}[{tag}] {} ({}ms)",
+                    if has_output {
+                        if expanded { "▼ " } else { "▶ " }
+                    } else {
+                        "  "
+                    },
+                    step.name,
+                    step.duration_ms
+                );
+                let resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(header)
+                                .font(FontId::monospace(9.8))
+                                .color(scol),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(&step.command);
+                if has_output && resp.clicked() {
+                    ui_state.review_expanded_verify_step = if expanded { None } else { Some(idx) };
+                }
+
+                if expanded || (!step.passed && ui_state.review_expanded_verify_step.is_none()) {
+                    let snippet = if !step.stderr.trim().is_empty() {
+                        step.stderr.trim()
+                    } else {
+                        step.stdout.trim()
+                    };
+                    if !snippet.is_empty() {
+                        Frame::new()
+                            .fill(Color32::from_rgb(16, 12, 14))
+                            .stroke(Stroke::new(0.7, BORDER_SUBTLE))
+                            .inner_margin(Margin::same(4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(truncate_right(snippet, 420))
+                                        .font(FontId::monospace(9.0))
+                                        .color(if step.passed {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            COL_RED_SOFT
+                                        }),
+                                );
+                            });
+                    }
+                }
+            }
+        });
+}
+
+fn draw_diff_viewer_pane(
+    ui: &mut egui::Ui,
+    review_preview: Option<&ReviewPreview>,
+    review_loading: bool,
+    ui_state: &mut KanbanUiState,
+) {
+    let Some(preview) = review_preview else {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                RichText::new(if review_loading {
+                    "COMPUTING GIT DIFF, COMMITS, AND DRY-RUN MERGE CHECK..."
+                } else {
+                    "NO REVIEW PREVIEW LOADED YET"
+                })
+                .font(FontId::monospace(12.0))
+                .color(TEXT_MUTED),
+            );
+        });
+        return;
+    };
+
+    // Scope Header + Filter pill
+    ui.horizontal(|ui| {
+        let scope_label = if let Some(sha) = &preview.selected_commit {
+            let subj = preview
+                .commits
+                .iter()
+                .find(|c| &c.sha == sha)
+                .map(|c| format!("{} — {}", c.short_sha, c.subject))
+                .unwrap_or_else(|| sha.clone());
+            format!("COMMIT DIFF: {subj}")
+        } else if preview.showing_uncommitted_diff {
+            "UNCOMMITTED WORKING TREE DIFF (HEAD)".to_string()
+        } else {
+            format!("BRANCH DIFF ({}...HEAD)", preview.base_branch)
+        };
+        ui.label(
+            RichText::new(scope_label)
+                .font(FontId::monospace(11.0))
+                .strong()
+                .color(TEXT_BRIGHT),
+        );
+        if let Some(sel_file) = ui_state.review_selected_file.clone() {
+            ui.add_space(6.0);
+            mini_tag(ui, &format!("FILE: {sel_file}"), COL_PHOSPHOR);
+            if ui
+                .button(
+                    RichText::new("[ALL FILES]")
+                        .font(FontId::monospace(9.5))
+                        .color(TEXT_SECONDARY),
+                )
+                .clicked()
+            {
+                ui_state.review_selected_file = None;
+            }
+        }
+    });
+
+    // Conflict or Dirty alerts right above the diff!
+    match &preview.merge_readiness {
+        MergeReadiness::Conflict { files, detail } => {
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(CARD_BG_BLOCKED)
+                .stroke(Stroke::new(1.2, COL_RED))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 2.0).max(100.0));
+                    ui.label(
+                        RichText::new(format!(
+                            "! MERGE CONFLICT PREDICTED AGAINST `{}`: {}",
+                            preview.base_branch,
+                            if files.is_empty() {
+                                detail.clone()
+                            } else {
+                                files.join(", ")
+                            }
+                        ))
+                        .font(FontId::monospace(10.0))
+                        .strong()
+                        .color(COL_RED_SOFT),
+                    );
+                });
+        }
+        MergeReadiness::DirtyWorktree { files } => {
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(Color32::from_rgb(56, 36, 14))
+                .stroke(Stroke::new(1.1, COL_PROG))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 2.0).max(100.0));
+                    ui.label(
+                        RichText::new(format!(
+                            "! WORKTREE HAS {} UNCOMMITTED FILE(S): {}",
+                            files.len(),
+                            files.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                        ))
+                        .font(FontId::monospace(10.0))
+                        .color(COL_PROG),
+                    );
+                });
+        }
+        _ => {}
+    }
+
+    if let Some(err) = &preview.error {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Git preview notice: {err}"))
+                .font(FontId::monospace(10.5))
+                .color(COL_PROG),
+        );
+    }
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    let visible_diffs: Vec<&ReviewFileDiff> = preview
+        .diff_files
+        .iter()
+        .filter(|d| {
+            ui_state
+                .review_selected_file
+                .as_deref()
+                .is_none_or(|f| d.path == f)
+        })
+        .collect();
+
+    if visible_diffs.is_empty() {
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("No diff hunks to display for the selected scope.")
+                .font(FontId::monospace(11.0))
+                .color(TEXT_MUTED),
+        );
+        return;
+    }
+
+    ScrollArea::both()
+        .id_salt("review_surface_diff_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for file_diff in visible_diffs {
+                draw_diff_file_block(ui, file_diff);
+                ui.add_space(8.0);
+            }
+            if preview.diff_truncated {
+                ui.label(
+                    RichText::new(
+                        "[diff truncated for UI responsiveness — select individual files or commits on the left]",
+                    )
+                    .font(FontId::monospace(10.0))
+                    .color(COL_PROG),
+                );
+            }
+        });
+}
+
+fn draw_diff_file_block(ui: &mut egui::Ui, file_diff: &ReviewFileDiff) {
+    let st_col = file_status_color(&file_diff.status);
+    Frame::new()
+        .fill(Color32::from_rgb(10, 14, 19))
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            // File header strip
+            Frame::new()
+                .fill(Color32::from_rgb(18, 25, 34))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        mini_tag(ui, &file_diff.status, st_col);
+                        ui.label(
+                            RichText::new(&file_diff.path)
+                                .font(FontId::monospace(10.8))
+                                .strong()
+                                .color(TEXT_BRIGHT),
+                        );
+                        if !file_diff.is_binary {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!("+{}", file_diff.additions))
+                                    .font(FontId::monospace(10.0))
+                                    .color(DIFF_ADD_FG),
+                            );
+                            ui.label(
+                                RichText::new(format!("-{}", file_diff.deletions))
+                                    .font(FontId::monospace(10.0))
+                                    .color(DIFF_DEL_FG),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("(binary)")
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                });
+
+            // Unified diff lines
+            Frame::new()
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.5;
+                    for line in &file_diff.lines {
+                        let (fg, bg) = if line.starts_with("@@") {
+                            (DIFF_HUNK_FG, Some(DIFF_HUNK_BG))
+                        } else if line.starts_with("diff --git")
+                            || line.starts_with("index ")
+                            || line.starts_with("--- ")
+                            || line.starts_with("+++ ")
+                        {
+                            (DIFF_META_FG, None)
+                        } else if line.starts_with('+') {
+                            (DIFF_ADD_FG, Some(DIFF_ADD_BG))
+                        } else if line.starts_with('-') {
+                            (DIFF_DEL_FG, Some(DIFF_DEL_BG))
+                        } else {
+                            (TEXT_SECONDARY, None)
+                        };
+
+                        let mut rt = RichText::new(line).font(FontId::monospace(10.5)).color(fg);
+                        if let Some(bg_col) = bg {
+                            rt = rt.background_color(bg_col);
+                        }
+                        ui.add(egui::Label::new(rt).extend());
+                    }
+                    if file_diff.truncated {
+                        ui.label(
+                            RichText::new("... (file diff truncated) ...")
+                                .font(FontId::monospace(9.5))
+                                .color(COL_PROG),
+                        );
+                    }
+                });
+        });
+}
+
+fn selectable_row(ui: &mut egui::Ui, label: &str, active: bool, accent: Color32) -> bool {
+    let fill = if active {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36)
+    } else {
+        Color32::from_rgb(14, 19, 25)
+    };
+    let stroke = if active { accent } else { BORDER_SUBTLE };
+    let text_col = if active { TEXT_BRIGHT } else { TEXT_SECONDARY };
+    let resp = Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(if active { 1.1 } else { 0.7 }, stroke))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(80.0));
+            ui.label(
+                RichText::new(label)
+                    .font(FontId::monospace(9.8))
+                    .color(text_col),
+            );
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.add_space(3.0);
+    resp.clicked()
+}
+
+fn draw_gate_config_modal(
+    ctx: &Context,
+    ui_state: &mut KanbanUiState,
+    actions: &mut Vec<HudAction>,
+) {
+    egui::Area::new(egui::Id::unique("kanban_gate_config_modal"))
+        .fade_in(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(MODAL_BG)
+                .stroke(Stroke::new(1.6, COL_REV))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(560.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("VERIFICATION GATE & PRE-HUMAN QA CONFIG")
+                                .font(FontId::monospace(13.0))
+                                .strong()
+                                .color(COL_REV),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(
+                                    RichText::new("[×]")
+                                        .font(FontId::monospace(11.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .clicked()
+                            {
+                                ui_state.gate_config_modal_open = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    let form = &mut ui_state.gate_config_form;
+
+                    ui.checkbox(
+                        &mut form.require_clean_worktree,
+                        RichText::new(
+                            "Require clean git working tree before review (bounce uncommitted changes)",
+                        )
+                        .font(FontId::monospace(10.8))
+                        .color(TEXT_BRIGHT),
+                    );
+
+                    ui.add_space(6.0);
+                    field_label(
+                        ui,
+                        "VERIFICATION COMMANDS (run sequentially on `board review`; failures bounce stderr to agent):",
+                    );
+                    ui.add_space(3.0);
+
+                    let mut remove_idx: Option<usize> = None;
+                    for (idx, row) in form.commands.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut row.name)
+                                    .desired_width(95.0)
+                                    .font(FontId::monospace(10.5))
+                                    .hint_text("name"),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut row.command)
+                                    .desired_width(345.0)
+                                    .font(FontId::monospace(10.5))
+                                    .hint_text("e.g. cargo test --workspace"),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut row.timeout_secs_str)
+                                    .desired_width(48.0)
+                                    .font(FontId::monospace(10.5))
+                                    .hint_text("300"),
+                            )
+                            .on_hover_text("Timeout in seconds");
+                            if ui
+                                .button(
+                                    RichText::new("×")
+                                        .font(FontId::monospace(10.5))
+                                        .color(COL_RED),
+                                )
+                                .clicked()
+                            {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(idx) = remove_idx {
+                        form.commands.remove(idx);
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let presets = [
+                            ("+ cargo check", "check", "cargo check --workspace"),
+                            ("+ cargo test", "test", "cargo test --workspace"),
+                            (
+                                "+ cargo clippy",
+                                "clippy",
+                                "cargo clippy --workspace --all-targets -- -D warnings",
+                            ),
+                            ("+ custom", "", ""),
+                        ];
+                        for (lbl, name, cmd) in presets {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lbl)
+                                            .font(FontId::monospace(9.8))
+                                            .color(COL_PHOSPHOR),
+                                    )
+                                    .fill(Color32::from_rgb(16, 26, 30))
+                                    .stroke(Stroke::new(0.8, COL_PHOSPHOR)),
+                                )
+                                .clicked()
+                            {
+                                form.commands.push(GateCommandDraft {
+                                    name: name.to_string(),
+                                    command: cmd.to_string(),
+                                    timeout_secs_str: "300".to_string(),
+                                });
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.checkbox(
+                        &mut form.pre_review_enabled,
+                        RichText::new(
+                            "Enable Automated Pre-Human Reviewer / QA / Breaker Agent Stage",
+                        )
+                        .font(FontId::monospace(11.0))
+                        .strong()
+                        .color(COL_REV),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "After verification passes, launches an independent second-pass QA/breaker agent before escalating to a human.",
+                        )
+                        .font(FontId::monospace(9.5))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            field_label(ui, "QA ROLE:");
+                            ui.add(
+                                TextEdit::singleline(&mut form.pre_review_role)
+                                    .desired_width(140.0)
+                                    .font(FontId::monospace(10.5)),
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            field_label(ui, "MAX BOUNCE ROUNDS:");
+                            ui.add(
+                                TextEdit::singleline(&mut form.pre_review_max_rounds_str)
+                                    .desired_width(60.0)
+                                    .font(FontId::monospace(10.5)),
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            field_label(ui, "REVIEWER HARNESS:");
+                            ui.horizontal(|ui| {
+                                for preset in ["inherit", "agy", "claude", "codex", "mock"] {
+                                    let active = form
+                                        .pre_review_harness
+                                        .eq_ignore_ascii_case(preset);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(preset)
+                                                    .font(FontId::monospace(9.5))
+                                                    .color(if active {
+                                                        COL_REV
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgb(28, 22, 42)
+                                            } else {
+                                                Color32::from_rgb(16, 22, 28)
+                                            })
+                                            .stroke(Stroke::new(
+                                                0.9,
+                                                if active { COL_REV } else { BORDER_SUBTLE },
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        form.pre_review_harness = preset.to_string();
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(5.0);
+                    field_label(ui, "CUSTOM QA / BREAKER INSTRUCTIONS (OPTIONAL):");
+                    ui.add(
+                        TextEdit::multiline(&mut form.pre_review_instructions)
+                            .desired_rows(2)
+                            .desired_width(530.0)
+                            .font(FontId::monospace(10.5))
+                            .hint_text(
+                                "e.g. Try to break edge cases, check error handling, verify test coverage...",
+                            ),
+                    );
+
+                    if let Some(err) = &form.validation_error {
+                        ui.add_space(5.0);
+                        ui.label(
+                            RichText::new(err)
+                                .font(FontId::monospace(10.0))
+                                .color(COL_RED),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if action_btn(ui, "[SAVE GATE CONFIG]", COL_DONE)
+                            && let Some(cfg) = form.try_build_config()
+                        {
+                            actions.push(HudAction::KanbanSaveVerificationConfig(cfg));
+                            ui_state.gate_config_modal_open = false;
+                        }
+                        if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
+                            ui_state.gate_config_modal_open = false;
                         }
                     });
                 });
@@ -2195,5 +3898,39 @@ mod tests {
         assert!((mid_y - 163.0).abs() < 0.01);
         let bot_y = insertion_indicator_y(2, &rects, 6.0).unwrap();
         assert!(bot_y > 226.0);
+    }
+
+    #[test]
+    fn gate_config_form_roundtrips_and_validates_inputs() {
+        let mut form = GateConfigForm::default();
+        assert!(form.require_clean_worktree);
+        assert!(!form.pre_review_enabled);
+
+        form.commands.push(GateCommandDraft {
+            name: "test".to_string(),
+            command: "cargo test --workspace".to_string(),
+            timeout_secs_str: "180".to_string(),
+        });
+        form.pre_review_enabled = true;
+        form.pre_review_harness = "claude".to_string();
+        form.pre_review_role = "security-qa".to_string();
+        form.pre_review_max_rounds_str = "3".to_string();
+        form.pre_review_instructions = "Try breaking edge cases".to_string();
+
+        let cfg = form.try_build_config().expect("valid gate config");
+        assert_eq!(cfg.commands.len(), 1);
+        assert_eq!(cfg.commands[0].timeout_secs, 180);
+        assert!(cfg.pre_review.enabled);
+        assert_eq!(cfg.pre_review.harness.as_deref(), Some("claude"));
+        assert_eq!(cfg.pre_review.role, "security-qa");
+        assert_eq!(cfg.pre_review.max_rounds, 3);
+
+        let rt = GateConfigForm::from_config(&cfg);
+        assert_eq!(rt.commands.len(), 1);
+        assert_eq!(rt.pre_review_harness, "claude");
+
+        form.pre_review_max_rounds_str = "0".to_string();
+        assert!(form.try_build_config().is_none());
+        assert!(form.validation_error.is_some());
     }
 }

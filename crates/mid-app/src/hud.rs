@@ -13,7 +13,7 @@ use mid_core::{
     AdapterStatus, AgentCounts, AgentSession, AgentState, HostInfo, OfficeLayout, PlayerState,
     WorkerBreakPhase, WorkerBreakSim,
 };
-use mid_kanban::{BoardSnapshot, CardEvent, NewCardRequest};
+use mid_kanban::{BoardSnapshot, CardEvent, NewCardRequest, ReviewPreview, VerificationConfig};
 use mid_voice::VoiceState;
 use std::collections::HashMap;
 
@@ -85,6 +85,17 @@ pub enum HudAction {
     KanbanCleanupWorktree(String),
     KanbanSweep,
     KanbanAttachTerminal(String),
+    KanbanOpenReviewSurface(String),
+    KanbanCloseReviewSurface,
+    KanbanSelectReviewCommit {
+        card_id: String,
+        commit: Option<String>,
+    },
+    KanbanRefreshReviewPreview(String),
+    KanbanRunVerification(String),
+    KanbanSaveVerificationConfig(VerificationConfig),
+    KanbanDispatchPreReview(String),
+    KanbanEscalatePreReview(String),
     SelectCfoOffice,
     OpenCfoOffice,
     CloseCfoOffice,
@@ -121,6 +132,9 @@ pub struct HudState<'a> {
     pub cfo_ui: &'a mut CfoUiState,
     pub kanban_snapshot: Option<&'a BoardSnapshot>,
     pub kanban_selected_events: &'a [CardEvent],
+    pub kanban_review_preview: Option<&'a ReviewPreview>,
+    pub kanban_review_loading: bool,
+    pub kanban_verify_running: bool,
     pub kanban_ui: &'a mut KanbanUiState,
     pub terminal_snapshot: Option<&'a TerminalRenderSnapshot>,
     pub terminal_focused: bool,
@@ -221,6 +235,9 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
             state.viewport_h,
             state.kanban_snapshot,
             state.kanban_selected_events,
+            state.kanban_review_preview,
+            state.kanban_review_loading,
+            state.kanban_verify_running,
             state.sessions,
             state.kanban_ui,
             &mut actions,

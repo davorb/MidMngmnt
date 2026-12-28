@@ -1094,6 +1094,13 @@ mod tests {
             blocked_kind: None,
             blocked_at: None,
             sort_order: 0,
+            review_stage: mid_kanban::ReviewStage::None,
+            reviewer_session_id: None,
+            pre_review_rounds: 0,
+            pre_review_summary: None,
+            pending_review_summary: None,
+            pending_review_diff_ref: None,
+            verification_commands: None,
             created_at,
             updated_at,
         }
