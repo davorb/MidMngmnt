@@ -23,8 +23,8 @@ use mid_core::{
 use mid_kanban::{
     ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent, CardStatus,
     DEFAULT_IDLE_BLOCK_GRACE, DispatchOutcome, FactoryConfig, FactoryDispatcher,
-    HerdrLauncherConfig, KanbanError, MonitorHandle, NewCardRequest, SessionLauncher,
-    format_blocked_reason, now_epoch_secs,
+    HerdrLauncherConfig, KanbanError, NewCardRequest, SessionLauncher, format_blocked_reason,
+    now_epoch_secs,
 };
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
@@ -254,7 +254,9 @@ struct KanbanBgMessage {
     selected_events: Vec<CardEvent>,
     swept_count: usize,
     attention_flagged: usize,
-    auto_dispatched: Option<(DispatchOutcome, Option<MonitorHandle>)>,
+    recovered_leases: usize,
+    failed_sessions: usize,
+    auto_dispatched: Option<DispatchOutcome>,
     auto_dispatch_deferred: Option<String>,
     auto_dispatch_error: Option<String>,
 }
@@ -298,7 +300,6 @@ pub struct MidMngmntCore {
     kanban_bg_tx: Sender<KanbanBgMessage>,
     kanban_bg_rx: Receiver<KanbanBgMessage>,
     kanban_bg_in_flight: Arc<AtomicBool>,
-    pub kanban_monitors: HashMap<String, MonitorHandle>,
     kanban_idle_timers: HashMap<String, f32>,
     kanban_auto_blocked_cards: HashSet<String>,
     pub terminal_view: Option<ActiveTerminalView>,
@@ -426,7 +427,6 @@ impl MidMngmntCore {
             kanban_bg_tx,
             kanban_bg_rx,
             kanban_bg_in_flight: Arc::new(AtomicBool::new(false)),
-            kanban_monitors: HashMap::new(),
             kanban_idle_timers: HashMap::new(),
             kanban_auto_blocked_cards: HashSet::new(),
             terminal_view: None,
@@ -699,9 +699,18 @@ impl MidMngmntCore {
         std::thread::spawn(move || {
             let mut swept_count = 0usize;
             let mut attention_flagged = 0usize;
-            if run_sweep && let Ok(outcomes) = disp.sweep_and_reconcile() {
-                swept_count = outcomes.len();
-                attention_flagged = outcomes.iter().filter(|o| o.needs_human_attention).count();
+            let mut recovered_leases = 0usize;
+            let mut failed_sessions = 0usize;
+            if run_sweep {
+                if let Ok((rec, outcomes)) = disp.sweep_and_reconcile_detailed() {
+                    recovered_leases = rec.leases_recovered.len();
+                    failed_sessions = rec.failed.len();
+                    swept_count = outcomes.len();
+                    attention_flagged = outcomes.iter().filter(|o| o.needs_human_attention).count();
+                }
+            } else if let Ok(rec) = disp.reconcile_active_sessions() {
+                recovered_leases = rec.leases_recovered.len();
+                failed_sessions = rec.failed.len();
             }
 
             let mut auto_dispatched = None;
@@ -723,15 +732,7 @@ impl MidMngmntCore {
                     const OWNER: &str = "midmngmnt-ui";
                     match disp.dispatch_next(OWNER) {
                         Ok(outcome) => {
-                            let monitor = outcome.session.herdr_session_id.clone().map(|sid| {
-                                disp.spawn_monitor(
-                                    outcome.card.id.clone(),
-                                    OWNER.to_string(),
-                                    sid,
-                                    None,
-                                )
-                            });
-                            auto_dispatched = Some((outcome, monitor));
+                            auto_dispatched = Some(outcome);
                         }
                         Err(KanbanError::NothingToClaim | KanbanError::WipLimitReached { .. }) => {}
                         Err(KanbanError::ResourceGateDenied(reason)) => {
@@ -755,6 +756,8 @@ impl MidMngmntCore {
                 selected_events,
                 swept_count,
                 attention_flagged,
+                recovered_leases,
+                failed_sessions,
                 auto_dispatched,
                 auto_dispatch_deferred,
                 auto_dispatch_error,
@@ -1049,12 +1052,9 @@ impl MidMngmntCore {
 
         // Apply any completed background Kanban snapshot/sweep/auto-dispatch update without hitching the render loop.
         while let Ok(msg) = self.kanban_bg_rx.try_recv() {
-            if let Some((outcome, monitor)) = msg.auto_dispatched {
+            if let Some(outcome) = msg.auto_dispatched {
                 self.kanban_auto_dispatch_cooldown = 0.0;
                 self.kanban_last_auto_defer_reason = None;
-                if let Some(handle) = monitor {
-                    self.kanban_monitors.insert(outcome.card.id.clone(), handle);
-                }
                 self.kanban_status_feedback(
                     format!(
                         "AUTO-DISPATCHED {} ({}) -> {:?}",
@@ -1077,7 +1077,6 @@ impl MidMngmntCore {
                 self.kanban_status_feedback(format!("Auto-dispatch failed: {err}"), true);
             }
             if let Some(snap) = msg.snapshot {
-                self.prune_inactive_kanban_monitors(&snap);
                 self.kanban_snapshot = Some(snap);
             }
             if msg.selected_card_id == self.kanban_ui.selected_card_id {
@@ -1092,6 +1091,20 @@ impl MidMngmntCore {
                 } else {
                     format!("KANBAN SWEEP: {} EXPIRED LEASE(S) REQUEUED", msg.swept_count)
                 };
+                self.kanban_ui.last_status_banner = Some(text.clone());
+                self.set_toast(text, 5.0);
+            } else if msg.failed_sessions > 0 {
+                let text = format!(
+                    "KANBAN MONITOR: {} SESSION(S) EXITED -> REQUEUED",
+                    msg.failed_sessions
+                );
+                self.kanban_ui.last_status_banner = Some(text.clone());
+                self.set_toast(text, 5.0);
+            } else if msg.recovered_leases > 0 {
+                let text = format!(
+                    "KANBAN MONITOR: RECOVERED {} LIVE SESSION LEASE(S)",
+                    msg.recovered_leases
+                );
                 self.kanban_ui.last_status_banner = Some(text.clone());
                 self.set_toast(text, 5.0);
             }
@@ -1621,27 +1634,6 @@ impl MidMngmntCore {
         }
     }
 
-    fn spawn_kanban_monitor_for_outcome(
-        &mut self,
-        disp: &Arc<FactoryDispatcher>,
-        owner: &str,
-        outcome: &mid_kanban::DispatchOutcome,
-    ) {
-        if let Some(sid) = outcome.session.herdr_session_id.clone() {
-            let handle =
-                disp.spawn_monitor(outcome.card.id.clone(), owner.to_string(), sid, None);
-            self.kanban_monitors.insert(outcome.card.id.clone(), handle);
-        }
-    }
-
-    fn prune_inactive_kanban_monitors(&mut self, snap: &BoardSnapshot) {
-        self.kanban_monitors.retain(|card_id, _| {
-            snap.cards
-                .iter()
-                .any(|c| c.id == *card_id && c.status == mid_kanban::CardStatus::InProgress)
-        });
-    }
-
     fn kanban_set_auto_dispatch(&mut self, enabled: bool) {
         let Some(svc) = self.kanban_service.clone() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
@@ -1713,7 +1705,6 @@ impl MidMngmntCore {
         const OWNER: &str = "midmngmnt-ui";
         match disp.dispatch_next(OWNER) {
             Ok(outcome) => {
-                self.spawn_kanban_monitor_for_outcome(&disp, OWNER, &outcome);
                 self.kanban_ui.selected_card_id = Some(outcome.card.id.clone());
                 self.refresh_kanban_now();
                 self.kanban_status_feedback(
@@ -1736,7 +1727,6 @@ impl MidMngmntCore {
         const OWNER: &str = "midmngmnt-ui";
         match disp.dispatch_card(card_id, OWNER) {
             Ok(outcome) => {
-                self.spawn_kanban_monitor_for_outcome(&disp, OWNER, &outcome);
                 self.kanban_ui.selected_card_id = Some(outcome.card.id.clone());
                 self.refresh_kanban_now();
                 self.kanban_status_feedback(
@@ -1789,7 +1779,6 @@ impl MidMngmntCore {
         let actor = Self::default_human_actor();
         match disp.approve(card_id, &actor, note) {
             Ok(outcome) => {
-                self.kanban_monitors.remove(&outcome.card.id);
                 if let Some(closed_sid) = outcome.closed_session_id.as_deref() {
                     self.clear_closed_session_selection(closed_sid);
                 }
@@ -1833,7 +1822,6 @@ impl MidMngmntCore {
         const OWNER: &str = "midmngmnt-ui";
         match disp.reject_and_resume(card_id, &actor, note, OWNER) {
             Ok(outcome) => {
-                self.spawn_kanban_monitor_for_outcome(&disp, OWNER, &outcome);
                 self.refresh_kanban_now();
                 let strat = outcome
                     .resume_strategy
@@ -2065,19 +2053,37 @@ impl MidMngmntCore {
             self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
-        match disp.sweep_and_reconcile() {
-            Ok(outcomes) => {
+        match disp.sweep_and_reconcile_detailed() {
+            Ok((reconciled, outcomes)) => {
                 self.refresh_kanban_now();
+                let mut parts = Vec::new();
+                if !reconciled.leases_recovered.is_empty() {
+                    parts.push(format!(
+                        "{} LEASE(S) RECOVERED",
+                        reconciled.leases_recovered.len()
+                    ));
+                }
+                if !reconciled.failed.is_empty() {
+                    parts.push(format!("{} EXITED -> REQUEUED", reconciled.failed.len()));
+                }
                 if outcomes.is_empty() {
-                    self.kanban_status_feedback("SWEEP COMPLETE: 0 EXPIRED LEASES", false);
+                    if parts.is_empty() {
+                        self.kanban_status_feedback("SWEEP COMPLETE: 0 EXPIRED LEASES", false);
+                    } else {
+                        self.kanban_status_feedback(
+                            format!("RECONCILE COMPLETE: {}", parts.join(", ")),
+                            !reconciled.failed.is_empty(),
+                        );
+                    }
                 } else {
                     let attn = outcomes.iter().filter(|o| o.needs_human_attention).count();
+                    parts.push(format!(
+                        "{} EXPIRED ({} FLAGGED ATTENTION)",
+                        outcomes.len(),
+                        attn
+                    ));
                     self.kanban_status_feedback(
-                        format!(
-                            "SWEEP: {} EXPIRED ({} FLAGGED ATTENTION)",
-                            outcomes.len(),
-                            attn
-                        ),
+                        format!("SWEEP: {}", parts.join(" | ")),
                         attn > 0,
                     );
                 }
@@ -3507,7 +3513,6 @@ impl ApplicationHandler for WindowedApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.core.close_inspect();
-                self.core.kanban_monitors.clear();
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
@@ -4440,7 +4445,7 @@ mod tests {
         core.handle_shortcut_key(KeyCode::KeyB);
         assert!(core.kanban_open);
 
-        // 5. UI dispatch & reject_and_resume spawn active heartbeat/exit monitors on MidMngmntCore.
+        // 5. UI dispatch persists session & lease state for stateless background reconciliation.
         let svc = core.kanban_service.clone().unwrap();
         let direct_disp = Arc::new(FactoryDispatcher::new(
             Arc::clone(&svc),
@@ -4464,15 +4469,16 @@ mod tests {
             .clone();
 
         core.handle_hud_actions(vec![HudAction::KanbanDispatchCard(cid2.clone())]);
+        let dispatched = svc.get_card(&cid2).unwrap();
+        assert_eq!(dispatched.status, CardStatus::InProgress);
         assert!(
-            core.kanban_monitors.contains_key(&cid2),
-            "dispatching a card from UI must spawn and track a MonitorHandle"
+            dispatched.herdr_session_id.is_some(),
+            "dispatching a card from UI must persist herdr_session_id for stateless reconciliation"
         );
-        core.kanban_monitors.clear();
     }
 
     #[test]
-    fn kanban_ui_approve_closes_dispatched_session_and_clears_monitor() {
+    fn kanban_ui_approve_closes_dispatched_session_and_clears_session_link() {
         let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
         let mut fcfg = FactoryConfig::for_dir(
             core.cfg.kanban_state_dir.clone().unwrap(),
@@ -4520,7 +4526,6 @@ mod tests {
             launcher.session_state(&sid).unwrap(),
             mid_kanban::SessionState::Running
         );
-        assert!(core.kanban_monitors.contains_key(&cid));
 
         // Agent submits for review -> session stays live while awaiting human decision.
         svc.submit_review(&cid, &ActorKind::agent("midmngmnt-ui"), "Ready", None)
@@ -4531,7 +4536,7 @@ mod tests {
             mid_kanban::SessionState::Running
         );
 
-        // Human approves via UI -> card moves to DONE, session is closed, monitor is removed.
+        // Human approves via UI -> card moves to DONE and session is closed.
         core.handle_hud_actions(vec![HudAction::KanbanApproveCard {
             card_id: cid.clone(),
             note: Some("Looks good".to_string()),
@@ -4539,7 +4544,6 @@ mod tests {
         let done_card = svc.get_card(&cid).unwrap();
         assert_eq!(done_card.status, mid_kanban::CardStatus::Done);
         assert!(done_card.herdr_session_id.is_none());
-        assert!(!core.kanban_monitors.contains_key(&cid));
         assert!(matches!(
             launcher.session_state(&sid).unwrap(),
             mid_kanban::SessionState::Exited { .. }
@@ -4698,9 +4702,8 @@ mod tests {
         let mut card1_dispatched = false;
         for _ in 0..40 {
             core.update(0.05);
-            if svc.get_card(&cid1).unwrap().status == CardStatus::InProgress
-                && core.kanban_monitors.contains_key(&cid1)
-            {
+            let c1 = svc.get_card(&cid1).unwrap();
+            if c1.status == CardStatus::InProgress && c1.herdr_session_id.is_some() {
                 card1_dispatched = true;
                 break;
             }
@@ -4708,7 +4711,7 @@ mod tests {
         }
         assert!(
             card1_dispatched,
-            "enabling auto-dispatch should dispatch the first eligible TODO card and track its monitor"
+            "enabling auto-dispatch should dispatch the first eligible TODO card and link its session"
         );
         assert_eq!(
             svc.get_card(&cid2).unwrap().status,
@@ -4748,9 +4751,8 @@ mod tests {
         let mut card2_dispatched = false;
         for _ in 0..40 {
             core.update(0.05);
-            if svc.get_card(&cid2).unwrap().status == CardStatus::InProgress
-                && core.kanban_monitors.contains_key(&cid2)
-            {
+            let c2 = svc.get_card(&cid2).unwrap();
+            if c2.status == CardStatus::InProgress && c2.herdr_session_id.is_some() {
                 card2_dispatched = true;
                 break;
             }
@@ -4761,9 +4763,8 @@ mod tests {
             "re-enabling auto-dispatch should dispatch card 2 once a WIP slot is available"
         );
 
-        // Clean up background processes and monitor threads cleanly.
+        // Clean up background processes cleanly.
         let sid2 = svc.get_card(&cid2).unwrap().herdr_session_id.clone();
-        core.kanban_monitors.clear();
         if let Some(s) = sid1 {
             let _ = launcher.terminate(&s);
         }
@@ -4880,9 +4881,8 @@ mod tests {
         let mut card1_dispatched = false;
         for _ in 0..40 {
             core.update(0.05);
-            if svc.get_card(&cid1).unwrap().status == CardStatus::InProgress
-                && core.kanban_monitors.contains_key(&cid1)
-            {
+            let c1 = svc.get_card(&cid1).unwrap();
+            if c1.status == CardStatus::InProgress && c1.herdr_session_id.is_some() {
                 card1_dispatched = true;
                 break;
             }
@@ -4900,9 +4900,8 @@ mod tests {
         let mut card2_dispatched = false;
         for _ in 0..40 {
             core.update(0.05);
-            if svc.get_card(&cid2).unwrap().status == CardStatus::InProgress
-                && core.kanban_monitors.contains_key(&cid2)
-            {
+            let c2 = svc.get_card(&cid2).unwrap();
+            if c2.status == CardStatus::InProgress && c2.herdr_session_id.is_some() {
                 card2_dispatched = true;
                 break;
             }
@@ -4976,15 +4975,121 @@ mod tests {
             "raising user WIP limit to 8 must NOT override CPU resource gate"
         );
 
-        // Clean up background processes and monitors.
+        // Clean up background processes.
         let sid1 = hot_svc.get_card(&cid1).unwrap().herdr_session_id.clone();
         let sid2 = hot_svc.get_card(&cid2).unwrap().herdr_session_id.clone();
-        core.kanban_monitors.clear();
         if let Some(s) = sid1 {
             let _ = launcher.terminate(&s);
         }
         if let Some(s) = sid2 {
             let _ = launcher.terminate(&s);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kanban_ui_restart_recovers_live_session_without_killing_and_detects_exit() {
+        let cfg1 = test_mock_cfg(false, false, false);
+        let state_dir = cfg1.kanban_state_dir.clone().unwrap();
+
+        let make_factory = |dir: &PathBuf| {
+            let mut fcfg = FactoryConfig::for_dir(dir.clone(), "ui-restart-host");
+            fcfg.harnesses.insert(
+                "ui-sleep".to_string(),
+                mid_kanban::HarnessConfig {
+                    name: "ui-sleep".to_string(),
+                    executable: "sh".to_string(),
+                    args_template: vec!["-c".into(), "sleep 30".into()],
+                    prompt_delivery: mid_kanban::PromptDelivery::StdinFile,
+                    resume_flag: None,
+                    cooldown_secs: 0,
+                    env: std::collections::BTreeMap::new(),
+                },
+            );
+            let svc = Arc::new(
+                BoardService::with_probe(fcfg, Arc::new(mid_kanban::StaticResourceProbe::healthy()))
+                    .unwrap(),
+            );
+            let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
+            let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
+            (svc, launcher, disp)
+        };
+
+        // 1. UI instance #1 dispatches a card (launching a real OS child process).
+        let mut core1 = MidMngmntCore::new(cfg1);
+        let (svc1, launcher1, disp1) = make_factory(&state_dir);
+        core1.kanban_service = Some(Arc::clone(&svc1));
+        core1.kanban_dispatcher = Some(disp1);
+        core1.refresh_kanban_now();
+
+        let mut req = NewCardRequest::new("Survive UI Restart", "Keep running across restart", "/tmp");
+        req.use_worktree = Some(false);
+        req.harness = Some("ui-sleep".to_string());
+        core1.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
+        let cid = svc1.list_cards(None).unwrap()[0].id.clone();
+        core1.handle_hud_actions(vec![HudAction::KanbanDispatchCard(cid.clone())]);
+        let sid = svc1.get_card(&cid).unwrap().herdr_session_id.unwrap();
+
+        // Simulate UI #1 closing and staying closed past the 90s lease window!
+        let expired_ts = now_epoch_secs() - 300;
+        svc1.heartbeat_at(&cid, "midmngmnt-ui", expired_ts).unwrap();
+        assert!(
+            svc1.get_card(&cid).unwrap().lease_expires_at.unwrap() < now_epoch_secs(),
+            "lease must be expired before UI #2 starts"
+        );
+        drop(core1);
+
+        // 2. UI instance #2 boots fresh against the same SQLite state with an empty launcher.
+        let mut cfg2 = test_mock_cfg(false, false, false);
+        cfg2.kanban_state_dir = Some(state_dir.clone());
+        let mut core2 = MidMngmntCore::new(cfg2);
+        let (svc2, launcher2, disp2) = make_factory(&state_dir);
+        core2.kanban_service = Some(Arc::clone(&svc2));
+        core2.kanban_dispatcher = Some(disp2);
+        core2.refresh_kanban_now();
+
+        // Trigger the periodic sweep/reconcile tick on UI #2 (>= 10s).
+        core2.kanban_sweep_timer = 10.0;
+        let mut recovered = false;
+        for _ in 0..40 {
+            core2.update(0.05);
+            let c = svc2.get_card(&cid).unwrap();
+            if c.status == CardStatus::InProgress
+                && c.lease_expires_at.is_some_and(|exp| exp > now_epoch_secs())
+            {
+                recovered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            recovered,
+            "restarted UI must recover expired lease for still-live session instead of killing & requeuing it"
+        );
+        let after_recover = svc2.get_card(&cid).unwrap();
+        assert_eq!(after_recover.status, CardStatus::InProgress);
+        assert_eq!(after_recover.retry_count, 0);
+        assert_eq!(
+            launcher2.session_state_for_card(&sid, &cid).unwrap(),
+            mid_kanban::SessionState::Running
+        );
+
+        // 3. Kill the process -> UI #2's stateless background reconcile detects exit and requeues card.
+        let _ = launcher1.terminate(&sid);
+        core2.kanban_refresh_timer = 2.5;
+        let mut requeued = false;
+        for _ in 0..40 {
+            core2.update(0.05);
+            if svc2.get_card(&cid).unwrap().status == CardStatus::Todo {
+                requeued = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            requeued,
+            "restarted UI must detect when a recovered session exits and requeue the card"
+        );
+        assert_eq!(svc2.get_card(&cid).unwrap().retry_count, 1);
     }
 }

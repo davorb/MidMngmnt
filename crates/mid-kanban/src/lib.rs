@@ -14,8 +14,9 @@ pub use dispatcher::{
     ApproveOutcome, AutoSessionLauncher, DEFAULT_HERDR_SPACE_ID, DEFAULT_IDLE_BLOCK_GRACE,
     DirectProcessLauncher, DispatchOutcome, FactoryDispatcher, HERDR_SPACE_LABEL,
     HerdrLauncherConfig, HerdrSessionLauncher, LaunchedSession, MID_HERDR_ENROLLED_LABEL,
-    MonitorHandle, SessionLauncher, SessionState, classify_herdr_terminal_get,
-    format_blocked_reason, resolve_herdr_space_id_from_snapshot,
+    MonitorHandle, ReconcileOutcome, SessionLauncher, SessionState, classify_herdr_terminal_get,
+    classify_herdr_terminal_get_for_card, format_blocked_reason,
+    resolve_herdr_space_id_from_snapshot,
 };
 pub use harness::{
     ConfigurableHarness, DispatchCommand, HarnessAdapter, HarnessConfig, PromptDelivery,
