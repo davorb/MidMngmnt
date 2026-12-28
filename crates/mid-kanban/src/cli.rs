@@ -4,6 +4,7 @@ use crate::dispatcher::{
 };
 use crate::model::{ActorKind, CardStatus, NewCardRequest, ResourceProfile};
 use crate::service::BoardService;
+use crate::verify::VerificationCommand;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use std::ffi::OsString;
@@ -80,6 +81,9 @@ pub enum BoardCommand {
         est_vram_gb: Option<f64>,
         #[arg(long, default_value_t = 2)]
         max_retries: u32,
+        /// Optional per-card verification command override (`name=cmd` or `cmd`; repeatable).
+        #[arg(long = "verify-cmd")]
+        verify_cmds: Vec<String>,
         #[arg(long)]
         actor: Option<String>,
         #[arg(long)]
@@ -268,6 +272,86 @@ pub enum BoardCommand {
         #[arg(long)]
         json: bool,
     },
+
+    /// Run the configured verification gate (clean-worktree + repo checks) on demand for a card.
+    Verify {
+        card_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or update board-level verification commands and optional pre-human reviewer settings.
+    VerifyConfig {
+        /// Require clean git working tree before review (`on` | `off`).
+        #[arg(long)]
+        clean_worktree: Option<String>,
+        /// Add a verification command (`name=cmd` or `cmd`; repeatable).
+        #[arg(long = "add-cmd")]
+        add_cmds: Vec<String>,
+        /// Clear all configured verification commands before applying `--add-cmd`.
+        #[arg(long)]
+        clear_cmds: bool,
+        /// Enable or disable the optional automated pre-human reviewer stage (`on` | `off`).
+        #[arg(long)]
+        pre_review: Option<String>,
+        /// Harness for the automated pre-human reviewer (`inherit` clears override).
+        #[arg(long)]
+        reviewer_harness: Option<String>,
+        /// Role/persona for the automated pre-human reviewer (e.g. `qa-breaker`).
+        #[arg(long)]
+        reviewer_role: Option<String>,
+        /// Custom instructions appended to the automated pre-human reviewer prompt.
+        #[arg(long)]
+        reviewer_instructions: Option<String>,
+        /// Max QA bounce rounds before escalating to human review.
+        #[arg(long)]
+        max_rounds: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview commits, file stats, merge readiness, verification results, and unified diff for a card.
+    Preview {
+        card_id: String,
+        /// Optional commit SHA to inspect a single commit instead of the full branch diff.
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manually dispatch the automated pre-human reviewer / QA / breaker agent for a card.
+    DispatchPreReview {
+        card_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Automated pre-human reviewer PASS verdict: escalate card to human review (`IN_REVIEW`).
+    PreReviewPass {
+        card_id: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Automated pre-human reviewer REJECT verdict: bounce findings back to primary agent (or escalate after max rounds).
+    PreReviewReject {
+        card_id: String,
+        #[arg(long)]
+        findings: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long, default_value = "factory-worker")]
+        owner: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Parse an iterator of CLI args (like `["mid-factory", "board", "status", "--json"]`) and execute.
@@ -319,10 +403,15 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             est_ram_gb,
             est_vram_gb,
             max_retries,
+            verify_cmds,
             actor,
             json,
         } => {
             let actor = parse_or_default_human(actor.as_deref())?;
+            let parsed_verify_cmds: Vec<VerificationCommand> = verify_cmds
+                .iter()
+                .filter_map(|raw| VerificationCommand::parse_spec(raw))
+                .collect();
             let req = NewCardRequest {
                 title,
                 spec,
@@ -336,6 +425,8 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     est_vram_gb,
                 },
                 max_retries: Some(max_retries),
+                verification_commands: (!parsed_verify_cmds.is_empty())
+                    .then_some(parsed_verify_cmds),
             };
             let card = service.create_card(req, &actor)?;
             if json {
@@ -444,13 +535,21 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             json,
         } => {
             let actor = ActorKind::parse_actor(&actor)?;
-            let card = service.submit_review(&card_id, &actor, &summary, diff_ref.as_deref())?;
+            let outcome =
+                dispatcher.submit_review(&card_id, &actor, &summary, diff_ref.as_deref())?;
             if json {
-                Ok(serde_json::to_string_pretty(&card)?)
+                Ok(serde_json::to_string_pretty(&outcome.card)?)
+            } else if outcome.pre_review_dispatched {
+                Ok(format!(
+                    "Verification passed for {}; dispatched automated pre-human reviewer [stage={}] (session={:?})",
+                    outcome.card.id,
+                    outcome.card.review_stage.display_label(),
+                    outcome.reviewer_session.and_then(|s| s.herdr_session_id)
+                ))
             } else {
                 Ok(format!(
                     "Submitted {} for human review [{}]",
-                    card.id, card.status
+                    outcome.card.id, outcome.card.status
                 ))
             }
         }
@@ -826,6 +925,220 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                 ))
             }
         }
+
+        BoardCommand::Verify {
+            card_id,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let report = service.verify_card(&card_id, &actor)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&report)?)
+            } else if report.passed {
+                let steps: Vec<String> = report
+                    .steps
+                    .iter()
+                    .map(|s| format!("  [PASS] {} (`{}`) — {} ms", s.name, s.command, s.duration_ms))
+                    .collect();
+                if steps.is_empty() {
+                    Ok(format!(
+                        "Verification PASSED for {card_id} (0 configured commands)"
+                    ))
+                } else {
+                    Ok(format!(
+                        "Verification PASSED for {card_id} ({}/{} steps):\n{}",
+                        report.passed_count(),
+                        report.steps.len(),
+                        steps.join("\n")
+                    ))
+                }
+            } else {
+                anyhow::bail!("{}", report.format_bounce_message());
+            }
+        }
+
+        BoardCommand::VerifyConfig {
+            clean_worktree,
+            add_cmds,
+            clear_cmds,
+            pre_review,
+            reviewer_harness,
+            reviewer_role,
+            reviewer_instructions,
+            max_rounds,
+            json,
+        } => {
+            let mut cfg = service.verification_config()?;
+            let mut changed = false;
+
+            if let Some(raw) = clean_worktree {
+                cfg.require_clean_worktree = parse_bool_toggle(&raw, "clean-worktree")?;
+                changed = true;
+            }
+            if clear_cmds {
+                cfg.commands.clear();
+                changed = true;
+            }
+            for raw in add_cmds {
+                if let Some(cmd) = VerificationCommand::parse_spec(&raw) {
+                    cfg.commands.push(cmd);
+                    changed = true;
+                }
+            }
+            if let Some(raw) = pre_review {
+                cfg.pre_review.enabled = parse_bool_toggle(&raw, "pre-review")?;
+                changed = true;
+            }
+            if let Some(h) = reviewer_harness {
+                let trimmed = h.trim();
+                cfg.pre_review.harness = if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("inherit")
+                    || trimmed.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                changed = true;
+            }
+            if let Some(role) = reviewer_role {
+                cfg.pre_review.role = role.trim().to_string();
+                changed = true;
+            }
+            if let Some(instr) = reviewer_instructions {
+                cfg.pre_review.instructions = instr;
+                changed = true;
+            }
+            if let Some(mr) = max_rounds {
+                cfg.pre_review.max_rounds = mr.max(1);
+                changed = true;
+            }
+
+            let effective = if changed {
+                service.set_verification_config(&cfg)?
+            } else {
+                cfg
+            };
+
+            if json {
+                Ok(serde_json::to_string_pretty(&effective)?)
+            } else {
+                let cmds_txt = if effective.commands.is_empty() {
+                    "  (none configured)".to_string()
+                } else {
+                    effective
+                        .commands
+                        .iter()
+                        .map(|c| format!("  - {} => `{}` (timeout={}s)", c.name, c.command, c.timeout_secs))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                Ok(format!(
+                    "Verification Gate Config:\n  clean_worktree: {}\n  commands:\n{}\nPre-Human Reviewer Stage:\n  enabled: {} | role: {} | harness: {} | max_rounds: {}",
+                    if effective.require_clean_worktree { "ON" } else { "OFF" },
+                    cmds_txt,
+                    if effective.pre_review.enabled { "ON" } else { "OFF" },
+                    effective.pre_review.role,
+                    effective.pre_review.harness.as_deref().unwrap_or("(inherit)"),
+                    effective.pre_review.max_rounds
+                ))
+            }
+        }
+
+        BoardCommand::Preview {
+            card_id,
+            commit,
+            json,
+        } => {
+            let preview = service.review_preview(&card_id, commit.as_deref())?;
+            if json {
+                Ok(serde_json::to_string_pretty(&preview)?)
+            } else {
+                let mut out = crate::review::format_review_summary_for_prompt(&preview);
+                if let Some(err) = &preview.error {
+                    out.push_str(&format!("\nNote: {err}\n"));
+                }
+                if let Some(summary) = &preview.latest_submission_summary {
+                    out.push_str(&format!("\nSubmission Summary:\n{summary}\n"));
+                }
+                if let Some(qa) = &preview.latest_pre_review_summary {
+                    out.push_str(&format!("\nPre-Review QA Summary:\n{qa}\n"));
+                }
+                Ok(out)
+            }
+        }
+
+        BoardCommand::DispatchPreReview { card_id, json } => {
+            let outcome = dispatcher.dispatch_pre_review(&card_id)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&outcome)?)
+            } else {
+                Ok(format!(
+                    "Dispatched automated pre-human reviewer ({}) for {} using harness={} session={:?}",
+                    outcome.role,
+                    outcome.card.id,
+                    outcome.harness,
+                    outcome.session.herdr_session_id
+                ))
+            }
+        }
+
+        BoardCommand::PreReviewPass {
+            card_id,
+            summary,
+            actor,
+            json,
+        } => {
+            let actor = ActorKind::parse_actor(&actor)?;
+            let card = dispatcher.pre_review_pass(&card_id, &actor, &summary)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Pre-human QA PASSED for {}; escalated to human review [{}]",
+                    card.id, card.status
+                ))
+            }
+        }
+
+        BoardCommand::PreReviewReject {
+            card_id,
+            findings,
+            actor,
+            owner,
+            json,
+        } => {
+            let actor = ActorKind::parse_actor(&actor)?;
+            let outcome =
+                dispatcher.pre_review_reject_and_bounce(&card_id, &actor, &findings, &owner)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&outcome)?)
+            } else if outcome.escalated_to_human {
+                Ok(format!(
+                    "Pre-human QA rejected {} (max rounds reached); escalated to human review [{}] with attention flag",
+                    outcome.card.id, outcome.card.status
+                ))
+            } else {
+                let strat = outcome
+                    .bounced_dispatch
+                    .as_ref()
+                    .and_then(|d| d.resume_strategy.as_deref())
+                    .unwrap_or("bounced");
+                Ok(format!(
+                    "Pre-human QA rejected {}; bounced findings back to primary agent ({strat})",
+                    outcome.card.id
+                ))
+            }
+        }
+    }
+}
+
+fn parse_bool_toggle(raw: &str, flag: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" | "enable" | "enabled" => Ok(true),
+        "off" | "false" | "0" | "no" | "disable" | "disabled" => Ok(false),
+        other => anyhow::bail!("invalid --{flag} value '{other}'; expected 'on' or 'off'"),
     }
 }
 

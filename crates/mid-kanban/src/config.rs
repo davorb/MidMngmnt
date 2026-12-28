@@ -1,4 +1,5 @@
 use crate::harness::{HarnessConfig, default_harnesses};
+use crate::verify::VerificationConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,6 +18,8 @@ pub struct FactoryConfig {
     pub auto_cleanup_worktree_on_done: bool,
     pub default_harness: String,
     pub harnesses: BTreeMap<String, HarnessConfig>,
+    #[serde(default)]
+    pub verification: VerificationConfig,
 }
 
 impl Default for FactoryConfig {
@@ -33,6 +36,7 @@ impl Default for FactoryConfig {
             auto_cleanup_worktree_on_done: false,
             default_harness: "agy".to_string(),
             harnesses: default_harnesses(),
+            verification: VerificationConfig::default(),
         }
     }
 }

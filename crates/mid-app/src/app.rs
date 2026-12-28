@@ -23,8 +23,8 @@ use mid_core::{
 use mid_kanban::{
     ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent, CardStatus,
     DEFAULT_IDLE_BLOCK_GRACE, DispatchOutcome, FactoryConfig, FactoryDispatcher,
-    HerdrLauncherConfig, KanbanError, NewCardRequest, SessionLauncher, format_blocked_reason,
-    now_epoch_secs,
+    HerdrLauncherConfig, KanbanError, NewCardRequest, ReviewPreview, SessionLauncher,
+    VerificationConfig, VerificationReport, format_blocked_reason, now_epoch_secs,
 };
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
@@ -63,6 +63,12 @@ pub struct AppConfig {
     pub height: u32,
     pub max_fps: u32,
     pub sim_secs: Option<f32>,
+}
+
+impl AppConfig {
+    pub fn screenshot_or_sync_preview(&self) -> bool {
+        self.sim_secs.is_some() || !self.enable_audio
+    }
 }
 
 /// Active VT500/Ghostty-compatible terminal session for the currently inspected agent.
@@ -261,6 +267,15 @@ struct KanbanBgMessage {
     auto_dispatch_error: Option<String>,
 }
 
+struct ReviewBgMessage {
+    preview: ReviewPreview,
+}
+
+struct VerifyBgMessage {
+    card_id: String,
+    result: Result<VerificationReport, String>,
+}
+
 /// Core interactive state shared between windowed mode and headless `--screenshot` verification.
 pub struct MidMngmntCore {
     pub cfg: AppConfig,
@@ -291,6 +306,7 @@ pub struct MidMngmntCore {
     pub kanban_dispatcher: Option<Arc<FactoryDispatcher>>,
     pub kanban_snapshot: Option<BoardSnapshot>,
     pub kanban_selected_events: Vec<CardEvent>,
+    pub kanban_review_preview: Option<ReviewPreview>,
     pub kanban_ui: KanbanUiState,
     kanban_refresh_timer: f32,
     kanban_sweep_timer: f32,
@@ -300,6 +316,12 @@ pub struct MidMngmntCore {
     kanban_bg_tx: Sender<KanbanBgMessage>,
     kanban_bg_rx: Receiver<KanbanBgMessage>,
     kanban_bg_in_flight: Arc<AtomicBool>,
+    review_bg_tx: Sender<ReviewBgMessage>,
+    review_bg_rx: Receiver<ReviewBgMessage>,
+    review_bg_in_flight: Arc<AtomicBool>,
+    verify_bg_tx: Sender<VerifyBgMessage>,
+    verify_bg_rx: Receiver<VerifyBgMessage>,
+    verify_bg_in_flight: Arc<AtomicBool>,
     kanban_idle_timers: HashMap<String, f32>,
     kanban_auto_blocked_cards: HashSet<String>,
     pub terminal_view: Option<ActiveTerminalView>,
@@ -382,6 +404,8 @@ impl MidMngmntCore {
             }
         };
         let (kanban_bg_tx, kanban_bg_rx) = mpsc::channel();
+        let (review_bg_tx, review_bg_rx) = mpsc::channel();
+        let (verify_bg_tx, verify_bg_rx) = mpsc::channel();
         let (cfo_bg_tx, cfo_bg_rx) = mpsc::channel();
         let initial_cfo_tab = cfg.initial_cfo_tab;
 
@@ -418,6 +442,7 @@ impl MidMngmntCore {
             kanban_dispatcher,
             kanban_snapshot: None,
             kanban_selected_events: Vec::new(),
+            kanban_review_preview: None,
             kanban_ui: KanbanUiState::default(),
             kanban_refresh_timer: 0.0,
             kanban_sweep_timer: 0.0,
@@ -427,6 +452,12 @@ impl MidMngmntCore {
             kanban_bg_tx,
             kanban_bg_rx,
             kanban_bg_in_flight: Arc::new(AtomicBool::new(false)),
+            review_bg_tx,
+            review_bg_rx,
+            review_bg_in_flight: Arc::new(AtomicBool::new(false)),
+            verify_bg_tx,
+            verify_bg_rx,
+            verify_bg_in_flight: Arc::new(AtomicBool::new(false)),
             kanban_idle_timers: HashMap::new(),
             kanban_auto_blocked_cards: HashSet::new(),
             terminal_view: None,
@@ -683,6 +714,49 @@ impl MidMngmntCore {
             .unwrap_or_default();
     }
 
+    /// Synchronously compute the git diff/commit/merge-readiness preview for `card_id`.
+    pub fn refresh_review_preview_now(&mut self, card_id: &str, commit: Option<&str>) {
+        let Some(svc) = &self.kanban_service else {
+            self.kanban_review_preview = None;
+            return;
+        };
+        self.kanban_review_preview = svc.review_preview(card_id, commit).ok();
+    }
+
+    /// Spawn a non-blocking background computation of the git diff/commit/merge preview.
+    pub fn spawn_review_preview_bg(&self, card_id: String, commit: Option<String>) -> bool {
+        let Some(svc) = self.kanban_service.clone() else {
+            return false;
+        };
+        if self.review_bg_in_flight.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let tx = self.review_bg_tx.clone();
+        let flag = Arc::clone(&self.review_bg_in_flight);
+        std::thread::spawn(move || {
+            if let Ok(preview) = svc.review_preview(&card_id, commit.as_deref()) {
+                let _ = tx.send(ReviewBgMessage { preview });
+            }
+            flag.store(false, Ordering::Release);
+        });
+        true
+    }
+
+    /// Open the full-width Code Review Surface for `card_id` inside the Kanban overlay.
+    pub fn open_kanban_review_surface(&mut self, card_id: &str) {
+        if !self.kanban_open {
+            self.open_kanban_board(false);
+        }
+        self.kanban_ui.selected_card_id = Some(card_id.to_string());
+        self.kanban_ui.review_surface_open = true;
+        self.kanban_ui.review_selected_commit = None;
+        self.kanban_ui.review_selected_file = None;
+        self.kanban_ui.review_expanded_verify_step = None;
+        self.kanban_ui.reject_validation_error = None;
+        self.refresh_selected_kanban_events();
+        self.refresh_review_preview_now(card_id, None);
+    }
+
     fn spawn_kanban_bg_refresh(&self, run_sweep: bool, try_auto_dispatch: bool) -> bool {
         let (Some(svc), Some(disp)) = (&self.kanban_service, &self.kanban_dispatcher) else {
             return false;
@@ -806,6 +880,14 @@ impl MidMngmntCore {
             self.kanban_ui.create_form.validation_error = None;
         }
         self.refresh_kanban_now();
+        if let Some(cid) = self.kanban_ui.selected_card_id.clone() {
+            let commit = self.kanban_ui.review_selected_commit.clone();
+            if self.cfg.screenshot_or_sync_preview() {
+                self.refresh_review_preview_now(&cid, commit.as_deref());
+            } else {
+                self.spawn_review_preview_bg(cid, commit);
+            }
+        }
         self.voice.play_chime(ChimeKind::Select);
     }
 
@@ -813,6 +895,8 @@ impl MidMngmntCore {
     pub fn close_kanban_board(&mut self) {
         self.kanban_open = false;
         self.kanban_ui.create_modal_open = false;
+        self.kanban_ui.gate_config_modal_open = false;
+        self.kanban_ui.review_surface_open = false;
         self.kanban_ui.wip_edit_active = false;
         self.kanban_ui.wip_edit_just_opened = false;
     }
@@ -1107,6 +1191,56 @@ impl MidMngmntCore {
                 );
                 self.kanban_ui.last_status_banner = Some(text.clone());
                 self.set_toast(text, 5.0);
+            }
+        }
+
+        // Apply any completed background git review preview without blocking frames.
+        while let Ok(msg) = self.review_bg_rx.try_recv() {
+            if self.kanban_ui.selected_card_id.as_deref() == Some(msg.preview.card_id.as_str()) {
+                self.kanban_review_preview = Some(msg.preview);
+            }
+        }
+
+        // Apply any completed background verification gate run.
+        while let Ok(msg) = self.verify_bg_rx.try_recv() {
+            self.refresh_kanban_now();
+            if self.kanban_ui.selected_card_id.as_deref() == Some(msg.card_id.as_str()) {
+                let commit = self.kanban_ui.review_selected_commit.clone();
+                self.spawn_review_preview_bg(msg.card_id.clone(), commit);
+            }
+            match msg.result {
+                Ok(report) if report.passed => {
+                    self.kanban_status_feedback(
+                        format!(
+                            "VERIFICATION PASSED for {} ({}/{} steps)",
+                            msg.card_id,
+                            report.passed_count(),
+                            report.steps.len()
+                        ),
+                        false,
+                    );
+                }
+                Ok(report) => {
+                    let failed_name = report
+                        .failed_step()
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("check");
+                    self.kanban_status_feedback(
+                        format!(
+                            "VERIFICATION FAILED for {} on `{failed_name}` ({}/{} passed)",
+                            msg.card_id,
+                            report.passed_count(),
+                            report.steps.len()
+                        ),
+                        true,
+                    );
+                }
+                Err(e) => {
+                    self.kanban_status_feedback(
+                        format!("Verification error for {}: {e}", msg.card_id),
+                        true,
+                    );
+                }
             }
         }
 
@@ -1539,8 +1673,41 @@ impl MidMngmntCore {
                     self.close_kanban_board();
                 }
                 HudAction::KanbanSelectCard(card_id) => {
-                    self.kanban_ui.selected_card_id = Some(card_id);
+                    self.kanban_ui.selected_card_id = Some(card_id.clone());
+                    self.kanban_ui.review_selected_commit = None;
+                    self.kanban_ui.review_selected_file = None;
+                    self.kanban_ui.review_expanded_verify_step = None;
                     self.refresh_selected_kanban_events();
+                    self.spawn_review_preview_bg(card_id, None);
+                }
+                HudAction::KanbanOpenReviewSurface(card_id) => {
+                    self.open_kanban_review_surface(&card_id);
+                }
+                HudAction::KanbanCloseReviewSurface => {
+                    self.kanban_ui.review_surface_open = false;
+                }
+                HudAction::KanbanSelectReviewCommit { card_id, commit } => {
+                    self.kanban_ui.review_selected_commit = commit.clone();
+                    self.kanban_ui.review_selected_file = None;
+                    self.spawn_review_preview_bg(card_id, commit);
+                }
+                HudAction::KanbanRefreshReviewPreview(card_id) => {
+                    let commit = self.kanban_ui.review_selected_commit.clone();
+                    if !self.spawn_review_preview_bg(card_id.clone(), commit.clone()) {
+                        self.refresh_review_preview_now(&card_id, commit.as_deref());
+                    }
+                }
+                HudAction::KanbanRunVerification(card_id) => {
+                    self.kanban_run_verification_bg(&card_id);
+                }
+                HudAction::KanbanSaveVerificationConfig(cfg) => {
+                    self.kanban_save_verification_config(cfg);
+                }
+                HudAction::KanbanDispatchPreReview(card_id) => {
+                    self.kanban_dispatch_pre_review(&card_id);
+                }
+                HudAction::KanbanEscalatePreReview(card_id) => {
+                    self.kanban_escalate_pre_review(&card_id);
                 }
                 HudAction::KanbanCreateCard(req) => {
                     self.kanban_create_card(req);
@@ -1782,6 +1949,7 @@ impl MidMngmntCore {
                 if let Some(closed_sid) = outcome.closed_session_id.as_deref() {
                     self.clear_closed_session_selection(closed_sid);
                 }
+                self.kanban_ui.review_surface_open = false;
                 self.refresh_kanban_now();
                 let mut details = Vec::new();
                 if let Some(m) = &outcome.merge
@@ -1837,6 +2005,103 @@ impl MidMngmntCore {
                 self.refresh_kanban_now();
                 self.kanban_status_feedback(format!("Reject/resume issue: {e}"), true);
             }
+        }
+    }
+
+    fn kanban_run_verification_bg(&mut self, card_id: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        if self.verify_bg_in_flight.swap(true, Ordering::AcqRel) {
+            self.kanban_status_feedback("Verification already running...", false);
+            return;
+        }
+        let cid = card_id.to_string();
+        let actor = Self::default_human_actor();
+        let tx = self.verify_bg_tx.clone();
+        let flag = Arc::clone(&self.verify_bg_in_flight);
+        self.kanban_ui.last_status_banner = Some(format!("RUNNING VERIFICATION GATE ON {cid}..."));
+        std::thread::spawn(move || {
+            let result = svc.verify_card(&cid, &actor).map_err(|e| e.to_string());
+            let _ = tx.send(VerifyBgMessage {
+                card_id: cid,
+                result,
+            });
+            flag.store(false, Ordering::Release);
+        });
+    }
+
+    fn kanban_save_verification_config(&mut self, cfg: VerificationConfig) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        match svc.set_verification_config(&cfg) {
+            Ok(saved) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "SAVED GATE CONFIG: clean={} | {} cmd(s) | QA={}",
+                        if saved.require_clean_worktree { "ON" } else { "OFF" },
+                        saved.commands.len(),
+                        if saved.pre_review.enabled {
+                            format!("ON ({})", saved.pre_review.role)
+                        } else {
+                            "OFF".to_string()
+                        }
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Gate config save failed: {e}"), true),
+        }
+    }
+
+    fn kanban_dispatch_pre_review(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        match disp.dispatch_pre_review(card_id) {
+            Ok(out) => {
+                self.refresh_kanban_now();
+                let commit = self.kanban_ui.review_selected_commit.clone();
+                self.spawn_review_preview_bg(card_id.to_string(), commit);
+                self.kanban_status_feedback(
+                    format!(
+                        "DISPATCHED QA REVIEWER ({}) FOR {} ({}) -> {:?}",
+                        out.role, out.card.id, out.harness, out.session.herdr_session_id
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("QA dispatch failed: {e}"), true),
+        }
+    }
+
+    fn kanban_escalate_pre_review(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match disp.escalate_pre_review_to_human(
+            card_id,
+            &actor,
+            "Escalated directly to human review via Kanban UI",
+            false,
+        ) {
+            Ok(card) => {
+                self.refresh_kanban_now();
+                let commit = self.kanban_ui.review_selected_commit.clone();
+                self.spawn_review_preview_bg(card_id.to_string(), commit);
+                self.kanban_status_feedback(
+                    format!("ESCALATED {} -> IN_REVIEW FOR HUMAN REVIEW", card.id),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Escalation failed: {e}"), true),
         }
     }
 
@@ -1906,6 +2171,10 @@ impl MidMngmntCore {
 
         for card in &snap.cards {
             if card.status != mid_kanban::CardStatus::InProgress {
+                continue;
+            }
+            if card.review_stage.is_auto_review_active() {
+                self.kanban_idle_timers.remove(&card.id);
                 continue;
             }
             active_in_progress_ids.insert(card.id.clone());
@@ -2743,6 +3012,9 @@ impl MidMngmntCore {
                 cfo_ui: &mut self.cfo_ui,
                 kanban_snapshot: self.kanban_snapshot.as_ref(),
                 kanban_selected_events: &self.kanban_selected_events,
+                kanban_review_preview: self.kanban_review_preview.as_ref(),
+                kanban_review_loading: self.review_bg_in_flight.load(Ordering::Acquire),
+                kanban_verify_running: self.verify_bg_in_flight.load(Ordering::Acquire),
                 kanban_ui: &mut self.kanban_ui,
                 terminal_snapshot: terminal_snapshot.as_ref(),
                 terminal_focused,
@@ -2959,12 +3231,19 @@ impl MidMngmntCore {
             if code == KeyCode::Escape {
                 if self.kanban_ui.create_modal_open {
                     self.kanban_ui.create_modal_open = false;
+                } else if self.kanban_ui.gate_config_modal_open {
+                    self.kanban_ui.gate_config_modal_open = false;
                 } else if self.kanban_ui.wip_edit_active {
                     self.kanban_ui.wip_edit_active = false;
+                } else if self.kanban_ui.review_surface_open {
+                    self.kanban_ui.review_surface_open = false;
                 } else {
                     self.close_kanban_board();
                 }
-            } else if !self.egui_ctx.egui_wants_keyboard_input() && code == KeyCode::KeyB {
+            } else if !self.egui_ctx.egui_wants_keyboard_input()
+                && !self.kanban_ui.review_surface_open
+                && code == KeyCode::KeyB
+            {
                 self.close_kanban_board();
             } else if !self.egui_ctx.egui_wants_keyboard_input() && code == KeyCode::KeyO {
                 self.open_cfo_office();
@@ -5091,5 +5370,119 @@ mod tests {
             "restarted UI must detect when a recovered session exits and requeue the card"
         );
         assert_eq!(svc2.get_card(&cid).unwrap().retry_count, 1);
+    }
+
+    #[test]
+    fn kanban_review_surface_diff_preview_gate_config_and_escape_flow() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mid-app-review-surface-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = tmp_dir.join("repo");
+        let state_dir = tmp_dir.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "UI Test"]);
+        git(&repo, &["config", "user.email", "ui@example.com"]);
+        std::fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        git(&repo, &["add", "lib.rs"]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(state_dir.clone());
+        let mut core = MidMngmntCore::new(cfg);
+        core.allow_kanban_auto_dispatch = false;
+
+        let svc = core.kanban_service.clone().unwrap();
+        let card = svc
+            .create_card(
+                NewCardRequest::new("Review Surface Card", "Update v()", repo.to_string_lossy()),
+                &ActorKind::human("davor"),
+            )
+            .unwrap();
+        svc.claim_card(&card.id, "w-ui", &ActorKind::agent("w-ui"))
+            .unwrap();
+        let wt = svc
+            .prepare_workdir(&card.id, &ActorKind::agent("w-ui"))
+            .unwrap();
+        std::fs::write(wt.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+        git(&wt, &["add", "lib.rs"]);
+        git(&wt, &["commit", "-m", "Return 42 from v()"]);
+        svc.submit_review(&card.id, &ActorKind::agent("w-ui"), "Updated v() to 42", None)
+            .unwrap();
+
+        // Save verification gate config via HudAction and verify persistence.
+        let gate_cfg = VerificationConfig {
+            require_clean_worktree: true,
+            commands: vec![mid_kanban::VerificationCommand::new("check", "true")],
+            pre_review: mid_kanban::PreReviewConfig {
+                enabled: true,
+                harness: Some("mock".to_string()),
+                role: "qa-breaker".to_string(),
+                instructions: "Audit edge cases".to_string(),
+                max_rounds: 2,
+            },
+        };
+        core.handle_hud_actions(vec![HudAction::KanbanSaveVerificationConfig(
+            gate_cfg.clone(),
+        )]);
+        assert_eq!(svc.verification_config().unwrap(), gate_cfg);
+
+        // Open full Review Surface and inspect populated diff/commit preview!
+        core.handle_hud_actions(vec![HudAction::KanbanOpenReviewSurface(card.id.clone())]);
+        assert!(core.kanban_open);
+        assert!(core.kanban_ui.review_surface_open);
+        let preview = core
+            .kanban_review_preview
+            .as_ref()
+            .expect("review preview populated");
+        assert_eq!(preview.commits.len(), 1);
+        assert_eq!(preview.commits[0].subject, "Return 42 from v()");
+        assert_eq!(preview.files.len(), 1);
+        assert_eq!(preview.files[0].path, "lib.rs");
+        assert_eq!(preview.merge_readiness, mid_kanban::MergeReadiness::FastForward);
+
+        // Render egui frames of the Review Surface + Gate Config modal without panicking.
+        let (mut d1, _) = core.run_egui_frame(1440, 810, 1.0);
+        d1.clear();
+        let (mut d2, primitives) = core.run_egui_frame(1440, 810, 1.0);
+        d2.clear();
+        assert!(!primitives.is_empty());
+
+        // Escape precedence: Gate Config Modal -> Review Surface -> Kanban Board.
+        core.kanban_ui.gate_config_modal_open = true;
+        let (mut d3, modal_prims) = core.run_egui_frame(1440, 810, 1.0);
+        d3.clear();
+        assert!(!modal_prims.is_empty());
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.kanban_ui.gate_config_modal_open);
+        assert!(core.kanban_ui.review_surface_open);
+        assert!(core.kanban_open);
+
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.kanban_ui.review_surface_open);
+        assert!(core.kanban_open);
+
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.kanban_open);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

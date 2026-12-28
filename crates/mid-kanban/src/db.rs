@@ -1,9 +1,10 @@
 use crate::config::FactoryConfig;
 use crate::model::{
     ActorKind, Card, CardEvent, CardStatus, KanbanError, KanbanSummary, NewCardRequest,
-    PragmaStatus, ResourceProfile, SweepOutcome, UpdateCardRequest,
+    PragmaStatus, ResourceProfile, ReviewStage, SweepOutcome, UpdateCardRequest,
 };
 use crate::resources::{GateDecision, ResourceSnapshot, evaluate_resource_gate};
+use crate::verify::{VerificationCommand, VerificationConfig};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -102,6 +103,7 @@ impl KanbanStore {
         let weight = req.resource_profile.weight.max(1);
         let est_ram_gb = sanitize_opt_nonneg(req.resource_profile.est_ram_gb, "est_ram_gb")?;
         let est_vram_gb = sanitize_opt_nonneg(req.resource_profile.est_vram_gb, "est_vram_gb")?;
+        let verification_commands_json = serialize_opt_verify_cmds(req.verification_commands.as_deref())?;
 
         let card_id = generate_card_id();
 
@@ -114,6 +116,8 @@ impl KanbanStore {
                 herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
                 heartbeat_at, retry_count, max_retries, needs_human_attention,
                 is_blocked, blocked_reason, blocked_kind, blocked_at,
+                review_stage, reviewer_session_id, pre_review_rounds, pre_review_summary,
+                pending_review_summary, pending_review_diff_ref, verification_commands_json,
                 created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, 'TODO', ?7,
@@ -121,7 +125,9 @@ impl KanbanStore {
                 NULL, NULL, NULL, NULL,
                 NULL, 0, ?12, 0,
                 0, NULL, NULL, NULL,
-                ?13, ?13
+                'NONE', NULL, 0, NULL,
+                NULL, NULL, ?13,
+                ?14, ?14
             )",
             params![
                 card_id,
@@ -136,6 +142,7 @@ impl KanbanStore {
                 est_ram_gb,
                 est_vram_gb,
                 max_retries as i64,
+                verification_commands_json,
                 now,
             ],
         )?;
@@ -219,13 +226,19 @@ impl KanbanStore {
         if let Some(max_retries) = req.max_retries {
             card.max_retries = max_retries;
         }
+        if let Some(vcmds) = req.verification_commands {
+            card.verification_commands = vcmds;
+        }
+        let verification_commands_json =
+            serialize_opt_verify_cmds(card.verification_commands.as_deref())?;
 
         tx.execute(
             "UPDATE cards SET
                 title = ?1, spec = ?2, repo_path = ?3, base_branch = ?4,
                 harness = ?5, use_worktree = ?6, weight = ?7, est_ram_gb = ?8,
-                est_vram_gb = ?9, max_retries = ?10, updated_at = ?11
-             WHERE id = ?12",
+                est_vram_gb = ?9, max_retries = ?10, verification_commands_json = ?11,
+                updated_at = ?12
+             WHERE id = ?13",
             params![
                 card.title,
                 card.spec,
@@ -237,6 +250,7 @@ impl KanbanStore {
                 card.resource_profile.est_ram_gb,
                 card.resource_profile.est_vram_gb,
                 card.max_retries as i64,
+                verification_commands_json,
                 now,
                 card_id,
             ],
@@ -471,6 +485,8 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
                 updated_at = ?3
              WHERE id = ?4 AND status = 'TODO'",
             params![owner, lease_expires_at, now, chosen.id],
@@ -735,9 +751,13 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
-                updated_at = ?1
-             WHERE id = ?2",
-            params![now, card_id],
+                review_stage = 'READY_FOR_HUMAN',
+                reviewer_session_id = NULL,
+                pending_review_summary = ?1,
+                pending_review_diff_ref = ?2,
+                updated_at = ?3
+             WHERE id = ?4",
+            params![summary, diff_ref, now, card_id],
         )?;
 
         insert_event(
@@ -748,6 +768,426 @@ impl KanbanStore {
             &json!({
                 "summary": summary,
                 "diff_ref": diff_ref,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Queue an `IN_PROGRESS` card for the optional automated pre-human reviewer / QA / breaker stage
+    /// after passing verification checks (card stays `IN_PROGRESS` until QA approves or escalates).
+    pub fn queue_pre_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        summary: &str,
+        diff_ref: Option<&str>,
+        role: &str,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err(KanbanError::Validation(
+                "review summary cannot be empty".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "only IN_PROGRESS cards can enter pre-human automated review".into(),
+            });
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                review_stage = 'PENDING_AUTO_REVIEW',
+                reviewer_session_id = NULL,
+                pending_review_summary = ?1,
+                pending_review_diff_ref = ?2,
+                updated_at = ?3
+             WHERE id = ?4",
+            params![summary, diff_ref, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pre_review_queued",
+            &json!({
+                "summary": summary,
+                "diff_ref": diff_ref,
+                "role": role,
+                "round": card.pre_review_rounds + 1,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Mark an automated pre-human reviewer session as active (`AUTO_REVIEWING`).
+    /// Also supports manually triggering automated review on an `IN_REVIEW` card (returning it
+    /// to `IN_PROGRESS` + `AUTO_REVIEWING` while preserving its pending summary and primary session).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_pre_review(
+        &self,
+        card_id: &str,
+        reviewer_session_id: Option<&str>,
+        role: &str,
+        harness: &str,
+        lease_owner: Option<&str>,
+        lease_secs: u64,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if !matches!(card.status, CardStatus::InProgress | CardStatus::InReview) {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "only IN_PROGRESS or IN_REVIEW cards can start automated pre-review".into(),
+            });
+        }
+
+        let effective_owner = card
+            .lease_owner
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| lease_owner.filter(|s| !s.trim().is_empty()));
+        let lease_expires_at = effective_owner.map(|_| now.saturating_add(lease_secs as i64));
+        let heartbeat_at = effective_owner.map(|_| now);
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_PROGRESS',
+                lease_owner = ?1,
+                lease_expires_at = ?2,
+                heartbeat_at = ?3,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                review_stage = 'AUTO_REVIEWING',
+                reviewer_session_id = ?4,
+                updated_at = ?5
+             WHERE id = ?6",
+            params![
+                effective_owner,
+                lease_expires_at,
+                heartbeat_at,
+                reviewer_session_id,
+                now,
+                card_id
+            ],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pre_review_started",
+            &json!({
+                "role": role,
+                "harness": harness,
+                "reviewer_session_id": reviewer_session_id,
+                "round": card.pre_review_rounds + 1,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Record an automated pre-human reviewer PASS verdict and escalate the card to `IN_REVIEW`
+    /// (`READY_FOR_HUMAN`) so a human reviewer can perform final approval.
+    pub fn pass_pre_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        qa_summary: &str,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let qa_summary = qa_summary.trim();
+        if qa_summary.is_empty() {
+            return Err(KanbanError::Validation(
+                "pre-review verdict summary cannot be empty".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress
+            || !card.review_stage.is_auto_review_active()
+        {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InReview,
+                reason: "card is not currently awaiting automated pre-human review".into(),
+            });
+        }
+
+        let primary_summary = card
+            .pending_review_summary
+            .clone()
+            .unwrap_or_else(|| qa_summary.to_string());
+        let diff_ref = card.pending_review_diff_ref.clone();
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_REVIEW',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                needs_human_attention = 0,
+                review_stage = 'READY_FOR_HUMAN',
+                reviewer_session_id = NULL,
+                pre_review_summary = ?1,
+                updated_at = ?2
+             WHERE id = ?3",
+            params![qa_summary, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pre_review_passed",
+            &json!({
+                "summary": qa_summary,
+                "round": card.pre_review_rounds + 1,
+            }),
+            now,
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "submitted_for_review",
+            &json!({
+                "summary": primary_summary,
+                "diff_ref": diff_ref,
+                "pre_reviewed_by": actor.as_db_string(),
+                "pre_review_summary": qa_summary,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Record an automated pre-human reviewer REJECT verdict with actionable findings.
+    /// Increments `pre_review_rounds`. If `pre_review_rounds >= max_rounds`, escalates to
+    /// `IN_REVIEW` with `needs_human_attention = true` so a human breaks the deadlock;
+    /// otherwise keeps the card `IN_PROGRESS` (`AUTO_REJECTED`) so findings bounce back to
+    /// the primary agent.
+    /// Returns `(updated_card, escalated_to_human)`.
+    pub fn reject_pre_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        findings: &str,
+        max_rounds: u32,
+        now: i64,
+    ) -> Result<(Card, bool), KanbanError> {
+        let findings = findings.trim();
+        if findings.is_empty() {
+            return Err(KanbanError::Validation(
+                "pre-review rejection findings cannot be empty".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress
+            || !card.review_stage.is_auto_review_active()
+        {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "card is not currently awaiting automated pre-human review".into(),
+            });
+        }
+
+        let new_rounds = card.pre_review_rounds.saturating_add(1);
+        let max_r = max_rounds.max(1);
+        let escalated = new_rounds >= max_r;
+
+        if escalated {
+            tx.execute(
+                "UPDATE cards SET
+                    status = 'IN_REVIEW',
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    is_blocked = 0,
+                    blocked_reason = NULL,
+                    blocked_kind = NULL,
+                    blocked_at = NULL,
+                    needs_human_attention = 1,
+                    review_stage = 'AUTO_REJECTED',
+                    reviewer_session_id = NULL,
+                    pre_review_rounds = ?1,
+                    pre_review_summary = ?2,
+                    updated_at = ?3
+                 WHERE id = ?4",
+                params![new_rounds as i64, findings, now, card_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE cards SET
+                    is_blocked = 0,
+                    blocked_reason = NULL,
+                    blocked_kind = NULL,
+                    blocked_at = NULL,
+                    review_stage = 'AUTO_REJECTED',
+                    reviewer_session_id = NULL,
+                    pre_review_rounds = ?1,
+                    pre_review_summary = ?2,
+                    updated_at = ?3
+                 WHERE id = ?4",
+                params![new_rounds as i64, findings, now, card_id],
+            )?;
+        }
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pre_review_rejected",
+            &json!({
+                "findings": findings,
+                "round": new_rounds,
+                "max_rounds": max_r,
+                "escalated_to_human": escalated,
+            }),
+            now,
+        )?;
+
+        if escalated {
+            insert_event(
+                &tx,
+                card_id,
+                &ActorKind::system("dispatcher"),
+                "pre_review_escalated",
+                &json!({
+                    "reason": format!("automated pre-review rejected {new_rounds}/{max_r} round(s); escalated to human review"),
+                    "findings": findings,
+                }),
+                now,
+            )?;
+        }
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok((updated, escalated))
+    }
+
+    /// Escalate an active automated pre-review directly to `IN_REVIEW` (for example, when the
+    /// automated reviewer process crashes without emitting a verdict or a human overrides it).
+    pub fn escalate_pre_review_to_human(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        needs_attention: bool,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InReview,
+                reason: "only IN_PROGRESS cards can be escalated to IN_REVIEW".into(),
+            });
+        }
+
+        let reason_trimmed = reason.trim();
+        let effective_reason = if reason_trimmed.is_empty() {
+            "Escalated directly to human review"
+        } else {
+            reason_trimmed
+        };
+        let stage_str = if needs_attention {
+            "AUTO_REJECTED"
+        } else {
+            "READY_FOR_HUMAN"
+        };
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_REVIEW',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                needs_human_attention = ?1,
+                review_stage = ?2,
+                reviewer_session_id = NULL,
+                pre_review_summary = ?3,
+                updated_at = ?4
+             WHERE id = ?5",
+            params![
+                bool_to_int(needs_attention),
+                stage_str,
+                effective_reason,
+                now,
+                card_id
+            ],
+        )?;
+
+        let event_type = if needs_attention {
+            "pre_review_failed"
+        } else {
+            "pre_review_escalated"
+        };
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            event_type,
+            &json!({
+                "reason": effective_reason,
+                "needs_human_attention": needs_attention,
             }),
             now,
         )?;
@@ -800,6 +1240,8 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
                 updated_at = ?3
              WHERE id = ?4",
             params![
@@ -984,6 +1426,7 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                reviewer_session_id = NULL,
                 updated_at = ?1
              WHERE id = ?2",
             params![now, card_id],
@@ -1053,6 +1496,9 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
+                pre_review_rounds = 0,
                 lease_owner = ?1,
                 lease_expires_at = ?2,
                 heartbeat_at = ?3,
@@ -1116,6 +1562,9 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                review_stage = 'NONE',
+                reviewer_session_id = NULL,
+                pre_review_rounds = 0,
                 retry_count = 0,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
@@ -1319,6 +1768,37 @@ impl KanbanStore {
         Ok(max_wip)
     }
 
+    /// Read the persisted board-level verification & pre-review gate configuration, if set.
+    pub fn get_verification_config(&self) -> Result<Option<VerificationConfig>, KanbanError> {
+        let Some(raw) = self.get_setting(SETTING_VERIFICATION_CONFIG)? else {
+            return Ok(None);
+        };
+        let cfg = serde_json::from_str::<VerificationConfig>(&raw).map_err(|e| {
+            KanbanError::Other(format!("corrupt verification_config setting in SQLite: {e}"))
+        })?;
+        Ok(Some(cfg))
+    }
+
+    /// Persist the board-level verification & pre-review gate configuration.
+    pub fn set_verification_config(
+        &self,
+        cfg: &VerificationConfig,
+        now: i64,
+    ) -> Result<VerificationConfig, KanbanError> {
+        let mut normalized = cfg.clone();
+        normalized.pre_review.max_rounds = normalized.pre_review.max_rounds.max(1);
+        if normalized.pre_review.role.trim().is_empty() {
+            normalized.pre_review.role = crate::verify::DEFAULT_PRE_REVIEW_ROLE.to_string();
+        }
+        for c in &mut normalized.commands {
+            c.timeout_secs = c.timeout_secs.max(1);
+        }
+        let encoded = serde_json::to_string(&normalized)
+            .map_err(|e| KanbanError::Other(format!("failed serializing verification config: {e}")))?;
+        self.set_setting(SETTING_VERIFICATION_CONFIG, &encoded, now)?;
+        Ok(normalized)
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KanbanError> {
         self.conn
             .lock()
@@ -1332,6 +1812,8 @@ const SELECT_CARD_COLS: &str = "SELECT
     herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
     heartbeat_at, retry_count, max_retries, needs_human_attention,
     is_blocked, blocked_reason, blocked_kind, blocked_at,
+    review_stage, reviewer_session_id, pre_review_rounds, pre_review_summary,
+    pending_review_summary, pending_review_diff_ref, verification_commands_json,
     created_at, updated_at";
 
 fn get_card_in_tx(tx: &rusqlite::Transaction<'_>, card_id: &str) -> Result<Card, KanbanError> {
@@ -1400,8 +1882,21 @@ fn row_to_card(row: &Row<'_>) -> rusqlite::Result<Card> {
         blocked_reason: row.get(23)?,
         blocked_kind: row.get(24)?,
         blocked_at: row.get(25)?,
-        created_at: row.get(26)?,
-        updated_at: row.get(27)?,
+        review_stage: {
+            let s: String = row.get(26)?;
+            ReviewStage::from_str(&s).unwrap_or(ReviewStage::None)
+        },
+        reviewer_session_id: row.get(27)?,
+        pre_review_rounds: row.get::<_, i64>(28)?.max(0) as u32,
+        pre_review_summary: row.get(29)?,
+        pending_review_summary: row.get(30)?,
+        pending_review_diff_ref: row.get(31)?,
+        verification_commands: {
+            let raw: Option<String> = row.get(32)?;
+            raw.and_then(|s| serde_json::from_str::<Vec<VerificationCommand>>(&s).ok())
+        },
+        created_at: row.get(33)?,
+        updated_at: row.get(34)?,
     })
 }
 
@@ -1512,12 +2007,43 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
         )?;
     }
 
+    if current < 4 {
+        tx.execute_batch(
+            "ALTER TABLE cards ADD COLUMN review_stage TEXT NOT NULL DEFAULT 'NONE';
+             ALTER TABLE cards ADD COLUMN reviewer_session_id TEXT;
+             ALTER TABLE cards ADD COLUMN pre_review_rounds INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN pre_review_summary TEXT;
+             ALTER TABLE cards ADD COLUMN pending_review_summary TEXT;
+             ALTER TABLE cards ADD COLUMN pending_review_diff_ref TEXT;
+             ALTER TABLE cards ADD COLUMN verification_commands_json TEXT;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
 
 const SETTING_AUTO_DISPATCH: &str = "auto_dispatch";
 const SETTING_MAX_WIP: &str = "max_wip";
+const SETTING_VERIFICATION_CONFIG: &str = "verification_config";
+
+fn serialize_opt_verify_cmds(
+    cmds: Option<&[VerificationCommand]>,
+) -> Result<Option<String>, KanbanError> {
+    let Some(list) = cmds else {
+        return Ok(None);
+    };
+    if list.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(list)
+        .map(Some)
+        .map_err(|e| KanbanError::Other(format!("failed serializing verification_commands: {e}")))
+}
 
 fn generate_card_id() -> String {
     let raw = Uuid::new_v4().simple().to_string();

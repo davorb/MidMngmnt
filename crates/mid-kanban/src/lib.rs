@@ -5,7 +5,9 @@ pub mod dispatcher;
 pub mod harness;
 pub mod model;
 pub mod resources;
+pub mod review;
 pub mod service;
+pub mod verify;
 pub mod worktree;
 
 pub use config::{FactoryConfig, sanitize_host_id};
@@ -14,21 +16,32 @@ pub use dispatcher::{
     ApproveOutcome, AutoSessionLauncher, DEFAULT_HERDR_SPACE_ID, DEFAULT_IDLE_BLOCK_GRACE,
     DirectProcessLauncher, DispatchOutcome, FactoryDispatcher, HERDR_SPACE_LABEL,
     HerdrLauncherConfig, HerdrSessionLauncher, LaunchedSession, MID_HERDR_ENROLLED_LABEL,
-    MonitorHandle, ReconcileOutcome, SessionLauncher, SessionState, classify_herdr_terminal_get,
+    MonitorHandle, PreReviewBounceOutcome, PreReviewDispatchOutcome, ReconcileOutcome,
+    SessionLauncher, SessionState, SubmitReviewOutcome, classify_herdr_terminal_get,
     classify_herdr_terminal_get_for_card, format_blocked_reason,
     resolve_herdr_space_id_from_snapshot,
 };
 pub use harness::{
     ConfigurableHarness, DispatchCommand, HarnessAdapter, HarnessConfig, PromptDelivery,
-    agy_trust_settings_json, default_harnesses, render_card_prompt,
+    agy_trust_settings_json, default_harnesses, render_card_prompt, render_pre_review_prompt,
 };
 pub use model::{
     ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, KanbanError, KanbanSummary,
-    NewCardRequest, PragmaStatus, ResourceProfile, SweepOutcome, UpdateCardRequest,
+    NewCardRequest, PragmaStatus, ResourceProfile, ReviewStage, SweepOutcome, UpdateCardRequest,
 };
 pub use resources::{
     GateDecision, ResourceProbe, ResourceSnapshot, StaticResourceProbe, SystemResourceProbe,
     evaluate_resource_gate,
 };
+pub use review::{
+    MergeReadiness, ReviewCommit, ReviewFileDiff, ReviewFileStat, ReviewPreview,
+    collect_review_preview, format_review_summary_for_prompt,
+};
 pub use service::BoardService;
+pub use verify::{
+    DEFAULT_MAX_PRE_REVIEW_ROUNDS, DEFAULT_PRE_REVIEW_ROLE, DEFAULT_VERIFY_TIMEOUT_SECS,
+    MAX_VERIFY_OUTPUT_BYTES, PreReviewConfig, REPO_FACTORY_CONFIG_FILE, RepoVerificationOverride,
+    VerificationCommand, VerificationConfig, VerificationReport, VerificationStepResult,
+    check_clean_worktree_step, resolve_verification_config, run_verification,
+};
 pub use worktree::{MergeResult, WorktreeInfo, WorktreeManager};
