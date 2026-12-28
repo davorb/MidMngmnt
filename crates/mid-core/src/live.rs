@@ -17,6 +17,21 @@ use std::thread;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// `herdr-core` label key that opts a terminal into the official `herdr-app` window.
+pub const HERDR_SPACE_LABEL: &str = "herdr.space";
+
+/// Marker label recording that MidMngmnt has already enrolled a terminal with `herdr-app`
+/// (so we respect an explicit `terminal.park` / "Send back" by the user).
+pub const MID_HERDR_ENROLLED_LABEL: &str = "mid_herdr_enrolled";
+
+/// Label tagging terminals created via MidMngmnt's interactive Spawn Agent UI.
+pub const MID_MANAGED_LABEL: &str = "mid_managed";
+
+/// Deterministic fallback `herdr.space` ID (`"MidMngmntFactory"` in lowercase hex, matching
+/// `herdr-app`'s `sp<32-hex>` ID format) used only when the target machine has no existing
+/// `herdr-app` spaces yet. `herdr-app` automatically creates a space for an unknown space ID.
+pub const DEFAULT_HERDR_SPACE_ID: &str = "sp4d69644d6e676d6e74466163746f7279";
+
 /// Configuration for connecting to a live `herdr-core` instance.
 #[derive(Debug, Clone)]
 pub struct LiveHerdrConfig {
@@ -319,12 +334,24 @@ fn resolve_self_terminal_id_with(
         .map(str::to_string)
 }
 
+#[cfg(test)]
 fn build_terminal_run_params(
     name: &str,
     command: &str,
     cwd: Option<&str>,
     host: Option<&str>,
     local_host: &str,
+) -> Value {
+    build_terminal_run_params_with_space(name, command, cwd, host, local_host, None)
+}
+
+fn build_terminal_run_params_with_space(
+    name: &str,
+    command: &str,
+    cwd: Option<&str>,
+    host: Option<&str>,
+    local_host: &str,
+    herdr_space_id: Option<&str>,
 ) -> Value {
     let mut map = serde_json::Map::new();
     let trimmed_name = name.trim();
@@ -344,7 +371,334 @@ fn build_terminal_run_params(
     {
         map.insert("on".to_string(), Value::String(target.to_string()));
     }
+    if let Some(space_id) = herdr_space_id
+        .map(strip_machine_prefix)
+        .filter(|s| !s.is_empty())
+    {
+        let mut labels = serde_json::Map::new();
+        labels.insert(
+            HERDR_SPACE_LABEL.to_string(),
+            Value::String(space_id.to_string()),
+        );
+        labels.insert(
+            MID_MANAGED_LABEL.to_string(),
+            Value::String("true".to_string()),
+        );
+        labels.insert(
+            MID_HERDR_ENROLLED_LABEL.to_string(),
+            Value::String("true".to_string()),
+        );
+        map.insert("labels".to_string(), Value::Object(labels));
+        map.insert("keep".to_string(), Value::Bool(true));
+        map.insert("no_parent".to_string(), Value::Bool(true));
+        map.insert("outlive_parent".to_string(), Value::Bool(true));
+        map.insert("no_notify".to_string(), Value::Bool(true));
+    }
     Value::Object(map)
+}
+
+fn strip_machine_prefix(id: &str) -> &str {
+    id.trim().rsplit('/').next().unwrap_or(id.trim())
+}
+
+fn normalize_path_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+fn path_component_count(normalized: &str) -> usize {
+    normalized.split('/').filter(|c| !c.is_empty()).count()
+}
+
+fn path_basename(normalized: &str) -> Option<&str> {
+    normalized.rsplit('/').find(|seg| !seg.is_empty())
+}
+
+fn path_match_score(candidate: &str, target: &str) -> Option<usize> {
+    let c = normalize_path_str(candidate);
+    let t = normalize_path_str(target);
+    if c.is_empty() || t.is_empty() {
+        return None;
+    }
+    if c == t {
+        return Some(10_000 + c.len());
+    }
+    let (shorter, longer) = if c.len() <= t.len() {
+        (&c, &t)
+    } else {
+        (&t, &c)
+    };
+    if longer.starts_with(shorter.as_str())
+        && longer.as_bytes().get(shorter.len()) == Some(&b'/')
+        && path_component_count(shorter) >= 3
+    {
+        return Some(1_000 + shorter.len());
+    }
+    None
+}
+
+fn collect_pane_terminal_ids(node: &Value, out: &mut Vec<String>) {
+    if let Some(tid) = node
+        .get("content")
+        .and_then(|c| c.get("terminal"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(strip_machine_prefix(tid).to_string());
+    }
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for child in children {
+            collect_pane_terminal_ids(child, out);
+        }
+    }
+}
+
+/// Resolve the local `herdr.space` ID on `target_machine` (`None` = local core) from the
+/// `herdr-app` core document (`doc.get { name: "herdr-app", on? }`) and live `terminal.list`
+/// entries so newly spawned or pre-existing MidMngmnt terminals appear in `herdr-app`.
+pub(crate) fn resolve_herdr_space_id_from_snapshot(
+    doc_value: Option<&Value>,
+    terminals: &[Value],
+    target_machine: Option<&str>,
+    preferred_paths: &[&str],
+    self_terminal_id: Option<&str>,
+) -> String {
+    let target_machine = target_machine.map(str::trim).filter(|m| !m.is_empty());
+
+    struct LiveTermInfo {
+        local_id: String,
+        cwd: String,
+        space_label: Option<String>,
+        where_space_name: Option<String>,
+    }
+
+    let mut live_terms: Vec<LiveTermInfo> = Vec::new();
+    for t in terminals {
+        if t.get("state").and_then(|v| v.as_str()).unwrap_or("live") != "live" {
+            continue;
+        }
+        let Some(addr) = t.get("address").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let local_id = match target_machine {
+            None => {
+                if addr.contains('/') {
+                    continue;
+                }
+                addr.to_string()
+            }
+            Some(m) => {
+                let Some((prefix, rest)) = addr.split_once('/') else {
+                    continue;
+                };
+                if prefix != m || rest.is_empty() {
+                    continue;
+                }
+                rest.to_string()
+            }
+        };
+        let cwd = t
+            .get("foreground")
+            .and_then(|f| f.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                t.get("cwd")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("")
+            .to_string();
+        let labels = t.get("labels").and_then(|v| v.as_object());
+        let space_label = labels
+            .and_then(|m| m.get(HERDR_SPACE_LABEL))
+            .and_then(|v| v.as_str())
+            .map(strip_machine_prefix)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let where_space_name = labels
+            .and_then(|m| m.get("where"))
+            .and_then(|v| v.as_str())
+            .and_then(|w| w.split(" / ").next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        live_terms.push(LiveTermInfo {
+            local_id,
+            cwd,
+            space_label,
+            where_space_name,
+        });
+    }
+
+    struct SpaceCandidate {
+        id: String,
+        name: String,
+        folder: String,
+        terminal_ids: Vec<String>,
+    }
+
+    let mut spaces: Vec<SpaceCandidate> = Vec::new();
+    if let Some(arr) = doc_value
+        .and_then(|v| v.get("spaces"))
+        .and_then(|s| s.as_array())
+    {
+        for sp in arr {
+            let Some(id) = sp
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(strip_machine_prefix)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = sp
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let folder = sp
+                .get("folder")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut terminal_ids = Vec::new();
+            if let Some(tabs) = sp.get("tabs").and_then(|v| v.as_array()) {
+                for tab in tabs {
+                    if let Some(root) = tab.get("root") {
+                        collect_pane_terminal_ids(root, &mut terminal_ids);
+                    }
+                }
+            }
+            spaces.push(SpaceCandidate {
+                id: id.to_string(),
+                name,
+                folder,
+                terminal_ids,
+            });
+        }
+    }
+
+    let cleaned_paths: Vec<String> = preferred_paths
+        .iter()
+        .map(|p| normalize_path_str(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    if !spaces.is_empty() {
+        let mut best_match: Option<(usize, usize, &str)> = None;
+        for (path_idx, target) in cleaned_paths.iter().enumerate() {
+            let prio = cleaned_paths.len().saturating_sub(path_idx);
+            for sp in &spaces {
+                let mut sp_best: Option<usize> = path_match_score(&sp.folder, target);
+                for lt in &live_terms {
+                    let in_space = lt.space_label.as_deref() == Some(sp.id.as_str())
+                        || sp.terminal_ids.iter().any(|tid| tid == &lt.local_id);
+                    if in_space && let Some(sc) = path_match_score(&lt.cwd, target) {
+                        sp_best = Some(sp_best.map_or(sc, |prev| prev.max(sc)));
+                    }
+                }
+                if let Some(sc) = sp_best {
+                    let candidate = (prio, sc, sp.id.as_str());
+                    if best_match.is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1)) {
+                        best_match = Some(candidate);
+                    }
+                }
+            }
+        }
+        if let Some((_, _, sid)) = best_match {
+            return sid.to_string();
+        }
+
+        for target in &cleaned_paths {
+            let Some(base) = path_basename(target) else {
+                continue;
+            };
+            for sp in &spaces {
+                if !sp.name.is_empty() && sp.name.eq_ignore_ascii_case(base) {
+                    return sp.id.clone();
+                }
+                for lt in &live_terms {
+                    let in_space = lt.space_label.as_deref() == Some(sp.id.as_str())
+                        || sp.terminal_ids.iter().any(|tid| tid == &lt.local_id);
+                    if in_space
+                        && lt
+                            .where_space_name
+                            .as_deref()
+                            .is_some_and(|w| w.eq_ignore_ascii_case(base))
+                    {
+                        return sp.id.clone();
+                    }
+                }
+            }
+        }
+
+        if target_machine.is_none()
+            && let Some(self_tid) = self_terminal_id
+                .map(strip_machine_prefix)
+                .filter(|s| !s.is_empty())
+            && let Some(lt) = live_terms.iter().find(|t| t.local_id == self_tid)
+            && let Some(sid) = lt.space_label.as_deref()
+            && spaces.iter().any(|sp| sp.id == sid)
+        {
+            return sid.to_string();
+        }
+
+        return spaces[0].id.clone();
+    }
+
+    let mut best_term_space: Option<(usize, &str)> = None;
+    for lt in &live_terms {
+        let Some(sid) = lt.space_label.as_deref() else {
+            continue;
+        };
+        let score = cleaned_paths
+            .iter()
+            .filter_map(|p| path_match_score(&lt.cwd, p))
+            .max()
+            .unwrap_or(0);
+        if best_term_space.is_none_or(|(best_sc, _)| score > best_sc) {
+            best_term_space = Some((score, sid));
+        }
+    }
+    if let Some((_, sid)) = best_term_space {
+        return sid.to_string();
+    }
+
+    DEFAULT_HERDR_SPACE_ID.to_string()
+}
+
+fn is_midmngmnt_owned_terminal(labels: &BTreeMap<String, String>) -> bool {
+    labels
+        .get("mid_factory")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || labels
+            .get(MID_MANAGED_LABEL)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+fn needs_herdr_app_enrollment(t: &RawTerminal) -> bool {
+    if t.state != "live" || !is_midmngmnt_owned_terminal(&t.labels) {
+        return false;
+    }
+    let has_space = t
+        .labels
+        .get(HERDR_SPACE_LABEL)
+        .is_some_and(|v| !v.trim().is_empty());
+    let enrolled = t
+        .labels
+        .get(MID_HERDR_ENROLLED_LABEL)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    !has_space && !enrolled
 }
 
 struct SharedLiveState {
@@ -712,7 +1066,78 @@ impl LiveHerdrAdapter {
         let (mut rpc, hello) = RpcConnection::spawn(&cfg)?;
         let local_host = resolve_local_host(&hello.core.name);
         let list_val = rpc.call("terminal.list", json!({ "all": false }))?;
-        let (initial_terminals, initial_machines) = extract_list_payload(&list_val);
+        let raw_terminal_values: Vec<Value> = list_val
+            .get("terminals")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let (mut initial_terminals, initial_machines) = extract_list_payload(&list_val);
+        let self_terminal_id = resolve_self_terminal_id(&cfg);
+
+        // Enroll any pre-existing live MidMngmnt-owned terminals (e.g. running factory cards
+        // started without `herdr.space`) so they become visible and controllable in `herdr-app`.
+        if initial_terminals.iter().any(needs_herdr_app_enrollment) {
+            let mut doc_cache: HashMap<Option<String>, Option<Value>> = HashMap::new();
+            for term in &mut initial_terminals {
+                if !needs_herdr_app_enrollment(term) {
+                    continue;
+                }
+                let target_machine = term
+                    .address
+                    .split_once('/')
+                    .map(|(m, _)| m.to_string())
+                    .filter(|m| !m.is_empty());
+                let doc_val = doc_cache
+                    .entry(target_machine.clone())
+                    .or_insert_with(|| fetch_herdr_app_doc(&mut rpc, target_machine.as_deref()))
+                    .clone();
+                let mut paths: Vec<String> = Vec::new();
+                if let Some(fg_cwd) = term
+                    .foreground
+                    .as_ref()
+                    .map(|f| f.cwd.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    paths.push(fg_cwd.to_string());
+                }
+                if !term.cwd.trim().is_empty() {
+                    paths.push(term.cwd.trim().to_string());
+                }
+                let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+                let space_id = resolve_herdr_space_id_from_snapshot(
+                    doc_val.as_ref(),
+                    &raw_terminal_values,
+                    target_machine.as_deref(),
+                    &path_refs,
+                    self_terminal_id.as_deref(),
+                );
+                let clean_space = strip_machine_prefix(&space_id).to_string();
+                if rpc
+                    .call(
+                        "terminal.label",
+                        json!({
+                            "terminal": term.address,
+                            "labels": {
+                                HERDR_SPACE_LABEL: clean_space,
+                                MID_HERDR_ENROLLED_LABEL: "true",
+                            }
+                        }),
+                    )
+                    .is_ok()
+                {
+                    let _ = rpc.call(
+                        "terminal.keep",
+                        json!({
+                            "terminal": term.address,
+                            "keep": true,
+                        }),
+                    );
+                    term.labels.insert(HERDR_SPACE_LABEL.to_string(), clean_space);
+                    term.labels
+                        .insert(MID_HERDR_ENROLLED_LABEL.to_string(), "true".to_string());
+                }
+            }
+        }
 
         let status = AdapterStatus::ConnectedLive {
             core_name: local_host.clone(),
@@ -720,7 +1145,7 @@ impl LiveHerdrAdapter {
             live_count: initial_terminals.len(),
         };
         let mut state = SharedLiveState::new(status, local_host.clone());
-        state.set_self_terminal_id(resolve_self_terminal_id(&cfg));
+        state.set_self_terminal_id(self_terminal_id);
         state.replace_snapshot(initial_terminals, Some(initial_machines));
 
         info!(
@@ -783,6 +1208,50 @@ impl LiveHerdrAdapter {
         }
         Ok(())
     }
+
+    fn resolve_target_space_id(
+        &self,
+        target_machine: Option<&str>,
+        preferred_paths: &[&str],
+    ) -> String {
+        let mut doc_params = serde_json::Map::new();
+        doc_params.insert("name".to_string(), Value::String("herdr-app".to_string()));
+        if let Some(m) = target_machine.map(str::trim).filter(|m| !m.is_empty()) {
+            doc_params.insert("on".to_string(), Value::String(m.to_string()));
+        }
+        let doc_val = self
+            .call_rpc("doc.get", Value::Object(doc_params))
+            .ok()
+            .and_then(|res| res.get("value").cloned());
+        let terminals: Vec<Value> = self
+            .call_rpc("terminal.list", json!({ "all": false }))
+            .ok()
+            .and_then(|res| res.get("terminals").and_then(|t| t.as_array()).cloned())
+            .unwrap_or_default();
+        let self_tid = self
+            .shared
+            .read()
+            .ok()
+            .and_then(|s| s.self_terminal_id.clone());
+        resolve_herdr_space_id_from_snapshot(
+            doc_val.as_ref(),
+            &terminals,
+            target_machine,
+            preferred_paths,
+            self_tid.as_deref(),
+        )
+    }
+}
+
+fn fetch_herdr_app_doc(rpc: &mut RpcConnection, target_machine: Option<&str>) -> Option<Value> {
+    let mut doc_params = serde_json::Map::new();
+    doc_params.insert("name".to_string(), Value::String("herdr-app".to_string()));
+    if let Some(m) = target_machine.map(str::trim).filter(|m| !m.is_empty()) {
+        doc_params.insert("on".to_string(), Value::String(m.to_string()));
+    }
+    rpc.call("doc.get", Value::Object(doc_params))
+        .ok()
+        .and_then(|res| res.get("value").cloned())
 }
 
 impl Drop for LiveHerdrAdapter {
@@ -916,7 +1385,31 @@ impl HerdrAdapter for LiveHerdrAdapter {
             .read()
             .map(|s| s.local_host.clone())
             .unwrap_or_default();
-        let params = build_terminal_run_params(name, command, cwd, host, &local_host);
+        let target_machine = host
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && *h != local_host);
+        let fallback_cwd = if cwd.is_none() && target_machine.is_none() {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        let mut preferred_paths: Vec<&str> = Vec::with_capacity(1);
+        if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+            preferred_paths.push(dir);
+        } else if let Some(dir) = fallback_cwd.as_deref().filter(|d| !d.is_empty()) {
+            preferred_paths.push(dir);
+        }
+        let space_id = self.resolve_target_space_id(target_machine, &preferred_paths);
+        let params = build_terminal_run_params_with_space(
+            name,
+            command,
+            cwd,
+            host,
+            &local_host,
+            Some(&space_id),
+        );
         let res = self.call_rpc("terminal.run", params)?;
         let raw: RawTerminal =
             serde_json::from_value(res).context("Failed to decode terminal.run result")?;
@@ -1368,5 +1861,138 @@ mod tests {
             resolve_self_terminal_id_with(None, true, Some("work"), None),
             None
         );
+    }
+
+    #[test]
+    fn build_terminal_run_params_with_space_sets_herdr_visibility_labels_and_keep() {
+        let local = build_terminal_run_params_with_space(
+            "worker-01",
+            "claude",
+            Some("/work/MidMngmnt"),
+            Some("alkonost"),
+            "alkonost",
+            Some("sp4fcac002b4ab2ffb631af74249655218"),
+        );
+        assert_eq!(
+            local["labels"][HERDR_SPACE_LABEL],
+            "sp4fcac002b4ab2ffb631af74249655218"
+        );
+        assert_eq!(local["labels"][MID_MANAGED_LABEL], "true");
+        assert_eq!(local["labels"][MID_HERDR_ENROLLED_LABEL], "true");
+        assert_eq!(local["keep"], true);
+        assert_eq!(local["no_parent"], true);
+        assert_eq!(local["outlive_parent"], true);
+        assert_eq!(local["no_notify"], true);
+        assert!(local.get("on").is_none());
+
+        // Remote host strips `<machine>/` prefix from `herdr.space` label as required by herdr-app.
+        let remote = build_terminal_run_params_with_space(
+            "codex-mbp",
+            "codex",
+            None,
+            Some("macbookpro"),
+            "alkonost",
+            Some("macbookpro/sp506fe0ca9412ea7a333acd3553a11e63"),
+        );
+        assert_eq!(remote["on"], "macbookpro");
+        assert_eq!(
+            remote["labels"][HERDR_SPACE_LABEL],
+            "sp506fe0ca9412ea7a333acd3553a11e63"
+        );
+        assert_eq!(remote["keep"], true);
+    }
+
+    #[test]
+    fn live_herdr_adapter_enrolls_spawned_and_preexisting_mid_terminals_isolated() {
+        let cfg_probe = LiveHerdrConfig::default();
+        let Ok(bin) = cfg_probe.resolve_binary() else {
+            return;
+        };
+
+        let base = std::env::temp_dir().join(format!("midcore-vis-{}", std::process::id()));
+        for sub in ["s", "c", "d", "r"] {
+            std::fs::create_dir_all(base.join(sub)).unwrap();
+        }
+        let session_name = format!("mcv-{}", std::process::id());
+        let env_overrides = vec![
+            ("XDG_STATE_HOME".into(), base.join("s").display().to_string()),
+            ("XDG_CONFIG_HOME".into(), base.join("c").display().to_string()),
+            ("XDG_DATA_HOME".into(), base.join("d").display().to_string()),
+            ("XDG_RUNTIME_DIR".into(), base.join("r").display().to_string()),
+            ("HC_SESSION".into(), session_name.clone()),
+        ];
+
+        let cfg = LiveHerdrConfig {
+            binary_path: Some(bin.clone()),
+            session: Some(session_name),
+            env_overrides: env_overrides.clone(),
+        };
+
+        // Pre-seed herdr-app doc and an unlabeled live `mid_factory=true` terminal before connect.
+        let space_id = "spcccccccccccccccccccccccccccccccc";
+        let (mut rpc, _) = RpcConnection::spawn(&cfg).expect("spawn isolated rpc");
+        rpc.call(
+            "doc.set",
+            json!({
+                "name": "herdr-app",
+                "version": 0,
+                "value": {
+                    "spaces": [
+                        { "id": space_id, "name": "MidMngmnt", "folder": base.to_string_lossy(), "tabs": [] }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        let legacy = rpc
+            .call(
+                "terminal.run",
+                json!({
+                    "name": "legacy-factory-term",
+                    "argv": ["sh", "-c", "cat"],
+                    "cwd": base.to_string_lossy(),
+                    "labels": { "mid_factory": "true", "mid_card_id": "card-pre" },
+                    "no_parent": true,
+                    "outlive_parent": true,
+                    "no_notify": true,
+                    "wait": false
+                }),
+            )
+            .unwrap();
+        let legacy_addr = legacy["address"].as_str().unwrap().to_string();
+
+        // Connecting LiveHerdrAdapter must enroll the pre-existing running factory terminal.
+        let adapter = LiveHerdrAdapter::connect(cfg).expect("connect live adapter");
+        let legacy_after = rpc
+            .call("terminal.get", json!({ "terminal": legacy_addr }))
+            .unwrap();
+        assert_eq!(legacy_after["labels"][HERDR_SPACE_LABEL], space_id);
+        assert_eq!(legacy_after["labels"][MID_HERDR_ENROLLED_LABEL], "true");
+        assert_eq!(legacy_after["keep"], true);
+
+        // Spawning a new agent through LiveHerdrAdapter must also enroll it immediately.
+        let spawned = adapter
+            .spawn_terminal("ui-spawned", "cat", Some(&base.to_string_lossy()))
+            .expect("spawn terminal");
+        let spawned_after = rpc
+            .call("terminal.get", json!({ "terminal": spawned.id }))
+            .unwrap();
+        assert_eq!(spawned_after["labels"][HERDR_SPACE_LABEL], space_id);
+        assert_eq!(spawned_after["labels"][MID_MANAGED_LABEL], "true");
+        assert_eq!(spawned_after["labels"][MID_HERDR_ENROLLED_LABEL], "true");
+        assert_eq!(spawned_after["keep"], true);
+
+        let _ = rpc.call("terminal.kill", json!({ "terminal": legacy_addr }));
+        let _ = rpc.call("terminal.kill", json!({ "terminal": spawned.id }));
+        drop(rpc);
+        drop(adapter);
+
+        let mut stop_cmd = Command::new(&bin);
+        stop_cmd.args(["server", "stop"]);
+        for (k, v) in &env_overrides {
+            stop_cmd.env(k, v);
+        }
+        let _ = stop_cmd.output();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

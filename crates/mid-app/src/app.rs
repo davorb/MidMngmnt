@@ -417,6 +417,9 @@ impl MidMngmntCore {
         };
 
         core.refresh_kanban_now();
+        if core.adapter.status().is_live() {
+            core.spawn_kanban_bg_refresh(true);
+        }
 
         if core.cfg.start_kanban {
             core.open_kanban_board(false);

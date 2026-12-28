@@ -2040,3 +2040,318 @@ fn herdr_terminal_classification_and_monitor_auto_block_unblock() {
 
     handle.stop();
 }
+
+#[test]
+fn herdr_space_resolution_matches_repo_terminal_folder_name_and_fallbacks() {
+    use mid_kanban::{
+        DEFAULT_HERDR_SPACE_ID, HERDR_SPACE_LABEL, MID_HERDR_ENROLLED_LABEL,
+        resolve_herdr_space_id_from_snapshot,
+    };
+
+    let doc = serde_json::json!({
+        "spaces": [
+            {
+                "id": "sp11111111111111111111111111111111",
+                "name": "",
+                "folder": "/home/davor",
+                "tabs": [
+                    {
+                        "id": "tb1",
+                        "name": "",
+                        "root": {
+                            "type": "row",
+                            "children": [
+                                { "type": "block", "content": { "terminal": "t2t" } }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "id": "sp22222222222222222222222222222222",
+                "name": "OtherProject",
+                "folder": "/home/davor/Work/OtherProject",
+                "tabs": []
+            }
+        ]
+    });
+
+    let terminals = vec![serde_json::json!({
+        "address": "t2t",
+        "state": "live",
+        "cwd": "/home/davor/Work/MidMngmnt",
+        "labels": {
+            "herdr.space": "sp11111111111111111111111111111111",
+            "where": "MidMngmnt / 1"
+        }
+    })];
+
+    // 1. Exact match via live terminal cwd even when space.folder is /home/davor.
+    assert_eq!(
+        resolve_herdr_space_id_from_snapshot(
+            Some(&doc),
+            &terminals,
+            None,
+            &[
+                "/home/davor/Work/MidMngmnt",
+                "/home/davor/.local/state/mid-factory/worktrees/card-abc"
+            ],
+            None,
+        ),
+        "sp11111111111111111111111111111111"
+    );
+
+    // 2. Exact match on second space's folder beats home-dir ancestor on first space.
+    assert_eq!(
+        resolve_herdr_space_id_from_snapshot(
+            Some(&doc),
+            &terminals,
+            None,
+            &["/home/davor/Work/OtherProject/crates/foo"],
+            None,
+        ),
+        "sp22222222222222222222222222222222"
+    );
+
+    // 3. Name match when path differs but basename matches named space.
+    assert_eq!(
+        resolve_herdr_space_id_from_snapshot(
+            Some(&doc),
+            &terminals,
+            None,
+            &["/tmp/checkout/otherproject"],
+            None,
+        ),
+        "sp22222222222222222222222222222222"
+    );
+
+    // 4. Hosting terminal's space wins when no path matches.
+    let doc_two = serde_json::json!({
+        "spaces": [
+            { "id": "sp_first", "name": "", "folder": "/srv/a", "tabs": [] },
+            { "id": "sp_host", "name": "", "folder": "/srv/b", "tabs": [] }
+        ]
+    });
+    let host_terms = vec![serde_json::json!({
+        "address": "t9",
+        "state": "live",
+        "cwd": "/srv/b",
+        "labels": { "herdr.space": "sp_host" }
+    })];
+    assert_eq!(
+        resolve_herdr_space_id_from_snapshot(Some(&doc_two), &host_terms, None, &[], Some("t9")),
+        "sp_host"
+    );
+
+    // 5. Empty doc + no labeled terminals falls back to deterministic space ID.
+    let empty_doc = serde_json::json!({ "spaces": [] });
+    assert_eq!(
+        resolve_herdr_space_id_from_snapshot(Some(&empty_doc), &[], None, &["/tmp/x"], None),
+        DEFAULT_HERDR_SPACE_ID
+    );
+
+    // 6. Structured run params attach herdr.space (stripping remote prefix), enrolled marker, and keep.
+    let cmd = DispatchCommand {
+        program: "agy".into(),
+        args: vec!["--mode".into(), "auto".into()],
+        cwd: PathBuf::from("/tmp/wt"),
+        env: BTreeMap::new(),
+        stdin_file: None,
+    };
+    let params = HerdrSessionLauncher::build_terminal_run_params_with_space(
+        "factory-abc",
+        "card-abc",
+        &cmd,
+        Some("macbookpro/sp999"),
+    );
+    assert_eq!(params["labels"][HERDR_SPACE_LABEL], "sp999");
+    assert_eq!(params["labels"][MID_HERDR_ENROLLED_LABEL], "true");
+    assert_eq!(params["labels"]["mid_factory"], "true");
+    assert_eq!(params["labels"]["mid_card_id"], "card-abc");
+    assert_eq!(params["keep"], true);
+}
+
+#[test]
+fn live_herdr_session_launcher_enrolls_new_and_running_cards_in_herdr_app() {
+    use mid_kanban::{HERDR_SPACE_LABEL, MID_HERDR_ENROLLED_LABEL};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let probe_cfg = HerdrLauncherConfig::default();
+    let Ok(bin) = probe_cfg.resolve_binary() else {
+        return; // Skip gracefully when herdr-core is not installed.
+    };
+
+    let base = std::env::temp_dir().join(format!("mk-vis-{}", std::process::id()));
+    for sub in ["s", "c", "d", "r"] {
+        std::fs::create_dir_all(base.join(sub)).unwrap();
+    }
+    let session_name = format!("mkv-{}", std::process::id());
+    let env_overrides = vec![
+        ("XDG_STATE_HOME".into(), base.join("s").display().to_string()),
+        ("XDG_CONFIG_HOME".into(), base.join("c").display().to_string()),
+        ("XDG_DATA_HOME".into(), base.join("d").display().to_string()),
+        ("XDG_RUNTIME_DIR".into(), base.join("r").display().to_string()),
+        ("HC_SESSION".into(), session_name.clone()),
+    ];
+
+    let repo_dir = base.join("MidMngmnt");
+    let wt_dir = base.join("wt-card-vis");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&wt_dir).unwrap();
+
+    // Helper to execute a single JSON-RPC call against our isolated herdr-core session.
+    let rpc_call = |method: &str, params: serde_json::Value| -> serde_json::Value {
+        let mut cmd = Command::new(&bin);
+        cmd.arg("connect")
+            .arg("--session")
+            .arg(&session_name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (k, v) in &env_overrides {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+        let hello = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": { "generation": 1 }
+        });
+        writeln!(stdin, "{hello}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        resp["result"].clone()
+    };
+
+    // Seed a `herdr-app` document with two spaces so space matching is exercised end-to-end.
+    let target_space = "spaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let other_space = "spbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let _ = rpc_call(
+        "doc.set",
+        serde_json::json!({
+            "name": "herdr-app",
+            "version": 0,
+            "value": {
+                "spaces": [
+                    {
+                        "id": other_space,
+                        "name": "Other",
+                        "folder": "/tmp/unrelated-other",
+                        "tabs": []
+                    },
+                    {
+                        "id": target_space,
+                        "name": "MidMngmnt",
+                        "folder": repo_dir.to_string_lossy(),
+                        "tabs": []
+                    }
+                ]
+            }
+        }),
+    );
+
+    let launcher = HerdrSessionLauncher::new(HerdrLauncherConfig {
+        binary_path: Some(bin.clone()),
+        session: Some(session_name.clone()),
+        env_overrides: env_overrides.clone(),
+    });
+
+    // 1. Newly launched factory card automatically gets matching `herdr.space`, `mid_herdr_enrolled`, and `keep: true`.
+    let mut env_map = BTreeMap::new();
+    env_map.insert("MID_REPO_PATH".into(), repo_dir.to_string_lossy().to_string());
+    let cmd = DispatchCommand {
+        program: "sh".into(),
+        args: vec!["-c".into(), "cat".into()],
+        cwd: wt_dir.clone(),
+        env: env_map,
+        stdin_file: None,
+    };
+    let launched = launcher
+        .launch("factory-vis-new", "card-vis-new", &cmd, &base.join("l.log"))
+        .expect("launch factory session");
+    let sid_new = launched.herdr_session_id.expect("address returned");
+
+    let got_new = rpc_call("terminal.get", serde_json::json!({ "terminal": sid_new }));
+    assert_eq!(got_new["labels"][HERDR_SPACE_LABEL], target_space);
+    assert_eq!(got_new["labels"][MID_HERDR_ENROLLED_LABEL], "true");
+    assert_eq!(got_new["keep"], true);
+
+    // 2. Pre-existing running factory terminal lacking `herdr.space` gets enrolled via `ensure_visible_in_herdr_app`.
+    let legacy = rpc_call(
+        "terminal.run",
+        serde_json::json!({
+            "name": "factory-legacy",
+            "argv": ["sh", "-c", "cat"],
+            "cwd": wt_dir.to_string_lossy(),
+            "labels": {
+                "mid_factory": "true",
+                "mid_card_id": "card-legacy"
+            },
+            "no_parent": true,
+            "outlive_parent": true,
+            "no_notify": true,
+            "wait": false
+        }),
+    );
+    let sid_legacy = legacy["address"].as_str().unwrap().to_string();
+    let before = rpc_call("terminal.get", serde_json::json!({ "terminal": sid_legacy }));
+    assert!(before["labels"].get(HERDR_SPACE_LABEL).is_none());
+
+    assert!(
+        launcher
+            .ensure_visible_in_herdr_app(&sid_legacy, &[repo_dir.as_path(), wt_dir.as_path()])
+            .unwrap()
+    );
+    let after = rpc_call("terminal.get", serde_json::json!({ "terminal": sid_legacy }));
+    assert_eq!(after["labels"][HERDR_SPACE_LABEL], target_space);
+    assert_eq!(after["labels"][MID_HERDR_ENROLLED_LABEL], "true");
+    assert_eq!(after["keep"], true);
+
+    // 3. If the user parks the terminal in herdr-app (clears `herdr.space`), we must NOT forcefully re-enroll it.
+    let _ = rpc_call(
+        "terminal.label",
+        serde_json::json!({
+            "terminal": sid_legacy,
+            "labels": { "herdr.space": "" }
+        }),
+    );
+    assert!(
+        !launcher
+            .ensure_visible_in_herdr_app(&sid_legacy, &[repo_dir.as_path()])
+            .unwrap()
+    );
+    let after_park = rpc_call("terminal.get", serde_json::json!({ "terminal": sid_legacy }));
+    assert!(after_park["labels"].get(HERDR_SPACE_LABEL).is_none());
+
+    let _ = launcher.terminate(&sid_new);
+    let _ = launcher.terminate(&sid_legacy);
+
+    // Cleanly stop only our isolated test herdr-core session.
+    let mut stop_cmd = Command::new(&bin);
+    stop_cmd.args(["server", "stop"]);
+    for (k, v) in &env_overrides {
+        stop_cmd.env(k, v);
+    }
+    let _ = stop_cmd.output();
+    let _ = std::fs::remove_dir_all(&base);
+}

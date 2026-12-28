@@ -131,6 +131,7 @@ impl ConfigurableHarness {
         env.insert("MID_CARD_ID".to_string(), card.id.clone());
         env.insert("MID_HOST_ID".to_string(), card.host_id.clone());
         env.insert("MID_HARNESS".to_string(), self.config.name.clone());
+        env.insert("MID_REPO_PATH".to_string(), card.repo_path.clone());
         env.insert(
             "MID_PROMPT_FILE".to_string(),
             prompt_file.to_string_lossy().to_string(),
