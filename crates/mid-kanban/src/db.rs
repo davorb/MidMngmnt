@@ -4,12 +4,17 @@ use crate::model::{
     GuardrailTrip, KanbanError, KanbanSummary, NewCardRequest, PragmaStatus, ResourceProfile,
     ReviewStage, SweepOutcome, TelemetryState, UpdateCardRequest,
 };
+use crate::planner::{
+    ApplyPlanOutcome, CardPlanPatch, PlanSpec, PlannerConfig, PlannerRunState, ScheduleReadiness,
+    detect_dependency_cycle, evaluate_card_schedule, sanitize_id_list, sanitize_scopes,
+};
 use crate::resources::{GateDecision, ResourceSnapshot, evaluate_resource_gate};
 use crate::usage::UsageSnapshot;
 use crate::verify::{VerificationCommand, VerificationConfig};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -110,11 +115,35 @@ impl KanbanStore {
         let max_tokens = req.guardrails.max_tokens.map(|v| v as i64);
         let max_cost_usd = sanitize_opt_nonneg(req.guardrails.max_cost_usd, "max_cost_usd")?;
         let verification_commands_json = serialize_opt_verify_cmds(req.verification_commands.as_deref())?;
+        let is_epic = req.is_epic;
+        let parent_epic_id = req
+            .parent_epic_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let depends_on = sanitize_id_list(req.depends_on);
+        let scope_hints = sanitize_scopes(req.scope_hints);
+        let scope_hints_json = serialize_opt_scopes(&scope_hints)?;
+        let branch_off_dep = req.branch_off_dep;
+        let planned_at = req.mark_planned.then_some(now);
 
         let card_id = generate_card_id();
 
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(ref epic_id) = parent_epic_id {
+            validate_parent_epic_in_tx(&tx, &card_id, epic_id)?;
+        }
+        for dep_id in &depends_on {
+            if dep_id == &card_id {
+                return Err(KanbanError::Validation(format!(
+                    "card {card_id} cannot depend on itself"
+                )));
+            }
+            let _ = get_card_in_tx(&tx, dep_id)?;
+        }
+
         let sort_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
         tx.execute(
             "INSERT INTO cards (
@@ -127,6 +156,7 @@ impl KanbanStore {
                 sort_order,
                 review_stage, reviewer_session_id, pre_review_rounds, pre_review_summary,
                 pending_review_summary, pending_review_diff_ref, verification_commands_json,
+                is_epic, parent_epic_id, scope_hints_json, branch_off_dep, planned_at,
                 created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, 'TODO', ?7,
@@ -138,7 +168,8 @@ impl KanbanStore {
                 ?17,
                 'NONE', NULL, 0, NULL,
                 NULL, NULL, ?18,
-                ?19, ?19
+                ?19, ?20, ?21, ?22, ?23,
+                ?24, ?24
             )",
             params![
                 card_id,
@@ -159,9 +190,18 @@ impl KanbanStore {
                 max_cost_usd,
                 sort_order,
                 verification_commands_json,
+                bool_to_int(is_epic),
+                parent_epic_id,
+                scope_hints_json,
+                bool_to_int(branch_off_dep),
+                planned_at,
                 now,
             ],
         )?;
+
+        if !depends_on.is_empty() {
+            replace_card_dependencies_in_tx(&tx, &card_id, &depends_on)?;
+        }
 
         insert_event(
             &tx,
@@ -182,6 +222,12 @@ impl KanbanStore {
                 "max_idle_secs": req.guardrails.max_idle_secs,
                 "max_tokens": req.guardrails.max_tokens,
                 "max_cost_usd": max_cost_usd,
+                "is_epic": is_epic,
+                "parent_epic_id": parent_epic_id,
+                "depends_on": depends_on,
+                "scope_hints": scope_hints,
+                "branch_off_dep": branch_off_dep,
+                "planned_at": planned_at,
             }),
             now,
         )?;
@@ -257,8 +303,40 @@ impl KanbanStore {
         if let Some(vcmds) = req.verification_commands {
             card.verification_commands = vcmds;
         }
+        if let Some(is_epic) = req.is_epic {
+            card.is_epic = is_epic;
+        }
+        if let Some(parent_opt) = req.parent_epic_id {
+            let normalized = parent_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref epic_id) = normalized {
+                validate_parent_epic_in_tx(&tx, card_id, epic_id)?;
+            }
+            card.parent_epic_id = normalized;
+        }
+        if let Some(scopes) = req.scope_hints {
+            card.scope_hints = sanitize_scopes(scopes);
+        }
+        if let Some(branch_off_dep) = req.branch_off_dep {
+            card.branch_off_dep = branch_off_dep;
+        }
+        if let Some(planned_at) = req.planned_at {
+            card.planned_at = planned_at;
+        }
+        let updated_deps = if let Some(deps) = req.depends_on {
+            let clean = sanitize_id_list(deps);
+            validate_dependencies_in_tx(&tx, card_id, &clean)?;
+            Some(clean)
+        } else {
+            None
+        };
+
         let verification_commands_json =
             serialize_opt_verify_cmds(card.verification_commands.as_deref())?;
+        let scope_hints_json = serialize_opt_scopes(&card.scope_hints)?;
 
         tx.execute(
             "UPDATE cards SET
@@ -267,8 +345,10 @@ impl KanbanStore {
                 est_vram_gb = ?9, max_retries = ?10,
                 max_runtime_secs = ?11, max_idle_secs = ?12, max_tokens = ?13, max_cost_usd = ?14,
                 verification_commands_json = ?15,
-                updated_at = ?16
-             WHERE id = ?17",
+                is_epic = ?16, parent_epic_id = ?17, scope_hints_json = ?18,
+                branch_off_dep = ?19, planned_at = ?20,
+                updated_at = ?21
+             WHERE id = ?22",
             params![
                 card.title,
                 card.spec,
@@ -285,10 +365,19 @@ impl KanbanStore {
                 card.guardrails.max_tokens.map(|v| v as i64),
                 card.guardrails.max_cost_usd,
                 verification_commands_json,
+                bool_to_int(card.is_epic),
+                card.parent_epic_id,
+                scope_hints_json,
+                bool_to_int(card.branch_off_dep),
+                card.planned_at,
                 now,
                 card_id,
             ],
         )?;
+
+        if let Some(deps) = updated_deps {
+            replace_card_dependencies_in_tx(&tx, card_id, &deps)?;
+        }
 
         insert_event(
             &tx,
@@ -304,17 +393,597 @@ impl KanbanStore {
         Ok(updated)
     }
 
+    /// Update DAG, epic, scope, and planning metadata for a single card and record `card_planned`.
+    pub fn patch_card_plan(
+        &self,
+        card_id: &str,
+        patch: CardPlanPatch,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut card = get_card_in_tx(&tx, card_id)?;
+
+        if let Some(is_epic) = patch.is_epic {
+            card.is_epic = is_epic;
+        }
+        if let Some(parent_opt) = patch.parent_epic_id {
+            let normalized = parent_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref epic_id) = normalized {
+                validate_parent_epic_in_tx(&tx, card_id, epic_id)?;
+            }
+            card.parent_epic_id = normalized;
+        }
+        if let Some(scopes) = patch.scope_hints {
+            card.scope_hints = sanitize_scopes(scopes);
+        }
+        if let Some(branch_off_dep) = patch.branch_off_dep {
+            card.branch_off_dep = branch_off_dep;
+        }
+        if patch.clear_planned {
+            card.planned_at = None;
+        } else if patch.mark_planned {
+            card.planned_at = Some(now);
+        }
+
+        let updated_deps = if let Some(deps) = patch.depends_on {
+            let clean = sanitize_id_list(deps);
+            validate_dependencies_in_tx(&tx, card_id, &clean)?;
+            Some(clean)
+        } else {
+            None
+        };
+
+        let scope_hints_json = serialize_opt_scopes(&card.scope_hints)?;
+        tx.execute(
+            "UPDATE cards SET
+                is_epic = ?1,
+                parent_epic_id = ?2,
+                scope_hints_json = ?3,
+                branch_off_dep = ?4,
+                planned_at = ?5,
+                updated_at = ?6
+             WHERE id = ?7",
+            params![
+                bool_to_int(card.is_epic),
+                card.parent_epic_id,
+                scope_hints_json,
+                bool_to_int(card.branch_off_dep),
+                card.planned_at,
+                now,
+                card_id,
+            ],
+        )?;
+
+        if let Some(deps) = updated_deps {
+            replace_card_dependencies_in_tx(&tx, card_id, &deps)?;
+            card.depends_on = deps;
+        }
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "card_planned",
+            &json!({
+                "is_epic": card.is_epic,
+                "parent_epic_id": card.parent_epic_id,
+                "depends_on": card.depends_on,
+                "scope_hints": card.scope_hints,
+                "branch_off_dep": card.branch_off_dep,
+                "planned_at": card.planned_at,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically apply a structured `PlanSpec` (creating child cards with `temp_id` resolution,
+    /// updating DAG dependencies/scopes/epic links/planned timestamps, reordering `TODO`, and
+    /// closing out the active `PlannerRunState`) in a single `BEGIN IMMEDIATE` transaction.
+    pub fn apply_plan(
+        &self,
+        host_id: &str,
+        plan: &PlanSpec,
+        default_harness: &str,
+        fallback_repo: Option<&str>,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<ApplyPlanOutcome, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut temp_id_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut new_card_ids: Vec<String> = Vec::with_capacity(plan.create_cards.len());
+        for (idx, item) in plan.create_cards.iter().enumerate() {
+            let title = item.title.trim();
+            if title.is_empty() {
+                return Err(KanbanError::Validation(format!(
+                    "create_cards[{idx}] title cannot be empty"
+                )));
+            }
+            let cid = generate_card_id();
+            if let Some(tid) = item
+                .temp_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if temp_id_map.contains_key(tid) {
+                    return Err(KanbanError::Validation(format!(
+                        "duplicate temp_id '{tid}' in plan"
+                    )));
+                }
+                temp_id_map.insert(tid.to_string(), cid.clone());
+            }
+            new_card_ids.push(cid);
+        }
+
+        let resolve_id = |raw: &str, map: &BTreeMap<String, String>| -> String {
+            let trimmed = raw.trim();
+            map.get(trimmed)
+                .cloned()
+                .unwrap_or_else(|| trimmed.to_string())
+        };
+
+        // 1. Insert all newly created cards (without parent_epic_id/depends_on yet so forward refs work).
+        let mut pending_parent_links: Vec<(String, String)> = Vec::new();
+        let mut pending_deps: Vec<(String, Vec<String>)> = Vec::new();
+        let mut next_todo_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
+
+        for (item, card_id) in plan.create_cards.iter().zip(new_card_ids.iter()) {
+            let resolved_parent = item
+                .parent_epic_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| resolve_id(raw, &temp_id_map));
+
+            let inherited_parent = resolved_parent
+                .as_deref()
+                .and_then(|pid| get_card_in_tx(&tx, pid).ok());
+
+            let repo_path = item
+                .repo_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| inherited_parent.as_ref().map(|p| p.repo_path.clone()))
+                .or_else(|| {
+                    fallback_repo
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .ok_or_else(|| {
+                    KanbanError::Validation(format!(
+                        "create_cards '{}' requires repo_path or a valid parent_epic_id",
+                        item.title
+                    ))
+                })?;
+
+            let base_branch = item
+                .base_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| inherited_parent.as_ref().map(|p| p.base_branch.clone()))
+                .unwrap_or_else(|| "main".to_string());
+
+            let harness = item
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_harness)
+                .to_string();
+            let use_worktree = item.use_worktree.unwrap_or(true);
+            let weight = item.weight.unwrap_or(1).max(1);
+            let scope_hints = sanitize_scopes(item.scope_hints.clone());
+            let scope_hints_json = serialize_opt_scopes(&scope_hints)?;
+            let parsed_verify: Vec<VerificationCommand> = item
+                .verify_commands
+                .iter()
+                .filter_map(|raw| VerificationCommand::parse_spec(raw))
+                .collect();
+            let verify_json = serialize_opt_verify_cmds(
+                (!parsed_verify.is_empty()).then_some(parsed_verify.as_slice()),
+            )?;
+
+            tx.execute(
+                "INSERT INTO cards (
+                    id, host_id, title, spec, repo_path, base_branch, status, harness,
+                    use_worktree, worktree_path, branch_name, weight, est_ram_gb, est_vram_gb,
+                    herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
+                    heartbeat_at, retry_count, max_retries, needs_human_attention,
+                    is_blocked, blocked_reason, blocked_kind, blocked_at,
+                    max_runtime_secs, max_idle_secs, max_tokens, max_cost_usd,
+                    sort_order,
+                    review_stage, reviewer_session_id, pre_review_rounds, pre_review_summary,
+                    pending_review_summary, pending_review_diff_ref, verification_commands_json,
+                    is_epic, parent_epic_id, scope_hints_json, branch_off_dep, planned_at,
+                    created_at, updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, 'TODO', ?7,
+                    ?8, NULL, NULL, ?9, NULL, NULL,
+                    NULL, NULL, NULL, NULL,
+                    NULL, 0, 2, 0,
+                    0, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL,
+                    ?10,
+                    'NONE', NULL, 0, NULL,
+                    NULL, NULL, ?11,
+                    ?12, NULL, ?13, ?14, ?15,
+                    ?15, ?15
+                )",
+                params![
+                    card_id,
+                    host_id,
+                    item.title.trim(),
+                    item.spec.trim(),
+                    repo_path,
+                    base_branch,
+                    harness,
+                    bool_to_int(use_worktree),
+                    weight as i64,
+                    next_todo_order,
+                    verify_json,
+                    bool_to_int(item.is_epic),
+                    scope_hints_json,
+                    bool_to_int(item.branch_off_dep),
+                    now,
+                ],
+            )?;
+            next_todo_order = next_todo_order.saturating_add(1);
+
+            if let Some(pid) = resolved_parent {
+                pending_parent_links.push((card_id.clone(), pid));
+            }
+            if !item.depends_on.is_empty() {
+                let resolved_deps = sanitize_id_list(
+                    item.depends_on
+                        .iter()
+                        .map(|d| resolve_id(d, &temp_id_map)),
+                );
+                pending_deps.push((card_id.clone(), resolved_deps));
+            }
+        }
+
+        // Link parent_epic_id for newly created cards now that all cards exist.
+        for (card_id, epic_id) in &pending_parent_links {
+            validate_parent_epic_in_tx(&tx, card_id, epic_id)?;
+            tx.execute(
+                "UPDATE cards SET parent_epic_id = ?1, is_epic = is_epic, updated_at = ?2 WHERE id = ?3",
+                params![epic_id, now, card_id],
+            )?;
+            // Auto-ensure referenced parent is marked as an epic.
+            tx.execute(
+                "UPDATE cards SET is_epic = 1, updated_at = ?1 WHERE id = ?2",
+                params![now, epic_id],
+            )?;
+        }
+
+        // 2. Apply updates to existing (or newly created) cards.
+        let mut updated_card_ids: Vec<String> = Vec::new();
+        for upd in &plan.update_cards {
+            let cid = resolve_id(&upd.card_id, &temp_id_map);
+            let mut card = get_card_in_tx(&tx, &cid)?;
+
+            if let Some(is_epic) = upd.is_epic {
+                card.is_epic = is_epic;
+            }
+            if upd.clear_parent_epic {
+                card.parent_epic_id = None;
+            } else if let Some(ref raw_pid) = upd.parent_epic_id {
+                let pid = resolve_id(raw_pid, &temp_id_map);
+                if !pid.is_empty() {
+                    validate_parent_epic_in_tx(&tx, &cid, &pid)?;
+                    card.parent_epic_id = Some(pid.clone());
+                    tx.execute(
+                        "UPDATE cards SET is_epic = 1, updated_at = ?1 WHERE id = ?2",
+                        params![now, pid],
+                    )?;
+                }
+            }
+            if let Some(ref scopes) = upd.scope_hints {
+                card.scope_hints = sanitize_scopes(scopes.clone());
+            }
+            if let Some(branch_off) = upd.branch_off_dep {
+                card.branch_off_dep = branch_off;
+            }
+            if let Some(extra) = upd
+                .spec_append
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if card.spec.trim().is_empty() {
+                    card.spec = extra.to_string();
+                } else {
+                    card.spec = format!("{}\n\n{extra}", card.spec.trim_end());
+                }
+            }
+            if upd.mark_planned.unwrap_or(true) {
+                card.planned_at = Some(now);
+            }
+
+            let scope_hints_json = serialize_opt_scopes(&card.scope_hints)?;
+            tx.execute(
+                "UPDATE cards SET
+                    spec = ?1,
+                    is_epic = ?2,
+                    parent_epic_id = ?3,
+                    scope_hints_json = ?4,
+                    branch_off_dep = ?5,
+                    planned_at = ?6,
+                    updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    card.spec,
+                    bool_to_int(card.is_epic),
+                    card.parent_epic_id,
+                    scope_hints_json,
+                    bool_to_int(card.branch_off_dep),
+                    card.planned_at,
+                    now,
+                    cid,
+                ],
+            )?;
+
+            if let Some(ref replace_deps) = upd.depends_on {
+                let mut resolved = sanitize_id_list(
+                    replace_deps.iter().map(|d| resolve_id(d, &temp_id_map)),
+                );
+                if !upd.add_depends_on.is_empty() {
+                    resolved.extend(
+                        upd.add_depends_on
+                            .iter()
+                            .map(|d| resolve_id(d, &temp_id_map)),
+                    );
+                    resolved = sanitize_id_list(resolved);
+                }
+                pending_deps.push((cid.clone(), resolved));
+            } else if !upd.add_depends_on.is_empty() {
+                let mut merged = card.depends_on.clone();
+                merged.extend(
+                    upd.add_depends_on
+                        .iter()
+                        .map(|d| resolve_id(d, &temp_id_map)),
+                );
+                let resolved = sanitize_id_list(merged);
+                pending_deps.push((cid.clone(), resolved));
+            }
+
+            if !updated_card_ids.contains(&cid) {
+                updated_card_ids.push(cid);
+            }
+        }
+
+        // 3. Apply and cycle-validate all pending dependency lists atomically.
+        for (cid, deps) in &pending_deps {
+            validate_dependencies_in_tx(&tx, cid, deps)?;
+            replace_card_dependencies_in_tx(&tx, cid, deps)?;
+        }
+
+        // 4. Reorder TODO column if `todo_order` was provided.
+        let mut reordered_todo = false;
+        if !plan.todo_order.is_empty() {
+            let existing_todo: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM cards
+                     WHERE status = 'TODO'
+                     ORDER BY sort_order ASC, created_at ASC, id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            let todo_set: HashSet<&str> = existing_todo.iter().map(String::as_str).collect();
+            let mut ordered: Vec<String> = Vec::with_capacity(existing_todo.len());
+            let mut placed: HashSet<String> = HashSet::new();
+            for raw in &plan.todo_order {
+                let resolved = resolve_id(raw, &temp_id_map);
+                if todo_set.contains(resolved.as_str()) && placed.insert(resolved.clone()) {
+                    ordered.push(resolved);
+                }
+            }
+            for id in existing_todo {
+                if placed.insert(id.clone()) {
+                    ordered.push(id);
+                }
+            }
+            for (idx, id) in ordered.iter().enumerate() {
+                tx.execute(
+                    "UPDATE cards SET sort_order = ?1 WHERE id = ?2",
+                    params![idx as i64, id],
+                )?;
+            }
+            reordered_todo = true;
+        }
+
+        // 5. Record audit events on created & updated cards.
+        let summary_clean = if plan.summary.trim().is_empty() {
+            format!(
+                "Applied plan: created {} card(s), updated {} card(s)",
+                new_card_ids.len(),
+                updated_card_ids.len()
+            )
+        } else {
+            plan.summary.trim().to_string()
+        };
+
+        for cid in &new_card_ids {
+            let c = get_card_in_tx(&tx, cid)?;
+            insert_event(
+                &tx,
+                cid,
+                actor,
+                "card_created",
+                &json!({
+                    "title": c.title,
+                    "repo_path": c.repo_path,
+                    "base_branch": c.base_branch,
+                    "harness": c.harness,
+                    "is_epic": c.is_epic,
+                    "parent_epic_id": c.parent_epic_id,
+                    "depends_on": c.depends_on,
+                    "scope_hints": c.scope_hints,
+                    "branch_off_dep": c.branch_off_dep,
+                    "created_by_planner": true,
+                    "plan_summary": summary_clean,
+                }),
+                now,
+            )?;
+        }
+
+        for cid in &updated_card_ids {
+            let c = get_card_in_tx(&tx, cid)?;
+            insert_event(
+                &tx,
+                cid,
+                actor,
+                "card_planned",
+                &json!({
+                    "is_epic": c.is_epic,
+                    "parent_epic_id": c.parent_epic_id,
+                    "depends_on": c.depends_on,
+                    "scope_hints": c.scope_hints,
+                    "branch_off_dep": c.branch_off_dep,
+                    "planned_at": c.planned_at,
+                    "plan_summary": summary_clean,
+                }),
+                now,
+            )?;
+        }
+
+        // 6. Close out active planner run state in `board_settings`.
+        let mut run_state = get_planner_run_state_in_tx(&tx)?;
+        run_state.active = false;
+        run_state.session_id = None;
+        run_state.last_completed_at = Some(now);
+        run_state.last_summary = Some(summary_clean.clone());
+        run_state.last_error = None;
+        set_planner_run_state_in_tx(&tx, &run_state, now)?;
+
+        tx.commit()?;
+        Ok(ApplyPlanOutcome {
+            summary: summary_clean,
+            created_card_ids: new_card_ids,
+            temp_id_map,
+            updated_card_ids,
+            reordered_todo,
+        })
+    }
+
+    /// **Mandatory human-only** epic completion (`is_epic = true` -> `DONE`) once all child cards
+    /// (if any) are `DONE`. Never merges git branches (epics are parent containers).
+    pub fn complete_epic(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "complete_epic (EPIC -> DONE)".to_string(),
+            });
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+        if !card.is_epic {
+            return Err(KanbanError::Validation(format!(
+                "card {} is not an epic (use approve for normal cards)",
+                card.id
+            )));
+        }
+        if card.status == CardStatus::Done {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::Done,
+                reason: "epic is already DONE".into(),
+            });
+        }
+
+        let unfinished_children: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM cards WHERE parent_epic_id = ?1 AND status != 'DONE'",
+            params![card_id],
+            |r| r.get(0),
+        )?;
+        if unfinished_children > 0 {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::Done,
+                reason: format!(
+                    "epic still has {unfinished_children} child card(s) not yet DONE"
+                ),
+            });
+        }
+
+        let next_order = next_sort_order_in_status(&tx, CardStatus::Done)?;
+        tx.execute(
+            "UPDATE cards SET
+                status = 'DONE',
+                needs_human_attention = 0,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                sort_order = ?1,
+                updated_at = ?2
+             WHERE id = ?3",
+            params![next_order, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "epic_completed",
+            &json!({
+                "note": note.map(str::trim).filter(|s| !s.is_empty()),
+            }),
+            now,
+        )?;
+
+        let done = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(done)
+    }
+
     pub fn get_card(&self, card_id: &str) -> Result<Card, KanbanError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(&format!("{SELECT_CARD_COLS} FROM cards WHERE id = ?1"))?;
-        stmt.query_row(params![card_id], row_to_card)
+        let mut card = stmt
+            .query_row(params![card_id], row_to_card)
             .optional()?
-            .ok_or_else(|| KanbanError::NotFound(card_id.to_string()))
+            .ok_or_else(|| KanbanError::NotFound(card_id.to_string()))?;
+        card.depends_on = load_card_dependencies_conn(&conn, &card.id)?;
+        Ok(card)
     }
 
     pub fn list_cards(&self, status: Option<CardStatus>) -> Result<Vec<Card>, KanbanError> {
         let conn = self.lock_conn()?;
-        if let Some(st) = status {
+        let deps_map = load_all_dependencies_conn(&conn)?;
+        let mut out = if let Some(st) = status {
             let mut stmt = conn.prepare(&format!(
                 "{SELECT_CARD_COLS} FROM cards WHERE status = ?1 ORDER BY sort_order ASC, created_at ASC, id ASC"
             ))?;
@@ -323,7 +992,7 @@ impl KanbanStore {
             for r in rows {
                 out.push(r?);
             }
-            Ok(out)
+            out
         } else {
             let mut stmt = conn.prepare(&format!(
                 "{SELECT_CARD_COLS} FROM cards ORDER BY sort_order ASC, created_at ASC, id ASC"
@@ -333,8 +1002,14 @@ impl KanbanStore {
             for r in rows {
                 out.push(r?);
             }
-            Ok(out)
+            out
+        };
+        for c in &mut out {
+            if let Some(deps) = deps_map.get(&c.id) {
+                c.depends_on = deps.clone();
+            }
         }
+        Ok(out)
     }
 
     /// Reorder a card vertically within its current status column (`0` = top / highest priority).
@@ -564,6 +1239,10 @@ impl KanbanStore {
             });
         }
 
+        let all_cards = list_all_cards_in_tx(&tx)?;
+        let planner_cfg = get_planner_config_in_tx(&tx)?.unwrap_or_else(|| cfg.planner.clone());
+        let planner_run = get_planner_run_state_in_tx(&tx)?;
+
         let chosen = if let Some(target_id) = card_id {
             let card = get_card_in_tx(&tx, target_id)?;
             if card.status != CardStatus::Todo {
@@ -574,6 +1253,14 @@ impl KanbanStore {
                     reason: "only TODO cards can be claimed".into(),
                 });
             }
+            if card.is_epic {
+                return Err(KanbanError::InvalidTransition {
+                    card_id: card.id,
+                    from: card.status,
+                    to: CardStatus::InProgress,
+                    reason: "epic cards must be decomposed into child cards rather than claimed directly".into(),
+                });
+            }
             if card.needs_human_attention {
                 return Err(KanbanError::InvalidTransition {
                     card_id: card.id,
@@ -582,41 +1269,65 @@ impl KanbanStore {
                     reason: "card requires human attention before re-claiming".into(),
                 });
             }
+            match evaluate_card_schedule(&card, &all_cards, planner_cfg.auto_plan, false) {
+                ScheduleReadiness::Ready { .. } => {}
+                other => {
+                    return Err(KanbanError::SchedulingBlocked {
+                        card_id: Some(card.id),
+                        reason: other.reason_summary(),
+                    });
+                }
+            }
             match evaluate_resource_gate(active_in_progress, &card.resource_profile, snap, cfg) {
                 GateDecision::Allow => card,
                 GateDecision::Deny(reason) => return Err(KanbanError::ResourceGateDenied(reason)),
             }
         } else {
-            let candidates = {
-                let mut stmt = tx.prepare(&format!(
-                    "{SELECT_CARD_COLS} FROM cards
-                     WHERE status = 'TODO' AND needs_human_attention = 0
-                     ORDER BY sort_order ASC, created_at ASC, id ASC"
-                ))?;
-                let rows = stmt.query_map([], row_to_card)?;
-                let mut vec = Vec::new();
-                for r in rows {
-                    vec.push(r?);
-                }
-                vec
-            };
+            if planner_cfg.auto_plan && planner_run.active {
+                return Err(KanbanError::SchedulingBlocked {
+                    card_id: None,
+                    reason: "Planner agent is currently triaging the backlog".into(),
+                });
+            }
+
+            let candidates: Vec<Card> = all_cards
+                .iter()
+                .filter(|c| {
+                    c.status == CardStatus::Todo && !c.needs_human_attention && !c.is_epic
+                })
+                .cloned()
+                .collect();
 
             if candidates.is_empty() {
                 return Err(KanbanError::NothingToClaim);
             }
 
-            let mut first_denial: Option<String> = None;
+            let mut first_resource_denial: Option<String> = None;
+            let mut first_sched_block: Option<(String, String)> = None;
             let mut matched: Option<Card> = None;
             for cand in candidates {
-                match evaluate_resource_gate(active_in_progress, &cand.resource_profile, snap, cfg)
-                {
-                    GateDecision::Allow => {
-                        matched = Some(cand);
-                        break;
+                match evaluate_card_schedule(&cand, &all_cards, planner_cfg.auto_plan, true) {
+                    ScheduleReadiness::Ready { .. } => {
+                        match evaluate_resource_gate(
+                            active_in_progress,
+                            &cand.resource_profile,
+                            snap,
+                            cfg,
+                        ) {
+                            GateDecision::Allow => {
+                                matched = Some(cand);
+                                break;
+                            }
+                            GateDecision::Deny(reason) => {
+                                if first_resource_denial.is_none() {
+                                    first_resource_denial = Some(reason);
+                                }
+                            }
+                        }
                     }
-                    GateDecision::Deny(reason) => {
-                        if first_denial.is_none() {
-                            first_denial = Some(reason);
+                    other => {
+                        if first_sched_block.is_none() {
+                            first_sched_block = Some((cand.id.clone(), other.reason_summary()));
                         }
                     }
                 }
@@ -624,9 +1335,16 @@ impl KanbanStore {
             match matched {
                 Some(c) => c,
                 None => {
-                    return Err(KanbanError::ResourceGateDenied(
-                        first_denial.unwrap_or_else(|| "resource gate denied all TODO cards".into()),
-                    ));
+                    if let Some(reason) = first_resource_denial {
+                        return Err(KanbanError::ResourceGateDenied(reason));
+                    }
+                    if let Some((cid, reason)) = first_sched_block {
+                        return Err(KanbanError::SchedulingBlocked {
+                            card_id: Some(cid),
+                            reason,
+                        });
+                    }
+                    return Err(KanbanError::NothingToClaim);
                 }
             }
         };
@@ -2721,6 +3439,61 @@ impl KanbanStore {
         Ok(normalized)
     }
 
+    /// Read the persisted board-level planner/decomposer configuration, if set.
+    pub fn get_planner_config(&self) -> Result<Option<PlannerConfig>, KanbanError> {
+        let Some(raw) = self.get_setting(SETTING_PLANNER_CONFIG)? else {
+            return Ok(None);
+        };
+        let cfg = serde_json::from_str::<PlannerConfig>(&raw).map_err(|e| {
+            KanbanError::Other(format!("corrupt planner_config setting in SQLite: {e}"))
+        })?;
+        Ok(Some(cfg))
+    }
+
+    /// Persist the board-level planner/decomposer configuration.
+    pub fn set_planner_config(
+        &self,
+        cfg: &PlannerConfig,
+        now: i64,
+    ) -> Result<PlannerConfig, KanbanError> {
+        let normalized = PlannerConfig {
+            auto_plan: cfg.auto_plan,
+            harness: cfg
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+                .map(str::to_string),
+            instructions: cfg.instructions.trim().to_string(),
+        };
+        let encoded = serde_json::to_string(&normalized)
+            .map_err(|e| KanbanError::Other(format!("failed serializing planner config: {e}")))?;
+        self.set_setting(SETTING_PLANNER_CONFIG, &encoded, now)?;
+        Ok(normalized)
+    }
+
+    /// Read the persisted live/historical planner run state.
+    pub fn get_planner_run_state(&self) -> Result<PlannerRunState, KanbanError> {
+        let Some(raw) = self.get_setting(SETTING_PLANNER_RUN_STATE)? else {
+            return Ok(PlannerRunState::default());
+        };
+        serde_json::from_str::<PlannerRunState>(&raw).map_err(|e| {
+            KanbanError::Other(format!("corrupt planner_run_state setting in SQLite: {e}"))
+        })
+    }
+
+    /// Persist the live/historical planner run state.
+    pub fn set_planner_run_state(
+        &self,
+        state: &PlannerRunState,
+        now: i64,
+    ) -> Result<PlannerRunState, KanbanError> {
+        let encoded = serde_json::to_string(state)
+            .map_err(|e| KanbanError::Other(format!("failed serializing planner run state: {e}")))?;
+        self.set_setting(SETTING_PLANNER_RUN_STATE, &encoded, now)?;
+        Ok(state.clone())
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KanbanError> {
         self.conn
             .lock()
@@ -2742,7 +3515,8 @@ const SELECT_CARD_COLS: &str = "SELECT
     active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs,
     telemetry_state, telemetry_updated_at, input_tokens, output_tokens, cost_usd,
     guardrail_kind, guardrail_reason,
-    pending_approval_actor, pending_approval_note, pending_approval_at, conflict_resolution_rounds";
+    pending_approval_actor, pending_approval_note, pending_approval_at, conflict_resolution_rounds,
+    is_epic, parent_epic_id, scope_hints_json, branch_off_dep, planned_at";
 
 fn next_sort_order_in_status(
     tx: &rusqlite::Transaction<'_>,
@@ -2758,9 +3532,200 @@ fn next_sort_order_in_status(
 
 fn get_card_in_tx(tx: &rusqlite::Transaction<'_>, card_id: &str) -> Result<Card, KanbanError> {
     let mut stmt = tx.prepare(&format!("{SELECT_CARD_COLS} FROM cards WHERE id = ?1"))?;
-    stmt.query_row(params![card_id], row_to_card)
+    let mut card = stmt
+        .query_row(params![card_id], row_to_card)
         .optional()?
-        .ok_or_else(|| KanbanError::NotFound(card_id.to_string()))
+        .ok_or_else(|| KanbanError::NotFound(card_id.to_string()))?;
+    card.depends_on = load_card_dependencies_conn(tx, &card.id)?;
+    Ok(card)
+}
+
+fn list_all_cards_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<Vec<Card>, KanbanError> {
+    let deps_map = load_all_dependencies_conn(tx)?;
+    let mut stmt = tx.prepare(&format!(
+        "{SELECT_CARD_COLS} FROM cards ORDER BY sort_order ASC, created_at ASC, id ASC"
+    ))?;
+    let rows = stmt.query_map([], row_to_card)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let mut c = r?;
+        if let Some(deps) = deps_map.get(&c.id) {
+            c.depends_on = deps.clone();
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+fn load_card_dependencies_conn(conn: &Connection, card_id: &str) -> Result<Vec<String>, KanbanError> {
+    let mut stmt = conn.prepare(
+        "SELECT depends_on_id FROM card_dependencies
+         WHERE card_id = ?1
+         ORDER BY position ASC, depends_on_id ASC",
+    )?;
+    let rows = stmt.query_map(params![card_id], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn load_all_dependencies_conn(
+    conn: &Connection,
+) -> Result<HashMap<String, Vec<String>>, KanbanError> {
+    let mut stmt = conn.prepare(
+        "SELECT card_id, depends_on_id FROM card_dependencies
+         ORDER BY position ASC, depends_on_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for r in rows {
+        let (cid, dep) = r?;
+        map.entry(cid).or_default().push(dep);
+    }
+    Ok(map)
+}
+
+fn replace_card_dependencies_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    card_id: &str,
+    depends_on: &[String],
+) -> Result<(), KanbanError> {
+    tx.execute(
+        "DELETE FROM card_dependencies WHERE card_id = ?1",
+        params![card_id],
+    )?;
+    for (pos, dep_id) in depends_on.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO card_dependencies (card_id, depends_on_id, position)
+             VALUES (?1, ?2, ?3)",
+            params![card_id, dep_id, pos as i64],
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_parent_epic_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    card_id: &str,
+    epic_id: &str,
+) -> Result<(), KanbanError> {
+    if card_id == epic_id {
+        return Err(KanbanError::Validation(format!(
+            "card {card_id} cannot be its own parent epic"
+        )));
+    }
+    let _ = get_card_in_tx(tx, epic_id)?;
+    // Walk up parent_epic_id chain to ensure no parent cycle.
+    let mut curr = Some(epic_id.to_string());
+    let mut seen = HashSet::new();
+    while let Some(pid) = curr {
+        if pid == card_id {
+            return Err(KanbanError::Validation(format!(
+                "circular parent epic relationship involving {card_id} and {epic_id}"
+            )));
+        }
+        if !seen.insert(pid.clone()) {
+            break;
+        }
+        curr = tx
+            .query_row(
+                "SELECT parent_epic_id FROM cards WHERE id = ?1",
+                params![pid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+    }
+    Ok(())
+}
+
+fn validate_dependencies_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    card_id: &str,
+    proposed_deps: &[String],
+) -> Result<(), KanbanError> {
+    for dep_id in proposed_deps {
+        if dep_id == card_id {
+            return Err(KanbanError::Validation(format!(
+                "card {card_id} cannot depend on itself"
+            )));
+        }
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM cards WHERE id = ?1",
+                params![dep_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(KanbanError::NotFound(dep_id.clone()));
+        }
+    }
+    let mut edges = load_all_dependencies_conn(tx)?;
+    edges.remove(card_id);
+    if let Some(cycle) = detect_dependency_cycle(&edges, card_id, proposed_deps) {
+        return Err(KanbanError::Validation(format!(
+            "dependency cycle detected: {}",
+            cycle.join(" -> ")
+        )));
+    }
+    Ok(())
+}
+
+fn get_planner_config_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<Option<PlannerConfig>, KanbanError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM board_settings WHERE key = ?1",
+            params![SETTING_PLANNER_CONFIG],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        None => Ok(None),
+        Some(s) => serde_json::from_str::<PlannerConfig>(&s)
+            .map(Some)
+            .map_err(|e| {
+                KanbanError::Other(format!("corrupt planner_config setting in SQLite: {e}"))
+            }),
+    }
+}
+
+fn get_planner_run_state_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<PlannerRunState, KanbanError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM board_settings WHERE key = ?1",
+            params![SETTING_PLANNER_RUN_STATE],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        None => Ok(PlannerRunState::default()),
+        Some(s) => serde_json::from_str::<PlannerRunState>(&s).map_err(|e| {
+            KanbanError::Other(format!("corrupt planner_run_state setting in SQLite: {e}"))
+        }),
+    }
+}
+
+fn set_planner_run_state_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    state: &PlannerRunState,
+    now: i64,
+) -> Result<(), KanbanError> {
+    let encoded = serde_json::to_string(state)
+        .map_err(|e| KanbanError::Other(format!("failed serializing planner run state: {e}")))?;
+    tx.execute(
+        "INSERT INTO board_settings (key, value, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![SETTING_PLANNER_RUN_STATE, encoded, now],
+    )?;
+    Ok(())
 }
 
 fn insert_event(
@@ -2862,6 +3827,16 @@ fn row_to_card(row: &Row<'_>) -> rusqlite::Result<Card> {
         pending_approval_note: row.get(53)?,
         pending_approval_at: row.get(54)?,
         conflict_resolution_rounds: row.get::<_, i64>(55)?.max(0) as u32,
+        is_epic: row.get::<_, i64>(56)? != 0,
+        parent_epic_id: row.get(57)?,
+        depends_on: Vec::new(),
+        scope_hints: {
+            let raw: Option<String> = row.get(58)?;
+            raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                .unwrap_or_default()
+        },
+        branch_off_dep: row.get::<_, i64>(59)? != 0,
+        planned_at: row.get(60)?,
     })
 }
 
@@ -3061,6 +4036,66 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
 
     if current < 8 {
         tx.execute_batch(
+            "ALTER TABLE cards ADD COLUMN is_epic INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN parent_epic_id TEXT REFERENCES cards(id) ON DELETE SET NULL;
+             ALTER TABLE cards ADD COLUMN scope_hints_json TEXT;
+             ALTER TABLE cards ADD COLUMN branch_off_dep INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN planned_at INTEGER;
+
+             CREATE TABLE IF NOT EXISTS card_dependencies (
+                 card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                 depends_on_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                 position INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (card_id, depends_on_id),
+                 CHECK (card_id != depends_on_id)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_card_dependencies_depends_on
+                 ON card_dependencies(depends_on_id);
+             CREATE INDEX IF NOT EXISTS idx_cards_parent_epic
+                 ON cards(parent_epic_id);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
+    if current < 9 {
+        // Ensure v8 epic/DAG columns & table exist even if a pre-merge dev binary stamped version 8
+        // with `card_usage_sources` before `main` claimed version 8.
+        let has_is_epic: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(cards)")?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names.iter().any(|n| n == "is_epic")
+        };
+        if !has_is_epic {
+            tx.execute_batch(
+                "ALTER TABLE cards ADD COLUMN is_epic INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE cards ADD COLUMN parent_epic_id TEXT REFERENCES cards(id) ON DELETE SET NULL;
+                 ALTER TABLE cards ADD COLUMN scope_hints_json TEXT;
+                 ALTER TABLE cards ADD COLUMN branch_off_dep INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE cards ADD COLUMN planned_at INTEGER;
+
+                 CREATE TABLE IF NOT EXISTS card_dependencies (
+                     card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                     depends_on_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                     position INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (card_id, depends_on_id),
+                     CHECK (card_id != depends_on_id)
+                 );
+
+                 CREATE INDEX IF NOT EXISTS idx_card_dependencies_depends_on
+                     ON card_dependencies(depends_on_id);
+                 CREATE INDEX IF NOT EXISTS idx_cards_parent_epic
+                     ON cards(parent_epic_id);",
+            )?;
+        }
+
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS card_usage_sources (
                 card_id            TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
                 source_key         TEXT NOT NULL,
@@ -3078,7 +4113,7 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
                 ON card_usage_sources(card_id);",
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
             params![now_epoch_secs()],
         )?;
     }
@@ -3090,10 +4125,21 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
 const SETTING_AUTO_DISPATCH: &str = "auto_dispatch";
 const SETTING_MAX_WIP: &str = "max_wip";
 const SETTING_VERIFICATION_CONFIG: &str = "verification_config";
+const SETTING_PLANNER_CONFIG: &str = "planner_config";
+const SETTING_PLANNER_RUN_STATE: &str = "planner_run_state";
 const SETTING_MAX_RUNTIME_SECS: &str = "max_runtime_secs";
 const SETTING_MAX_IDLE_SECS: &str = "max_idle_secs";
 const SETTING_MAX_TOKENS: &str = "max_tokens";
 const SETTING_MAX_COST_USD: &str = "max_cost_usd";
+
+fn serialize_opt_scopes(scopes: &[String]) -> Result<Option<String>, KanbanError> {
+    if scopes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(scopes)
+        .map(Some)
+        .map_err(|e| KanbanError::Other(format!("failed serializing scope_hints: {e}")))
+}
 
 fn serialize_opt_verify_cmds(
     cmds: Option<&[VerificationCommand]>,

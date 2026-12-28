@@ -1,3 +1,4 @@
+use crate::planner::{PlannerConfig, PlannerRunState};
 use crate::resources::ResourceSnapshot;
 use crate::verify::{VerificationCommand, VerificationConfig, VerificationReport};
 use serde::{Deserialize, Serialize};
@@ -621,6 +622,28 @@ pub struct Card {
     /// Number of conflict-resolution bounce cycles executed on this card.
     #[serde(default)]
     pub conflict_resolution_rounds: u32,
+    /// True when this card represents a parent Epic / PRD that should be decomposed into child
+    /// cards rather than claimed directly by a worker agent.
+    #[serde(default)]
+    pub is_epic: bool,
+    /// Optional parent epic card ID when this card was decomposed from an epic / PRD.
+    #[serde(default)]
+    pub parent_epic_id: Option<String>,
+    /// Upstream card IDs that must finish (or provide a branch when `branch_off_dep` is true)
+    /// before this card can be dispatched.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Explicit file, directory, glob, or subsystem scope hints used by the conflict-aware
+    /// scheduler to avoid dispatching overlapping cards concurrently (strict until `DONE`).
+    #[serde(default)]
+    pub scope_hints: Vec<String>,
+    /// Optional stacked-branch override: when `true` and exactly one unfinished upstream
+    /// dependency already has a git `branch_name`, allows branching off that dependency's branch.
+    #[serde(default)]
+    pub branch_off_dep: bool,
+    /// Epoch seconds when this card was triaged/planned by a planner agent or human (`None` = unplanned).
+    #[serde(default)]
+    pub planned_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -676,6 +699,24 @@ pub struct NewCardRequest {
     /// Optional per-card verification command overrides (e.g. `cargo test`).
     #[serde(default)]
     pub verification_commands: Option<Vec<VerificationCommand>>,
+    /// Mark this card as a parent Epic / PRD rather than a directly dispatchable worker card.
+    #[serde(default)]
+    pub is_epic: bool,
+    /// Optional parent epic card ID.
+    #[serde(default)]
+    pub parent_epic_id: Option<String>,
+    /// Optional upstream dependency card IDs (`depends_on`).
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Explicit file/directory/module scope hints for conflict-aware scheduling.
+    #[serde(default)]
+    pub scope_hints: Vec<String>,
+    /// Optional stacked-branch override (branch off upstream dependency branch when available).
+    #[serde(default)]
+    pub branch_off_dep: bool,
+    /// If `true`, marks `planned_at = Some(now)` immediately on creation.
+    #[serde(default)]
+    pub mark_planned: bool,
 }
 
 impl NewCardRequest {
@@ -695,6 +736,12 @@ impl NewCardRequest {
             max_retries: Some(2),
             guardrails: GuardrailOverrides::default(),
             verification_commands: None,
+            is_epic: false,
+            parent_epic_id: None,
+            depends_on: Vec::new(),
+            scope_hints: Vec::new(),
+            branch_off_dep: false,
+            mark_planned: false,
         }
     }
 }
@@ -714,6 +761,18 @@ pub struct UpdateCardRequest {
     pub guardrails: Option<GuardrailOverrides>,
     #[serde(default)]
     pub verification_commands: Option<Option<Vec<VerificationCommand>>>,
+    #[serde(default)]
+    pub is_epic: Option<bool>,
+    #[serde(default)]
+    pub parent_epic_id: Option<Option<String>>,
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
+    #[serde(default)]
+    pub scope_hints: Option<Vec<String>>,
+    #[serde(default)]
+    pub branch_off_dep: Option<bool>,
+    #[serde(default)]
+    pub planned_at: Option<Option<i64>>,
 }
 
 /// Aggregate column & health counters for quick HUD / 3D board rendering.
@@ -749,6 +808,10 @@ pub struct BoardSnapshot {
     pub guardrails: GuardrailPolicy,
     #[serde(default)]
     pub verification: VerificationConfig,
+    #[serde(default)]
+    pub planner: PlannerConfig,
+    #[serde(default)]
+    pub planner_run: PlannerRunState,
 }
 
 impl BoardSnapshot {
@@ -819,6 +882,12 @@ pub enum KanbanError {
 
     #[error("resource gate denied claim: {0}")]
     ResourceGateDenied(String),
+
+    #[error("scheduling deferred{}: {reason}", card_id.as_deref().map(|id| format!(" for {id}")).unwrap_or_default())]
+    SchedulingBlocked {
+        card_id: Option<String>,
+        reason: String,
+    },
 
     #[error("no eligible TODO cards available to claim")]
     NothingToClaim,

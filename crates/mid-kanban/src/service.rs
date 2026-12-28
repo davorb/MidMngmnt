@@ -5,6 +5,10 @@ use crate::model::{
     KanbanError, KanbanSummary, NewCardRequest, PragmaStatus, SweepOutcome, TelemetryState,
     UpdateCardRequest,
 };
+use crate::planner::{
+    ApplyPlanOutcome, CardPlanPatch, PlanSpec, PlannerConfig, PlannerRunState, ScheduledCardEntry,
+    compute_board_schedule,
+};
 use crate::resources::{ResourceProbe, ResourceSnapshot, SystemResourceProbe};
 use crate::review::{ReviewPreview, collect_review_preview};
 use crate::usage::UsageSnapshot;
@@ -102,6 +106,8 @@ impl BoardService {
         let max_wip = self.max_wip()?;
         let guardrails = self.guardrails()?;
         let verification = self.verification_config()?;
+        let planner = self.planner_config()?;
+        let planner_run = self.planner_run_state()?;
         Ok(BoardSnapshot {
             host_id: self.config.host_id.clone(),
             db_path: self.store.db_path().to_path_buf(),
@@ -116,7 +122,89 @@ impl BoardService {
             auto_dispatch,
             guardrails,
             verification,
+            planner,
+            planner_run,
         })
+    }
+
+    /// Return the effective board-level planner/decomposer configuration.
+    pub fn planner_config(&self) -> Result<PlannerConfig, KanbanError> {
+        Ok(self
+            .store
+            .get_planner_config()?
+            .unwrap_or_else(|| self.config.planner.clone()))
+    }
+
+    /// Persist a new board-level planner/decomposer configuration.
+    pub fn set_planner_config(&self, cfg: &PlannerConfig) -> Result<PlannerConfig, KanbanError> {
+        self.store.set_planner_config(cfg, now_epoch_secs())
+    }
+
+    /// Convenience helper to toggle `auto_plan` on/off while preserving other planner settings.
+    pub fn set_auto_plan(&self, enabled: bool) -> Result<PlannerConfig, KanbanError> {
+        let mut cfg = self.planner_config()?;
+        cfg.auto_plan = enabled;
+        self.set_planner_config(&cfg)
+    }
+
+    /// Return the persisted live/historical planner run state.
+    pub fn planner_run_state(&self) -> Result<PlannerRunState, KanbanError> {
+        self.store.get_planner_run_state()
+    }
+
+    /// Persist an updated planner run state.
+    pub fn set_planner_run_state(
+        &self,
+        state: &PlannerRunState,
+    ) -> Result<PlannerRunState, KanbanError> {
+        self.store.set_planner_run_state(state, now_epoch_secs())
+    }
+
+    /// Compute the conflict-aware DAG scheduling overview for every `TODO` card on the board.
+    pub fn schedule_overview(&self) -> Result<Vec<ScheduledCardEntry>, KanbanError> {
+        let cards = self.store.list_cards(None)?;
+        let planner = self.planner_config()?;
+        Ok(compute_board_schedule(&cards, planner.auto_plan))
+    }
+
+    /// Patch DAG/epic/scope/planning metadata on a single card.
+    pub fn patch_card_plan(
+        &self,
+        card_id: &str,
+        patch: CardPlanPatch,
+        actor: &ActorKind,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .patch_card_plan(card_id, patch, actor, now_epoch_secs())
+    }
+
+    /// Atomically apply a structured JSON `PlanSpec` (creating child cards, setting DAG edges &
+    /// scopes, reordering `TODO`, and completing the active planner run).
+    pub fn apply_plan(
+        &self,
+        plan: &PlanSpec,
+        fallback_repo: Option<&str>,
+        actor: &ActorKind,
+    ) -> Result<ApplyPlanOutcome, KanbanError> {
+        self.store.apply_plan(
+            &self.config.host_id,
+            plan,
+            &self.config.default_harness,
+            fallback_repo,
+            actor,
+            now_epoch_secs(),
+        )
+    }
+
+    /// **Mandatory human-only** completion of an epic card once all child cards are `DONE`.
+    pub fn complete_epic(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .complete_epic(card_id, actor, note, now_epoch_secs())
     }
 
     /// Return the effective board-wide guardrail policy (persisted `board_settings` over `FactoryConfig` defaults).
@@ -964,6 +1052,8 @@ impl BoardService {
 
     /// Prepare (or idempotently reuse) the execution working directory for a card.
     /// Creates `factory/<card_id>` git worktree when `use_worktree = true`; otherwise returns `repo_path`.
+    /// When `card.branch_off_dep` is `true` and the card has a single unfinished upstream
+    /// dependency with an existing git branch, branches the new worktree off that upstream branch.
     pub fn prepare_workdir(&self, card_id: &str, actor: &ActorKind) -> Result<PathBuf, KanbanError> {
         let card = self.store.get_card(card_id)?;
         if !card.use_worktree {
@@ -977,9 +1067,33 @@ impl BoardService {
             return Ok(path);
         }
 
+        let mut start_point = card.base_branch.clone();
+        let mut stacked_from: Option<(String, String)> = None;
+        if card.branch_off_dep && card.worktree_path.is_none() && !card.depends_on.is_empty() {
+            let all_cards = self.store.list_cards(None)?;
+            let unfinished: Vec<&Card> = card
+                .depends_on
+                .iter()
+                .filter_map(|dep_id| all_cards.iter().find(|c| &c.id == dep_id))
+                .filter(|c| c.status != CardStatus::Done)
+                .collect();
+            if unfinished.len() == 1
+                && let Some(dep_branch) = unfinished[0]
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && WorktreeManager::resolve_base_ref(Path::new(&card.repo_path), dep_branch)
+                    .is_some()
+            {
+                start_point = dep_branch.to_string();
+                stacked_from = Some((unfinished[0].id.clone(), dep_branch.to_string()));
+            }
+        }
+
         let info = WorktreeManager::prepare_worktree(
             Path::new(&card.repo_path),
-            &card.base_branch,
+            &start_point,
             &card.id,
             &self.config.worktrees_dir(),
         )?;
@@ -991,6 +1105,21 @@ impl BoardService {
             actor,
             now_epoch_secs(),
         )?;
+        if let Some((dep_id, dep_branch)) = stacked_from
+            && !info.reused
+        {
+            let _ = self.store.append_event(
+                &card.id,
+                actor,
+                "worktree_stacked",
+                &json!({
+                    "stacked_from_card_id": dep_id,
+                    "stacked_from_branch": dep_branch,
+                    "branch_name": info.branch_name,
+                }),
+                now_epoch_secs(),
+            );
+        }
         Ok(info.worktree_path)
     }
 

@@ -6,6 +6,7 @@ use crate::model::{
     ActorKind, CardStatus, GuardrailOverrides, NewCardRequest, ResourceProfile,
     format_guardrail_duration,
 };
+use crate::planner::{CardPlanPatch, PlanSpec, compute_epic_progress};
 use crate::service::BoardService;
 use crate::verify::VerificationCommand;
 use anyhow::{Context, Result};
@@ -99,6 +100,24 @@ pub enum BoardCommand {
         /// Optional per-card verification command override (`name=cmd` or `cmd`; repeatable).
         #[arg(long = "verify-cmd")]
         verify_cmds: Vec<String>,
+        /// Mark this card as a parent Epic / PRD (must be decomposed into child cards rather than claimed directly).
+        #[arg(long)]
+        epic: bool,
+        /// Optional parent epic card ID.
+        #[arg(long)]
+        parent_epic: Option<String>,
+        /// Upstream dependency card ID (`depends_on`; repeatable).
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+        /// File, directory, glob, or subsystem scope hint for conflict-aware scheduling (repeatable).
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        /// Allow branching off a single unfinished upstream dependency's branch (stacked branch mode).
+        #[arg(long)]
+        branch_off_dep: bool,
+        /// Mark the card as already planned (`planned_at = now`).
+        #[arg(long)]
+        planned: bool,
         #[arg(long)]
         actor: Option<String>,
         #[arg(long)]
@@ -455,6 +474,137 @@ pub enum BoardCommand {
         #[arg(long)]
         json: bool,
     },
+
+    /// Dispatch the board Planner / Triage agent to inspect TODO/IN_PROGRESS/IN_REVIEW cards,
+    /// assign dependencies & scope hints, prioritize TODO, and decompose epics.
+    Plan {
+        /// Optional focus card IDs (repeatable); omits to plan the full backlog.
+        #[arg(long = "card")]
+        cards: Vec<String>,
+        /// Optional harness override for this planner run.
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Promote a card to a parent Epic / PRD and dispatch the Decomposer agent to turn it into a
+    /// DAG of small, verifiable child cards with explicit scope hints.
+    Decompose {
+        card_id: String,
+        /// Optional harness override for this decomposition run.
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Directly update DAG dependencies, scope hints, epic linkage, or stacked-branch mode on a card.
+    PlanCard {
+        card_id: String,
+        /// Replace `depends_on` with these card IDs (repeatable).
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+        /// Clear all `depends_on` edges on this card.
+        #[arg(long)]
+        clear_deps: bool,
+        /// Replace `scope_hints` with these paths/patterns (repeatable).
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        /// Clear all `scope_hints` on this card.
+        #[arg(long)]
+        clear_scopes: bool,
+        /// Set parent epic card ID.
+        #[arg(long)]
+        parent_epic: Option<String>,
+        /// Clear `parent_epic_id`.
+        #[arg(long)]
+        clear_parent_epic: bool,
+        /// Toggle whether this card is a parent epic (`on` | `off`).
+        #[arg(long)]
+        epic: Option<String>,
+        /// Toggle optional stacked-branch mode (`on` | `off`).
+        #[arg(long)]
+        branch_off_dep: Option<String>,
+        /// Mark this card as planned (`planned_at = now`).
+        #[arg(long)]
+        mark_planned: bool,
+        /// Clear `planned_at` so auto-plan will re-triage this card.
+        #[arg(long)]
+        clear_planned: bool,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Atomically apply a structured JSON plan file (creating child cards with temp_id links,
+    /// updating DAG dependencies/scopes/planned timestamps, reordering TODO, and completing the planner run).
+    ApplyPlan {
+        /// Path to the JSON `PlanSpec` file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Optional fallback repo path for newly created cards without a parent epic or repo_path.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Mark an active planner agent run completed without further board mutations.
+    PlannerComplete {
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Cancel an active planner agent run and terminate its session if live.
+    PlannerCancel {
+        #[arg(long, default_value = "Cancelled by operator")]
+        reason: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or update board-level planner/decomposer settings (`auto_plan`, harness, instructions).
+    PlannerConfig {
+        /// Toggle automatic planner triage of unplanned TODO cards before auto-dispatch (`on` | `off`).
+        #[arg(long)]
+        auto_plan: Option<String>,
+        /// Optional harness override for planner/decomposer runs (`inherit` clears override).
+        #[arg(long)]
+        harness: Option<String>,
+        /// Custom repository planning instructions appended to planner prompts.
+        #[arg(long)]
+        instructions: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show conflict-aware DAG scheduling readiness for every TODO card (ready, waiting on deps,
+    /// scope-locked, awaiting plan, or epic).
+    Schedule {
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Human-only completion of an Epic card once all child cards are DONE.
+    CompleteEpic {
+        card_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Parse an iterator of CLI args (like `["mid-factory", "board", "status", "--json"]`) and execute.
@@ -511,6 +661,12 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             max_tokens,
             max_cost_usd,
             verify_cmds,
+            epic,
+            parent_epic,
+            depends_on,
+            scopes,
+            branch_off_dep,
+            planned,
             actor,
             json,
         } => {
@@ -540,14 +696,27 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                 },
                 verification_commands: (!parsed_verify_cmds.is_empty())
                     .then_some(parsed_verify_cmds),
+                is_epic: epic,
+                parent_epic_id: parent_epic,
+                depends_on,
+                scope_hints: scopes,
+                branch_off_dep,
+                mark_planned: planned,
             };
             let card = service.create_card(req, &actor)?;
             if json {
                 Ok(serde_json::to_string_pretty(&card)?)
             } else {
+                let kind_tag = if card.is_epic { " [EPIC]" } else { "" };
                 Ok(format!(
-                    "Created {} [{}] \"{}\" (harness={}, worktree={})",
-                    card.id, card.status, card.title, card.harness, card.use_worktree
+                    "Created {} [{}]{kind_tag} \"{}\" (harness={}, worktree={}, deps={}, scopes={})",
+                    card.id,
+                    card.status,
+                    card.title,
+                    card.harness,
+                    card.use_worktree,
+                    card.depends_on.len(),
+                    card.scope_hints.len()
                 ))
             }
         }
@@ -558,6 +727,11 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                 None => None,
             };
             let cards = service.list_cards(filter)?;
+            let all_cards = if filter.is_some() {
+                service.list_cards(None)?
+            } else {
+                cards.clone()
+            };
             if json {
                 Ok(serde_json::to_string_pretty(&cards)?)
             } else if cards.is_empty() {
@@ -565,6 +739,24 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             } else {
                 let mut lines = Vec::with_capacity(cards.len());
                 for c in cards {
+                    let epic_tag = if c.is_epic {
+                        let prog = compute_epic_progress(&c.id, &all_cards);
+                        format!(" [EPIC {}/{}]", prog.done, prog.total)
+                    } else if let Some(ref pid) = c.parent_epic_id {
+                        format!(" [epic={pid}]")
+                    } else {
+                        String::new()
+                    };
+                    let deps_tag = if !c.depends_on.is_empty() {
+                        format!(" [deps:{}]", c.depends_on.join(","))
+                    } else {
+                        String::new()
+                    };
+                    let scopes_tag = if !c.scope_hints.is_empty() {
+                        format!(" [scopes:{}]", c.scope_hints.join(","))
+                    } else {
+                        String::new()
+                    };
                     let blocked = if c.is_blocked {
                         match c.blocked_reason.as_deref() {
                             Some(r) if !r.trim().is_empty() => format!(" [BLOCKED: {r}]"),
@@ -606,7 +798,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                         (None, None) => String::new(),
                     };
                     lines.push(format!(
-                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}{}{}{}{}",
+                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}{}{}{}{}{}{}{}",
                         c.id,
                         c.status.as_str(),
                         c.title,
@@ -616,6 +808,9 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                         owner,
                         dur,
                         usage_str,
+                        epic_tag,
+                        deps_tag,
+                        scopes_tag,
                         blocked,
                         guardrail,
                         attn
@@ -1037,13 +1232,26 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     (Some(f), Some(t)) => format!("{f:.1}/{t:.1} GB"),
                     _ => "n/a".to_string(),
                 };
+                let planner_line = if snap.planner_run.active {
+                    format!(
+                        "ACTIVE ({}, session={})",
+                        snap.planner_run.mode,
+                        snap.planner_run.session_id.as_deref().unwrap_or("?")
+                    )
+                } else if let Some(ref s) = snap.planner_run.last_summary {
+                    format!("IDLE (last: {s})")
+                } else {
+                    "IDLE".to_string()
+                };
                 Ok(format!(
-                    "Host: {} | DB: {}\nWIP: {}/{} | AUTO-DISPATCH={} | TODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nGuardrails: {}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
+                    "Host: {} | DB: {}\nWIP: {}/{} | AUTO-DISPATCH={} | AUTO-PLAN={} | PLANNER={}\nTODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nGuardrails: {}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
                     snap.host_id,
                     snap.db_path.display(),
                     snap.summary.in_progress,
                     snap.max_wip,
                     if snap.auto_dispatch { "ON" } else { "OFF" },
+                    if snap.planner.auto_plan { "ON" } else { "OFF" },
+                    planner_line,
                     snap.summary.todo,
                     snap.summary.in_progress,
                     snap.summary.in_review,
@@ -1500,6 +1708,268 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                 Ok(format!(
                     "Pre-human QA rejected {}; bounced findings back to primary agent ({strat})",
                     outcome.card.id
+                ))
+            }
+        }
+
+        BoardCommand::Plan {
+            cards,
+            harness,
+            json,
+        } => {
+            let outcome = dispatcher.dispatch_planner(&cards, harness.as_deref())?;
+            if json {
+                Ok(serde_json::to_string_pretty(&outcome)?)
+            } else {
+                Ok(format!(
+                    "Dispatched board planner [mode={}] harness={} workdir={} session={:?} plan_file={}",
+                    outcome.mode,
+                    outcome.harness,
+                    outcome.workdir.display(),
+                    outcome.session.herdr_session_id,
+                    outcome.plan_file.display()
+                ))
+            }
+        }
+
+        BoardCommand::Decompose {
+            card_id,
+            harness,
+            json,
+        } => {
+            let outcome = dispatcher.dispatch_decompose_epic(&card_id, harness.as_deref())?;
+            if json {
+                Ok(serde_json::to_string_pretty(&outcome)?)
+            } else {
+                Ok(format!(
+                    "Dispatched epic decomposer for {} harness={} workdir={} session={:?} plan_file={}",
+                    card_id,
+                    outcome.harness,
+                    outcome.workdir.display(),
+                    outcome.session.herdr_session_id,
+                    outcome.plan_file.display()
+                ))
+            }
+        }
+
+        BoardCommand::PlanCard {
+            card_id,
+            depends_on,
+            clear_deps,
+            scopes,
+            clear_scopes,
+            parent_epic,
+            clear_parent_epic,
+            epic,
+            branch_off_dep,
+            mark_planned,
+            clear_planned,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let patch = CardPlanPatch {
+                is_epic: match epic {
+                    Some(raw) => Some(parse_bool_toggle(&raw, "epic")?),
+                    None => None,
+                },
+                parent_epic_id: if clear_parent_epic {
+                    Some(None)
+                } else {
+                    parent_epic.map(Some)
+                },
+                depends_on: if clear_deps {
+                    Some(Vec::new())
+                } else if !depends_on.is_empty() {
+                    Some(depends_on)
+                } else {
+                    None
+                },
+                scope_hints: if clear_scopes {
+                    Some(Vec::new())
+                } else if !scopes.is_empty() {
+                    Some(scopes)
+                } else {
+                    None
+                },
+                branch_off_dep: match branch_off_dep {
+                    Some(raw) => Some(parse_bool_toggle(&raw, "branch-off-dep")?),
+                    None => None,
+                },
+                mark_planned,
+                clear_planned,
+            };
+            let card = service.patch_card_plan(&card_id, patch, &actor)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Updated plan for {} (epic={}, parent={:?}, deps={:?}, scopes={:?}, stacked={}, planned={})",
+                    card.id,
+                    card.is_epic,
+                    card.parent_epic_id,
+                    card.depends_on,
+                    card.scope_hints,
+                    card.branch_off_dep,
+                    card.planned_at.is_some()
+                ))
+            }
+        }
+
+        BoardCommand::ApplyPlan {
+            file,
+            repo,
+            actor,
+            json,
+        } => {
+            let actor = match actor.as_deref() {
+                Some(a) => ActorKind::parse_actor(a)?,
+                None => ActorKind::agent("planner"),
+            };
+            let raw = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed reading plan file {}", file.display()))?;
+            let spec: PlanSpec = serde_json::from_str(&raw)
+                .with_context(|| format!("invalid PlanSpec JSON in {}", file.display()))?;
+            let fallback_repo = repo.map(|p| p.to_string_lossy().to_string());
+            let outcome =
+                dispatcher.apply_plan(&spec, fallback_repo.as_deref(), &actor)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&outcome)?)
+            } else {
+                Ok(format!(
+                    "Applied plan: created {} card(s), updated {} card(s), reordered_todo={} — {}",
+                    outcome.created_card_ids.len(),
+                    outcome.updated_card_ids.len(),
+                    outcome.reordered_todo,
+                    outcome.summary
+                ))
+            }
+        }
+
+        BoardCommand::PlannerComplete {
+            summary,
+            actor,
+            json,
+        } => {
+            let actor = match actor.as_deref() {
+                Some(a) => ActorKind::parse_actor(a)?,
+                None => ActorKind::agent("planner"),
+            };
+            let state = dispatcher.complete_planner_run(&actor, &summary)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&state)?)
+            } else {
+                Ok(format!(
+                    "Planner run completed: {}",
+                    state.last_summary.as_deref().unwrap_or("")
+                ))
+            }
+        }
+
+        BoardCommand::PlannerCancel {
+            reason,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let state = dispatcher.cancel_planner_run(&actor, &reason)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&state)?)
+            } else {
+                Ok(format!(
+                    "Cancelled planner run: {}",
+                    state.last_error.as_deref().unwrap_or("")
+                ))
+            }
+        }
+
+        BoardCommand::PlannerConfig {
+            auto_plan,
+            harness,
+            instructions,
+            json,
+        } => {
+            let mut cfg = service.planner_config()?;
+            let mut changed = false;
+            if let Some(raw) = auto_plan {
+                cfg.auto_plan = parse_bool_toggle(&raw, "auto-plan")?;
+                changed = true;
+            }
+            if let Some(h) = harness {
+                let trimmed = h.trim();
+                cfg.harness = if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("inherit")
+                    || trimmed.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                changed = true;
+            }
+            if let Some(instr) = instructions {
+                cfg.instructions = instr;
+                changed = true;
+            }
+            let effective = if changed {
+                service.set_planner_config(&cfg)?
+            } else {
+                cfg
+            };
+            if json {
+                Ok(serde_json::to_string_pretty(&effective)?)
+            } else {
+                Ok(format!(
+                    "Planner Config:\n  auto_plan: {} | harness: {}\n  instructions: {}",
+                    if effective.auto_plan { "ON" } else { "OFF" },
+                    effective.harness.as_deref().unwrap_or("(inherit)"),
+                    if effective.instructions.is_empty() {
+                        "(none)"
+                    } else {
+                        effective.instructions.as_str()
+                    }
+                ))
+            }
+        }
+
+        BoardCommand::Schedule { json } => {
+            let entries = service.schedule_overview()?;
+            if json {
+                Ok(serde_json::to_string_pretty(&entries)?)
+            } else if entries.is_empty() {
+                Ok("No TODO cards in schedule.".to_string())
+            } else {
+                let lines: Vec<String> = entries
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "#{}  {}  [{:15}]  {}  — {}",
+                            e.sort_order + 1,
+                            e.card_id,
+                            e.readiness.short_label(),
+                            e.title,
+                            e.readiness.reason_summary()
+                        )
+                    })
+                    .collect();
+                Ok(lines.join("\n"))
+            }
+        }
+
+        BoardCommand::CompleteEpic {
+            card_id,
+            actor,
+            note,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let card = service.complete_epic(&card_id, &actor, note.as_deref())?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Completed epic {} -> [{}] by {}",
+                    card.id, card.status, actor
                 ))
             }
         }
