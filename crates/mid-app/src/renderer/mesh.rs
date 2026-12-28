@@ -1,7 +1,7 @@
 use crate::renderer::textures::{AtlasUv, tiles};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
-use mid_core::office::{CfoOffice, WallKanbanBoard, WallKind};
+use mid_core::office::{CfoCorridor, CfoOffice, WallKanbanBoard, WallKind};
 use mid_core::{
     AgentSession, AgentState, CubicleSlot, HostPod, OfficeLayout, PlayerState, WorkerBreakPhase,
     WorkerBreakSim, WorkerMotionState,
@@ -326,12 +326,16 @@ impl MeshBuilder {
 
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
-/// Build the complete static procedural 3D office shell, break room, desks, chairs,
-/// filing cabinets, overhead fluorescent fixtures, and `"THE WORK IS IMPORTANT"` banner.
+/// Build the complete static procedural 3D office shell, break room, connecting executive corridor,
+/// separate CFO Executive Building, desks, chairs, filing cabinets, overhead fluorescent fixtures,
+/// and `"THE WORK IS IMPORTANT"` banner.
 pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
     let mut mb = MeshBuilder::default();
 
-    // 1. Tiled Floor (2m x 2m quads so the carpet & break-room linoleum textures repeat cleanly).
+    // 1. Tiled Floors for the three connected architectural zones:
+    //    (a) Main Office Building (carpet + Break Room linoleum),
+    //    (b) Executive Skybridge Corridor (warm executive walnut parquet),
+    //    (c) Separate CFO Executive Building (warm executive walnut parquet).
     let step = 2.0f32;
     let mut x = layout.min_x;
     while x < layout.max_x - 0.01 {
@@ -345,14 +349,8 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
                 && cx <= layout.break_room_bounds.max_x
                 && cz >= layout.break_room_bounds.min_z
                 && cz <= layout.break_room_bounds.max_z;
-            let in_cfo = cx >= layout.cfo_office.bounds.min_x
-                && cx <= layout.cfo_office.bounds.max_x
-                && cz >= layout.cfo_office.bounds.min_z
-                && cz <= layout.cfo_office.bounds.max_z;
             let uv = if in_break {
                 tiles::BREAK_FLOOR
-            } else if in_cfo {
-                tiles::CFO_FLOOR
             } else {
                 tiles::CARPET
             };
@@ -362,12 +360,68 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
         x = nx;
     }
 
-    // Thick dark diorama slab base underneath the floor (top at y=-0.02 to avoid z-fighting).
+    // Executive Skybridge Corridor floor (extends cleanly between the two buildings).
+    let cb = layout.cfo_corridor.bounds;
+    let mut cx = cb.min_x;
+    while cx < cb.max_x - 0.01 {
+        let nx = (cx + step).min(cb.max_x);
+        mb.push_floor_quad(cx, nx, cb.min_z, cb.max_z, 0.0, tiles::CFO_FLOOR, WHITE, 0.0);
+        cx = nx;
+    }
+
+    // Separate CFO Executive Building floor.
+    let cfo_b = layout.cfo_office.bounds;
+    let mut fx = cfo_b.min_x;
+    while fx < cfo_b.max_x - 0.01 {
+        let nx = (fx + step).min(cfo_b.max_x);
+        let mut fz = cfo_b.min_z;
+        while fz < cfo_b.max_z - 0.01 {
+            let nz = (fz + step).min(cfo_b.max_z);
+            mb.push_floor_quad(fx, nx, fz, nz, 0.0, tiles::CFO_FLOOR, WHITE, 0.0);
+            fz = nz;
+        }
+        fx = nx;
+    }
+
+    // Separate dark diorama foundation slabs underneath Building 1, the Skybridge Corridor,
+    // and Building 2 (CFO Executive Building) so the exterior void between buildings is unmistakably open!
     mb.push_box(
         Vec3::new(layout.min_x - 0.2, -0.35, layout.min_z - 0.2),
         Vec3::new(layout.max_x + 0.18, -0.02, layout.max_z + 0.18),
         tiles::SOLID_WHITE,
         [0.14, 0.16, 0.16, 1.0],
+        0.0,
+    );
+    // Skybridge Corridor underside structural deck + dark bronze fascia trim & underside cross-beams.
+    mb.push_box(
+        Vec3::new(cb.min_x + 0.18, -0.28, cb.min_z - 0.16),
+        Vec3::new(cb.max_x - 0.20, -0.02, cb.max_z + 0.16),
+        tiles::SOLID_WHITE,
+        [0.17, 0.16, 0.15, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(cb.min_x + 0.18, -0.24, cb.max_z + 0.16),
+        Vec3::new(cb.max_x - 0.20, -0.05, cb.max_z + 0.19),
+        tiles::SOLID_WHITE,
+        [0.44, 0.35, 0.20, 1.0],
+        0.0,
+    );
+    for bx in [-14.40f32, -12.80, -11.20] {
+        mb.push_box(
+            Vec3::new(bx - 0.12, -0.36, cb.min_z - 0.18),
+            Vec3::new(bx + 0.12, -0.28, cb.max_z + 0.18),
+            tiles::SOLID_WHITE,
+            [0.24, 0.23, 0.21, 1.0],
+            0.0,
+        );
+    }
+    // Separate CFO Executive Building foundation slab with warm dark espresso-bronze plinth.
+    mb.push_box(
+        Vec3::new(cfo_b.min_x - 0.20, -0.35, cfo_b.min_z - 0.20),
+        Vec3::new(cfo_b.max_x + 0.18, -0.02, cfo_b.max_z + 0.18),
+        tiles::SOLID_WHITE,
+        [0.16, 0.14, 0.13, 1.0],
         0.0,
     );
 
@@ -389,10 +443,15 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
                 [0.96, 0.96, 0.93, 1.0],
                 [0.28, 0.30, 0.29, 1.0],
             ),
-            WallKind::CfoOfficePartition => (
+            WallKind::CfoOfficePartition | WallKind::CorridorGlassWall => (
                 tiles::WALL_PLASTER,
                 [0.95, 0.94, 0.89, 1.0],
                 [0.32, 0.23, 0.17, 1.0],
+            ),
+            WallKind::CorridorCutawayRail => (
+                tiles::WALL_PLASTER,
+                [0.93, 0.91, 0.86, 1.0],
+                [0.36, 0.24, 0.17, 1.0],
             ),
             WallKind::CubicleDivider => (
                 tiles::CUBICLE_FABRIC,
@@ -429,14 +488,13 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
             continue;
         }
 
-        // Executive glass-windowed east-north partition for the CFO Office:
-        // solid lower wainscoting + dark brass/walnut window mullions + upper transom so the
-        // isometric camera has a crystal-clear view of the CFO and executive desk.
-        if w.kind == WallKind::CfoOfficePartition && dz > dx && z1 < -2.0 {
-            let sill_y = 1.00;
-            let top_y = 2.08;
+        // Sleek panoramic skybridge glass wall on the North side of the Executive Corridor:
+        // solid lower plaster + mahogany wainscoting sill + dark-bronze window mullions overlooking
+        // the exterior void + upper cornice transom.
+        if w.kind == WallKind::CorridorGlassWall && dx > dz {
+            let sill_y = 0.94;
+            let top_y = 2.22;
             let mullion_col = [0.24, 0.19, 0.15, 1.0];
-            // Lower solid wall + mahogany wainscoting sill
             mb.push_box(
                 Vec3::new(x0, 0.0, z0),
                 Vec3::new(x1, sill_y, z1),
@@ -445,41 +503,97 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
                 0.0,
             );
             mb.push_box(
-                Vec3::new(x0 - 0.015, sill_y, z0),
-                Vec3::new(x1 + 0.015, sill_y + 0.045, z1),
+                Vec3::new(x0, sill_y, z0 - 0.015),
+                Vec3::new(x1, sill_y + 0.045, z1 + 0.015),
                 tiles::CFO_MAHOGANY,
                 WHITE,
                 0.0,
             );
-            // Window side jambs + center mullion
-            let z_mid = (z0 + z1) * 0.5;
-            mb.push_box(
-                Vec3::new(x0, sill_y + 0.045, z0),
-                Vec3::new(x1, top_y, z0 + 0.07),
-                tiles::SOLID_WHITE,
-                mullion_col,
-                0.0,
-            );
-            mb.push_box(
-                Vec3::new(x0, sill_y + 0.045, z_mid - 0.03),
-                Vec3::new(x1, top_y, z_mid + 0.03),
-                tiles::SOLID_WHITE,
-                mullion_col,
-                0.0,
-            );
-            mb.push_box(
-                Vec3::new(x0, sill_y + 0.045, z1 - 0.07),
-                Vec3::new(x1, top_y, z1),
-                tiles::SOLID_WHITE,
-                mullion_col,
-                0.0,
-            );
-            // Upper wall transom + matching cutaway cap
+            // 4 glazed skybridge bays separated by crisp dark-bronze vertical mullions.
+            let bays = 4usize;
+            for i in 0..=bays {
+                let t = i as f32 / bays as f32;
+                let mx = x0 + dx * t;
+                let (mx0, mx1) = if i == 0 {
+                    (x0, x0 + 0.08)
+                } else if i == bays {
+                    (x1 - 0.08, x1)
+                } else {
+                    (mx - 0.035, mx + 0.035)
+                };
+                mb.push_box(
+                    Vec3::new(mx0, sill_y + 0.045, z0),
+                    Vec3::new(mx1, top_y, z1),
+                    tiles::SOLID_WHITE,
+                    mullion_col,
+                    0.0,
+                );
+            }
+            // Upper transom header + dark mahogany cutaway cap.
             mb.push_box(
                 Vec3::new(x0, top_y, z0),
                 Vec3::new(x1, w.height, z1),
                 uv,
                 tint,
+                0.0,
+            );
+            mb.push_box(
+                Vec3::new(x0, w.height, z0),
+                Vec3::new(x1, w.height + 0.045, z1),
+                tiles::SOLID_WHITE,
+                cap_tint,
+                0.0,
+            );
+            continue;
+        }
+
+        // Low cutaway balustrade along the South (camera-facing) side of the Executive Corridor
+        // so isometric sightlines watch the manager cross cleanly between the two buildings.
+        if w.kind == WallKind::CorridorCutawayRail && dx > dz {
+            mb.push_box(
+                Vec3::new(x0, 0.0, z0),
+                Vec3::new(x1, w.height, z1),
+                uv,
+                tint,
+                0.0,
+            );
+            mb.push_box(
+                Vec3::new(x0, w.height, z0 - 0.015),
+                Vec3::new(x1, w.height + 0.048, z1 + 0.015),
+                tiles::CFO_MAHOGANY,
+                WHITE,
+                0.0,
+            );
+            // Short cutaway bronze mullion stubs aligned with the north skybridge bays.
+            let bays = 4usize;
+            for i in 1..bays {
+                let mx = x0 + dx * (i as f32 / bays as f32);
+                mb.push_box(
+                    Vec3::new(mx - 0.032, w.height + 0.048, z0 + 0.02),
+                    Vec3::new(mx + 0.032, w.height + 0.22, z1 - 0.02),
+                    tiles::SOLID_WHITE,
+                    [0.26, 0.20, 0.16, 1.0],
+                    0.0,
+                );
+            }
+            continue;
+        }
+
+        // Executive wainscoting trim band on the separate CFO Building's solid east-north facade
+        // so the mounted brass "CFO OFFICE" plaque sits flush against a crisp executive wall.
+        if w.kind == WallKind::CfoOfficePartition && dz > dx {
+            mb.push_box(
+                Vec3::new(x0, 0.0, z0),
+                Vec3::new(x1, w.height, z1),
+                uv,
+                tint,
+                0.0,
+            );
+            mb.push_box(
+                Vec3::new(x0 - 0.015, 0.96, z0),
+                Vec3::new(x1 + 0.015, 1.01, z1),
+                tiles::CFO_MAHOGANY,
+                WHITE,
                 0.0,
             );
             mb.push_box(
@@ -531,8 +645,8 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
     // 4. Break Room details (Doorway lintel + door + sign + kitchenette + fridge + coffee + table + chairs + clock).
     build_break_room(&mut mb);
 
-    // 4b. CFO Executive Suite (doorway + brass plaque + mahogany desk + leather chair + wall chart + credenza + ficus).
-    build_cfo_office(&mut mb, &layout.cfo_office);
+    // 4b. Executive Corridor Portals & Separate CFO Executive Building interior.
+    build_cfo_office(&mut mb, &layout.cfo_corridor, &layout.cfo_office);
 
     // 5. All dynamic open-entrance Cubicle Desks, Keyboards, Chairs, Corkboards, and Desk Clutter.
     for slot in &layout.cubicles {
@@ -975,134 +1089,188 @@ fn build_break_room(mb: &mut MeshBuilder) {
     }
 }
 
-/// Build the CFO Executive Corner Suite: mahogany doorway + ajar door + brass wall plaque,
-/// framed financial metrics wall chart, executive mahogany desk with banker's lamp & ledgers,
-/// high-back executive leather chair, south credenza, guest chair, and corner ficus plant.
-fn build_cfo_office(mb: &mut MeshBuilder, cfo: &CfoOffice) {
-    // Executive doorway lintel above CFO doorway (X = -5.96..-5.80, Z = -2.85..-1.25, Y = 2.08..2.35).
-    mb.push_box(
-        Vec3::new(-5.96, 2.08, -2.85),
-        Vec3::new(-5.80, 2.35, -1.25),
-        tiles::WALL_PLASTER,
-        [0.95, 0.94, 0.89, 1.0],
-        0.0,
-    );
-    mb.push_box(
-        Vec3::new(-5.96, 2.35, -2.85),
-        Vec3::new(-5.80, 2.395, -1.25),
-        tiles::SOLID_WHITE,
-        [0.32, 0.23, 0.17, 1.0],
-        0.0,
-    );
-    // Mahogany door frame jambs
-    mb.push_box(
-        Vec3::new(-5.97, 0.0, -2.85),
-        Vec3::new(-5.79, 2.08, -2.77),
-        tiles::CFO_MAHOGANY,
-        WHITE,
-        0.0,
-    );
-    mb.push_box(
-        Vec3::new(-5.97, 0.0, -1.33),
-        Vec3::new(-5.79, 2.08, -1.25),
-        tiles::CFO_MAHOGANY,
-        WHITE,
-        0.0,
-    );
-    // Wide-open mahogany executive door swung flat against the interior south jamb
-    // so both isometric and chase cameras have a completely unobstructed sightline into the CFO Office.
-    let door_xform =
-        Mat4::from_translation(Vec3::new(-6.34, 1.02, -1.29)) * Mat4::from_rotation_y(-1.52);
-    mb.push_box_xform(
-        door_xform,
-        Vec3::new(0.04, 1.02, 0.40),
-        tiles::CFO_MAHOGANY,
-        WHITE,
-        0.0,
-    );
+/// Build the Main Building's West Corridor Portal, the separate CFO Executive Building's East
+/// doorway & signage, and the full executive interior (framed financial metrics wall chart,
+/// mahogany desk with banker's lamp & ledgers, high-back executive leather chair, north credenza,
+/// twin guest briefing chairs, and twin corner ficus plants).
+fn build_cfo_office(mb: &mut MeshBuilder, corridor: &CfoCorridor, cfo: &CfoOffice) {
+    let cb = corridor.bounds;
+    let b = cfo.bounds;
 
-    // "CFO OFFICE // AGENT ANALYTICS" brass-trimmed plaque on east-south exterior wall facing +X.
+    // A. Main Building West Corridor Portal (`X = cb.max_x - 0.20 .. cb.max_x`, `Z = cb.min_z .. cb.max_z`).
+    // Upper plaster lintel bridging `main_west_north` and `main_west_south` cleanly from Y=2.35..3.15.
+    mb.push_box(
+        Vec3::new(cb.max_x - 0.20, 2.35, cb.min_z),
+        Vec3::new(cb.max_x, 3.15, cb.max_z),
+        tiles::WALL_PLASTER,
+        WHITE,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(cb.max_x - 0.20, 3.15, cb.min_z),
+        Vec3::new(cb.max_x, 3.195, cb.max_z),
+        tiles::SOLID_WHITE,
+        [0.24, 0.26, 0.25, 1.0],
+        0.0,
+    );
+    // Mahogany executive portal frame on Main Building side
+    mb.push_box(
+        Vec3::new(cb.max_x - 0.21, 0.0, cb.min_z),
+        Vec3::new(cb.max_x + 0.015, 2.35, cb.min_z + 0.08),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(cb.max_x - 0.21, 0.0, cb.max_z - 0.08),
+        Vec3::new(cb.max_x + 0.015, 2.35, cb.max_z),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(cb.max_x - 0.21, 2.27, cb.min_z + 0.08),
+        Vec3::new(cb.max_x + 0.015, 2.35, cb.max_z - 0.08),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    // Brass-trimmed "CFO OFFICE // AGENT ANALYTICS" directional plaque on Main Building West wall
+    // directly beside the corridor portal (facing +X into the main lobby).
     mb.push_quad(
-        Vec3::new(-5.78, 1.56, -0.08),
-        Vec3::new(-5.78, 1.56, -1.22),
-        Vec3::new(-5.78, 2.04, -1.22),
-        Vec3::new(-5.78, 2.04, -0.08),
+        Vec3::new(cb.max_x + 0.025, 1.56, cb.min_z - 0.22),
+        Vec3::new(cb.max_x + 0.025, 1.56, cb.min_z - 1.52),
+        Vec3::new(cb.max_x + 0.025, 2.04, cb.min_z - 1.52),
+        Vec3::new(cb.max_x + 0.025, 2.04, cb.min_z - 0.22),
         Vec3::X,
         tiles::CFO_SIGN,
         WHITE,
         0.0,
     );
 
-    // Framed "Q4 AGENT METRICS // ROI" executive wall chart on the West Outer Wall facing +X.
+    // B. Separate CFO Executive Building East Entry Portal (`X = b.max_x .. b.max_x + 0.18`).
+    // Mahogany door frame jambs + slim doorway header.
     mb.push_box(
-        Vec3::new(-9.985, 1.14, -3.38),
-        Vec3::new(-9.935, 2.36, -0.92),
+        Vec3::new(b.max_x - 0.01, 2.08, cb.min_z),
+        Vec3::new(b.max_x + 0.19, 2.35, cb.max_z),
+        tiles::WALL_PLASTER,
+        [0.95, 0.94, 0.89, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(b.max_x - 0.01, 2.35, cb.min_z),
+        Vec3::new(b.max_x + 0.19, 2.395, cb.max_z),
+        tiles::SOLID_WHITE,
+        [0.32, 0.23, 0.17, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(b.max_x - 0.015, 0.0, cb.min_z),
+        Vec3::new(b.max_x + 0.195, 2.08, cb.min_z + 0.08),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(b.max_x - 0.015, 0.0, cb.max_z - 0.08),
+        Vec3::new(b.max_x + 0.195, 2.08, cb.max_z),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    // Wide-open mahogany executive door swung flat inward against the north jamb so both
+    // isometric and chase cameras have a completely unobstructed view into the CFO Building.
+    let door_xform = Mat4::from_translation(Vec3::new(b.max_x - 0.44, 1.02, cb.min_z + 0.05))
+        * Mat4::from_rotation_y(1.52);
+    mb.push_box_xform(
+        door_xform,
+        Vec3::new(0.04, 1.02, 0.42),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    // Matching brass plaque mounted on the separate CFO Building's east-north exterior facade.
+    mb.push_quad(
+        Vec3::new(b.max_x + 0.20, 1.56, cb.min_z - 0.24),
+        Vec3::new(b.max_x + 0.20, 1.56, cb.min_z - 1.54),
+        Vec3::new(b.max_x + 0.20, 2.04, cb.min_z - 1.54),
+        Vec3::new(b.max_x + 0.20, 2.04, cb.min_z - 0.24),
+        Vec3::X,
+        tiles::CFO_SIGN,
+        WHITE,
+        0.0,
+    );
+
+    // C. Framed "Q4 AGENT METRICS // ROI" executive wall chart on the CFO Building West Back Wall.
+    let west_x = b.min_x;
+    let d = cfo.desk_pos;
+    mb.push_box(
+        Vec3::new(west_x + 0.015, 1.14, d.z - 1.45),
+        Vec3::new(west_x + 0.065, 2.38, d.z + 1.45),
         tiles::CFO_MAHOGANY,
         [0.86, 0.80, 0.72, 1.0],
         0.0,
     );
     mb.push_quad(
-        Vec3::new(-9.928, 1.20, -0.98),
-        Vec3::new(-9.928, 1.20, -3.32),
-        Vec3::new(-9.928, 2.30, -3.32),
-        Vec3::new(-9.928, 2.30, -0.98),
+        Vec3::new(west_x + 0.072, 1.20, d.z + 1.38),
+        Vec3::new(west_x + 0.072, 1.20, d.z - 1.38),
+        Vec3::new(west_x + 0.072, 2.32, d.z - 1.38),
+        Vec3::new(west_x + 0.072, 2.32, d.z + 1.38),
         Vec3::X,
         tiles::CFO_WALL_CHART,
         WHITE,
         0.22,
     );
 
-    // Executive Mahogany Desk centered at `cfo.desk_pos` (-8.00, 0.0, -2.15), facing +X.
-    let d = cfo.desk_pos;
-    // Wide mahogany desktop
+    // D. Executive Mahogany Desk centered at `cfo.desk_pos`, facing +X toward the corridor entrance.
     mb.push_box(
-        Vec3::new(d.x - 0.52, 0.72, d.z - 0.92),
-        Vec3::new(d.x + 0.52, 0.78, d.z + 0.92),
+        Vec3::new(d.x - 0.55, 0.72, d.z - 0.98),
+        Vec3::new(d.x + 0.55, 0.78, d.z + 0.98),
         tiles::CFO_MAHOGANY,
         WHITE,
         0.0,
     );
     // Twin executive drawer pedestals (-Z and +Z sides) + front modesty panel (+X face)
     mb.push_box(
-        Vec3::new(d.x - 0.46, 0.0, d.z - 0.86),
-        Vec3::new(d.x + 0.44, 0.72, d.z - 0.42),
+        Vec3::new(d.x - 0.48, 0.0, d.z - 0.92),
+        Vec3::new(d.x + 0.46, 0.72, d.z - 0.44),
         tiles::CFO_MAHOGANY,
         [0.88, 0.84, 0.80, 1.0],
         0.0,
     );
     mb.push_box(
-        Vec3::new(d.x - 0.46, 0.0, d.z + 0.42),
-        Vec3::new(d.x + 0.44, 0.72, d.z + 0.86),
+        Vec3::new(d.x - 0.48, 0.0, d.z + 0.44),
+        Vec3::new(d.x + 0.46, 0.72, d.z + 0.92),
         tiles::CFO_MAHOGANY,
         [0.88, 0.84, 0.80, 1.0],
         0.0,
     );
     mb.push_box(
-        Vec3::new(d.x + 0.36, 0.12, d.z - 0.42),
-        Vec3::new(d.x + 0.46, 0.72, d.z + 0.42),
+        Vec3::new(d.x + 0.38, 0.12, d.z - 0.44),
+        Vec3::new(d.x + 0.48, 0.72, d.z + 0.44),
         tiles::CFO_MAHOGANY,
         [0.80, 0.76, 0.72, 1.0],
         0.0,
     );
     // Executive dark emerald leather desk blotter pad
     mb.push_box(
-        Vec3::new(d.x - 0.36, 0.78, d.z - 0.40),
-        Vec3::new(d.x + 0.14, 0.795, d.z + 0.34),
+        Vec3::new(d.x - 0.38, 0.78, d.z - 0.42),
+        Vec3::new(d.x + 0.16, 0.795, d.z + 0.36),
         tiles::SOLID_WHITE,
         [0.12, 0.28, 0.22, 1.0],
         0.0,
     );
     // Brass triangular CFO desk nameplate facing +X toward visitor
     mb.push_box(
-        Vec3::new(d.x + 0.26, 0.78, d.z - 0.20),
-        Vec3::new(d.x + 0.40, 0.86, d.z + 0.18),
+        Vec3::new(d.x + 0.28, 0.78, d.z - 0.22),
+        Vec3::new(d.x + 0.42, 0.86, d.z + 0.20),
         tiles::SOLID_WHITE,
         [0.84, 0.68, 0.30, 1.0],
         0.08,
     );
     // Classic 90s emerald-glass Banker's Desk Lamp on the south-front corner of the desk!
-    let lx = d.x + 0.24;
-    let lz = d.z + 0.62;
+    let lx = d.x + 0.26;
+    let lz = d.z + 0.66;
     mb.push_box(
         Vec3::new(lx - 0.09, 0.78, lz - 0.09),
         Vec3::new(lx + 0.09, 0.82, lz + 0.09),
@@ -1126,34 +1294,34 @@ fn build_cfo_office(mb: &mut MeshBuilder, cfo: &CfoOffice) {
     );
     // Ledger stack + keyboard + executive coffee mug on desk
     mb.push_box(
-        Vec3::new(d.x - 0.30, 0.78, d.z + 0.46),
-        Vec3::new(d.x + 0.04, 0.90, d.z + 0.78),
+        Vec3::new(d.x - 0.32, 0.78, d.z + 0.48),
+        Vec3::new(d.x + 0.04, 0.90, d.z + 0.82),
         tiles::SOLID_WHITE,
         [0.24, 0.34, 0.30, 1.0],
         0.0,
     );
     mb.push_box(
-        Vec3::new(d.x - 0.28, 0.90, d.z + 0.48),
-        Vec3::new(d.x + 0.02, 0.96, d.z + 0.76),
+        Vec3::new(d.x - 0.30, 0.90, d.z + 0.50),
+        Vec3::new(d.x + 0.02, 0.96, d.z + 0.80),
         tiles::SOLID_WHITE,
         [0.74, 0.56, 0.26, 1.0],
         0.0,
     );
     mb.push_box(
-        Vec3::new(d.x - 0.36, 0.795, d.z - 0.24),
-        Vec3::new(d.x - 0.14, 0.825, d.z + 0.22),
+        Vec3::new(d.x - 0.38, 0.795, d.z - 0.24),
+        Vec3::new(d.x - 0.16, 0.825, d.z + 0.22),
         tiles::KEYBOARD,
         WHITE,
         0.0,
     );
     build_coffee_mug(
         mb,
-        Mat4::from_translation(Vec3::new(d.x - 0.10, 0.78, d.z + 0.36)),
+        Mat4::from_translation(Vec3::new(d.x - 0.10, 0.78, d.z + 0.38)),
         [0.16, 0.34, 0.28, 1.0],
         true,
     );
 
-    // High-back executive leather swivel chair behind desk at `cfo.chair_pos` (-8.92, 0.0, -2.15), facing +X.
+    // E. High-back executive leather swivel chair behind desk at `cfo.chair_pos`, facing +X.
     let c = cfo.chair_pos;
     let leather = [0.22, 0.17, 0.15, 1.0];
     let brass_dark = [0.46, 0.38, 0.24, 1.0];
@@ -1185,7 +1353,6 @@ fn build_cfo_office(mb: &mut MeshBuilder, cfo: &CfoOffice) {
         leather,
         0.0,
     );
-    // Tall executive backrest on -X side (CFO faces +X)
     mb.push_box(
         Vec3::new(c.x - 0.29, 0.54, c.z - 0.26),
         Vec3::new(c.x - 0.20, 1.24, c.z + 0.26),
@@ -1193,7 +1360,6 @@ fn build_cfo_office(mb: &mut MeshBuilder, cfo: &CfoOffice) {
         leather,
         0.0,
     );
-    // Armrests
     for &dz in &[-0.25f32, 0.25] {
         mb.push_box(
             Vec3::new(c.x - 0.22, 0.66, c.z + dz - 0.04),
@@ -1204,126 +1370,129 @@ fn build_cfo_office(mb: &mut MeshBuilder, cfo: &CfoOffice) {
         );
     }
 
-    // South Mahogany Credenza & Financial Binders against `br_back` (z = -0.54..-0.02)
+    // F. North Mahogany Credenza & Quarterly Audit Binders against the North Back Wall (`Z = b.min_z`).
+    let cred_x0 = -20.15;
+    let cred_x1 = -16.85;
+    let cred_z0 = b.min_z + 0.06;
+    let cred_z1 = b.min_z + 0.60;
     mb.push_box(
-        Vec3::new(-9.55, 0.0, -0.54),
-        Vec3::new(-6.55, 0.78, -0.02),
+        Vec3::new(cred_x0, 0.0, cred_z0),
+        Vec3::new(cred_x1, 0.78, cred_z1),
         tiles::CFO_MAHOGANY,
         [0.92, 0.88, 0.84, 1.0],
         0.0,
     );
-    // Neat row of vertical quarterly audit binders on credenza
     for (i, &col) in [
         [0.18, 0.44, 0.34, 1.0],
         [0.64, 0.48, 0.20, 1.0],
         [0.24, 0.34, 0.48, 1.0],
         [0.52, 0.22, 0.22, 1.0],
         [0.18, 0.44, 0.34, 1.0],
+        [0.72, 0.58, 0.26, 1.0],
     ]
     .iter()
     .enumerate()
     {
-        let bx = -9.32 + (i as f32) * 0.14;
+        let bx = cred_x0 + 0.24 + (i as f32) * 0.14;
         mb.push_box(
-            Vec3::new(bx, 0.78, -0.42),
-            Vec3::new(bx + 0.10, 1.08, -0.14),
+            Vec3::new(bx, 0.78, cred_z0 + 0.10),
+            Vec3::new(bx + 0.10, 1.08, cred_z1 - 0.14),
             tiles::SOLID_WHITE,
             col,
             0.0,
         );
     }
-    // Small brass corporate globe/award on right side of credenza
+    // Brass corporate globe/award on east end of credenza
+    let ax = cred_x1 - 0.45;
+    let az = (cred_z0 + cred_z1) * 0.5;
     mb.push_box(
-        Vec3::new(-7.08, 0.78, -0.36),
-        Vec3::new(-6.88, 0.84, -0.16),
+        Vec3::new(ax - 0.10, 0.78, az - 0.10),
+        Vec3::new(ax + 0.10, 0.84, az + 0.10),
         tiles::SOLID_WHITE,
         [0.78, 0.62, 0.26, 1.0],
         0.0,
     );
     mb.push_box(
-        Vec3::new(-7.04, 0.84, -0.32),
-        Vec3::new(-6.92, 1.06, -0.20),
+        Vec3::new(ax - 0.06, 0.84, az - 0.06),
+        Vec3::new(ax + 0.06, 1.06, az + 0.06),
         tiles::SOLID_WHITE,
         [0.26, 0.56, 0.52, 1.0],
         0.0,
     );
 
-    // Guest Briefing Chair in front-north of desk (-6.80, 0.0, -3.22), angled toward CFO
-    let gx = -6.80;
-    let gz = -3.22;
+    // G. Twin Guest Briefing Chairs symmetrically flanking the manager stand spot, facing -X toward CFO.
     let guest_col = [0.24, 0.38, 0.34, 1.0];
-    mb.push_box(
-        Vec3::new(gx - 0.22, 0.42, gz - 0.22),
-        Vec3::new(gx + 0.22, 0.48, gz + 0.22),
-        tiles::SOLID_WHITE,
-        guest_col,
-        0.0,
-    );
-    mb.push_box(
-        Vec3::new(gx + 0.16, 0.48, gz - 0.22),
-        Vec3::new(gx + 0.23, 0.90, gz + 0.22),
-        tiles::SOLID_WHITE,
-        guest_col,
-        0.0,
-    );
-    for &(lx, lz) in &[(-0.17, -0.17), (0.17, -0.17), (-0.17, 0.17), (0.17, 0.17)] {
+    for &(gx, gz) in &[(-17.55f32, -3.55f32), (-17.55, -1.25)] {
         mb.push_box(
-            Vec3::new(gx + lx - 0.025, 0.0, gz + lz - 0.025),
-            Vec3::new(gx + lx + 0.025, 0.42, gz + lz + 0.025),
+            Vec3::new(gx - 0.22, 0.42, gz - 0.22),
+            Vec3::new(gx + 0.22, 0.48, gz + 0.22),
             tiles::SOLID_WHITE,
-            [0.28, 0.20, 0.15, 1.0],
+            guest_col,
+            0.0,
+        );
+        mb.push_box(
+            Vec3::new(gx + 0.16, 0.48, gz - 0.22),
+            Vec3::new(gx + 0.23, 0.90, gz + 0.22),
+            tiles::SOLID_WHITE,
+            guest_col,
+            0.0,
+        );
+        for &(lx, lz) in &[(-0.17, -0.17), (0.17, -0.17), (-0.17, 0.17), (0.17, 0.17)] {
+            mb.push_box(
+                Vec3::new(gx + lx - 0.025, 0.0, gz + lz - 0.025),
+                Vec3::new(gx + lx + 0.025, 0.42, gz + lz + 0.025),
+                tiles::SOLID_WHITE,
+                [0.28, 0.20, 0.15, 1.0],
+                0.0,
+            );
+        }
+    }
+
+    // H. Twin Potted Executive Ficus Plants in NW & SW corners of the CFO Building.
+    for &(px, pz) in &[(-20.68f32, -4.68f32), (-20.68, -0.12)] {
+        mb.push_box(
+            Vec3::new(px - 0.22, 0.0, pz - 0.22),
+            Vec3::new(px + 0.22, 0.44, pz + 0.22),
+            tiles::SOLID_WHITE,
+            [0.44, 0.30, 0.24, 1.0],
+            0.0,
+        );
+        mb.push_box(
+            Vec3::new(px - 0.19, 0.44, pz - 0.19),
+            Vec3::new(px + 0.19, 0.47, pz + 0.19),
+            tiles::SOLID_WHITE,
+            [0.24, 0.18, 0.14, 1.0],
+            0.0,
+        );
+        mb.push_box(
+            Vec3::new(px - 0.04, 0.47, pz - 0.04),
+            Vec3::new(px + 0.04, 1.08, pz + 0.04),
+            tiles::SOLID_WHITE,
+            [0.38, 0.28, 0.20, 1.0],
+            0.0,
+        );
+        mb.push_box(
+            Vec3::new(px - 0.30, 0.96, pz - 0.28),
+            Vec3::new(px + 0.30, 1.46, pz + 0.28),
+            tiles::SOLID_WHITE,
+            [0.20, 0.44, 0.26, 1.0],
+            0.0,
+        );
+        mb.push_box(
+            Vec3::new(px - 0.22, 1.42, pz - 0.20),
+            Vec3::new(px + 0.22, 1.78, pz + 0.20),
+            tiles::SOLID_WHITE,
+            [0.26, 0.54, 0.30, 1.0],
+            0.0,
+        );
+        mb.push_box(
+            Vec3::new(px - 0.14, 1.72, pz - 0.14),
+            Vec3::new(px + 0.14, 1.96, pz + 0.14),
+            tiles::SOLID_WHITE,
+            [0.32, 0.62, 0.34, 1.0],
             0.0,
         );
     }
-
-    // Potted Executive Office Ficus Plant in NW corner (-9.42, 0.0, -3.78)
-    let px = -9.42;
-    let pz = -3.78;
-    // Terracotta / charcoal planter pot
-    mb.push_box(
-        Vec3::new(px - 0.22, 0.0, pz - 0.22),
-        Vec3::new(px + 0.22, 0.44, pz + 0.22),
-        tiles::SOLID_WHITE,
-        [0.44, 0.30, 0.24, 1.0],
-        0.0,
-    );
-    mb.push_box(
-        Vec3::new(px - 0.19, 0.44, pz - 0.19),
-        Vec3::new(px + 0.19, 0.47, pz + 0.19),
-        tiles::SOLID_WHITE,
-        [0.24, 0.18, 0.14, 1.0],
-        0.0,
-    );
-    // Woody stem
-    mb.push_box(
-        Vec3::new(px - 0.04, 0.47, pz - 0.04),
-        Vec3::new(px + 0.04, 1.08, pz + 0.04),
-        tiles::SOLID_WHITE,
-        [0.38, 0.28, 0.20, 1.0],
-        0.0,
-    );
-    // Layered low-poly lush ficus foliage clusters
-    mb.push_box(
-        Vec3::new(px - 0.30, 0.96, pz - 0.28),
-        Vec3::new(px + 0.30, 1.46, pz + 0.28),
-        tiles::SOLID_WHITE,
-        [0.20, 0.44, 0.26, 1.0],
-        0.0,
-    );
-    mb.push_box(
-        Vec3::new(px - 0.22, 1.42, pz - 0.20),
-        Vec3::new(px + 0.22, 1.78, pz + 0.20),
-        tiles::SOLID_WHITE,
-        [0.26, 0.54, 0.30, 1.0],
-        0.0,
-    );
-    mb.push_box(
-        Vec3::new(px - 0.14, 1.72, pz - 0.14),
-        Vec3::new(px + 0.14, 1.96, pz + 0.14),
-        tiles::SOLID_WHITE,
-        [0.32, 0.62, 0.34, 1.0],
-        0.0,
-    );
 }
 
 fn build_cubicle_furniture(mb: &mut MeshBuilder, slot: &CubicleSlot) {
@@ -1725,8 +1894,9 @@ pub fn build_decal_mesh_full(
 ) {
     mb.clear();
 
-    // 0. Deep executive emerald-green floor rug with subtle gold border inside the CFO Office.
+    // 0. Deep executive emerald-green floor rug inside the CFO Building + gold-piped runner through the corridor.
     build_cfo_office_rug(mb, &layout.cfo_office);
+    build_cfo_corridor_runner(mb, &layout.cfo_corridor);
 
     // 1. Subtle tinted floor zone border strips around each Host Pod (y = 0.003).
     for pod in &layout.host_pods {
@@ -2345,12 +2515,12 @@ fn build_kanban_selection_ring(
 }
 
 fn build_cfo_office_rug(mb: &mut MeshBuilder, cfo: &CfoOffice) {
-    let x0 = cfo.desk_pos.x - 1.35;
-    let x1 = cfo.desk_pos.x + 1.55;
-    let z0 = cfo.desk_pos.z - 1.38;
-    let z1 = cfo.desk_pos.z + 1.32;
+    let x0 = cfo.desk_pos.x - 1.55;
+    let x1 = cfo.desk_pos.x + 1.95;
+    let z0 = cfo.desk_pos.z - 1.65;
+    let z1 = cfo.desk_pos.z + 1.65;
     let y = 0.002;
-    let border = 0.08;
+    let border = 0.09;
     // Plush dark executive forest-emerald rug center
     mb.push_floor_quad(
         x0 + border,
@@ -2388,6 +2558,54 @@ fn build_cfo_office_rug(mb: &mut MeshBuilder, cfo: &CfoOffice) {
     );
 }
 
+/// Plush forest-emerald & gold-piped runner strip guiding visitors across the Executive Skybridge Corridor.
+fn build_cfo_corridor_runner(mb: &mut MeshBuilder, corridor: &CfoCorridor) {
+    let cb = corridor.bounds;
+    let cz = (cb.min_z + cb.max_z) * 0.5;
+    let x0 = cb.min_x - 0.22; // crisp threshold inside the CFO Building entrance
+    let x1 = cb.max_x + 0.95; // welcoming executive threshold mat inside the Main Building lobby
+    let half_w = 0.52;
+    let pipe = 0.065;
+    let y = 0.002;
+    let emerald = [0.10, 0.25, 0.20, 0.88];
+    let brass = [0.70, 0.57, 0.26, 0.84];
+
+    // Center emerald runner
+    mb.push_floor_quad(
+        x0 + pipe,
+        x1 - pipe,
+        cz - half_w + pipe,
+        cz + half_w - pipe,
+        y,
+        tiles::SOLID_WHITE,
+        emerald,
+        0.0,
+    );
+    // Non-overlapping gold/brass border piping along all four edges
+    mb.push_floor_quad(x0, x1, cz - half_w, cz - half_w + pipe, y, tiles::SOLID_WHITE, brass, 0.0);
+    mb.push_floor_quad(x0, x1, cz + half_w - pipe, cz + half_w, y, tiles::SOLID_WHITE, brass, 0.0);
+    mb.push_floor_quad(
+        x0,
+        x0 + pipe,
+        cz - half_w + pipe,
+        cz + half_w - pipe,
+        y,
+        tiles::SOLID_WHITE,
+        brass,
+        0.0,
+    );
+    mb.push_floor_quad(
+        x1 - pipe,
+        x1,
+        cz - half_w + pipe,
+        cz + half_w - pipe,
+        y,
+        tiles::SOLID_WHITE,
+        brass,
+        0.0,
+    );
+}
+
 fn build_cfo_selection_ring(
     mb: &mut MeshBuilder,
     cfo: &CfoOffice,
@@ -2401,10 +2619,10 @@ fn build_cfo_selection_ring(
         [0.92 * pulse, 0.78 * pulse, 0.34, 0.90]
     };
     let y = 0.010;
-    let x0 = cfo.desk_pos.x - 1.38;
-    let x1 = cfo.desk_pos.x + 1.58;
-    let z0 = cfo.desk_pos.z - 1.40;
-    let z1 = cfo.desk_pos.z + 1.34;
+    let x0 = cfo.desk_pos.x - 1.58;
+    let x1 = cfo.desk_pos.x + 1.98;
+    let z0 = cfo.desk_pos.z - 1.68;
+    let z1 = cfo.desk_pos.z + 1.68;
     let t = 0.065;
 
     mb.push_floor_quad(x0, x1, z1 - t, z1, y, tiles::SOLID_WHITE, col, 1.0);
