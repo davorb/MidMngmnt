@@ -2103,6 +2103,7 @@ impl FactoryDispatcher {
                                  Run `git merge {base_branch}` in your worktree, resolve conflicts, re-verify, commit, and re-run `mid-factory board review`."
                             ),
                         }],
+                        protected_paths_touched: Vec::new(),
                     };
                     return Err(KanbanError::VerificationFailed {
                         card_id: card.id.clone(),
@@ -2196,6 +2197,7 @@ impl FactoryDispatcher {
 
         let harness = self.resolve_harness(&reviewer_harness_name)?;
         let mut cmd = harness.build_start_command(&card, &workdir, &prompt_file, &prompt_text)?;
+        self.inject_repo_env(&card, &workdir, &mut cmd);
         cmd.env
             .insert("MID_REVIEWER_ROLE".to_string(), role.clone());
         cmd.env
@@ -2848,7 +2850,8 @@ impl FactoryDispatcher {
                     );
                 }
             };
-            if let Some(resume_cmd) = resume_cmd_opt {
+            if let Some(mut resume_cmd) = resume_cmd_opt {
+                self.inject_repo_env(card, &workdir, &mut resume_cmd);
                 match self
                     .launcher
                     .launch(&session_name, &card.id, &resume_cmd, &log_path)
@@ -2915,7 +2918,7 @@ impl FactoryDispatcher {
             }),
         );
 
-        let start_cmd =
+        let mut start_cmd =
             match harness.build_start_command(card, &workdir, &prompt_file, &prompt_text) {
                 Ok(cmd) => cmd,
                 Err(e) => {
@@ -2926,6 +2929,7 @@ impl FactoryDispatcher {
                     );
                 }
             };
+        self.inject_repo_env(card, &workdir, &mut start_cmd);
         let launched = match self
             .launcher
             .launch(&session_name, &card.id, &start_cmd, &log_path)
@@ -4036,7 +4040,7 @@ impl FactoryDispatcher {
                 return self.fail_after_in_progress(&refreshed.id, "failed resolving harness", e);
             }
         };
-        let cmd = match harness.build_start_command(&refreshed, &workdir, &prompt_file, &prompt_text) {
+        let mut cmd = match harness.build_start_command(&refreshed, &workdir, &prompt_file, &prompt_text) {
             Ok(c) => c,
             Err(e) => {
                 return self.fail_after_in_progress(
@@ -4046,6 +4050,7 @@ impl FactoryDispatcher {
                 );
             }
         };
+        self.inject_repo_env(&refreshed, &workdir, &mut cmd);
         let log_path = self
             .service
             .config()
@@ -4096,6 +4101,14 @@ impl FactoryDispatcher {
             resumed: false,
             resume_strategy: None,
         })
+    }
+
+    fn inject_repo_env(&self, card: &Card, workdir: &Path, cmd: &mut DispatchCommand) {
+        let repo_env = self.service.resolve_card_env(card, workdir);
+        for (k, v) in repo_env {
+            // Preserve reserved MID_* keys already populated by the harness/dispatcher.
+            cmd.env.entry(k).or_insert(v);
+        }
     }
 
     fn resolve_harness(&self, name: &str) -> Result<ConfigurableHarness, KanbanError> {

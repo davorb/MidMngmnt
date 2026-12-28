@@ -1,9 +1,14 @@
-use crate::model::KanbanError;
+use crate::model::{Card, KanbanError};
 use crate::review::MergeReadiness;
+use crate::verify::{
+    WorktreeBootstrapConfig, expand_factory_template, repo_cache_dir, resolve_repo_env,
+    run_shell_command_bounded,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -14,6 +19,22 @@ pub struct WorktreeInfo {
     pub worktree_path: PathBuf,
     pub branch_name: String,
     pub reused: bool,
+}
+
+/// Summary of bootstrapping a worktree from trusted `.mid-factory.json` settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeBootstrapReport {
+    pub created_symlinks: Vec<String>,
+    pub skipped_symlinks: Vec<String>,
+    pub setup_ran: bool,
+    pub setup_duration_ms: u64,
+    pub env_keys: Vec<String>,
+}
+
+impl WorktreeBootstrapReport {
+    pub fn did_work(&self) -> bool {
+        !self.created_symlinks.is_empty() || self.setup_ran || !self.env_keys.is_empty()
+    }
 }
 
 /// Result of merging a card's branch into its target `base_branch` on approval (`DONE`).
@@ -104,6 +125,179 @@ impl WorktreeManager {
             branch_name,
             reused: false,
         })
+    }
+
+    /// Bootstrap a prepared worktree using trusted `.mid-factory.json` settings:
+    /// 1. Symlink configured `symlink_paths` (e.g. `.env`, `node_modules`) from `repo_path` into
+    ///    `worktree_path` when present in `repo_path` and absent in `worktree_path`, excluding
+    ///    any untracked/unignored symlink in git's `info/exclude` so `clean-worktree` stays green.
+    /// 2. When `run_setup_cmd` is `true` (fresh worktree), execute `setup_cmd` with resolved
+    ///    shared cache `env` and bounded timeout.
+    pub fn bootstrap_worktree(
+        card: &Card,
+        repo_path: &Path,
+        worktree_path: &Path,
+        state_dir: &Path,
+        wt_cfg: &WorktreeBootstrapConfig,
+        run_setup_cmd: bool,
+    ) -> Result<WorktreeBootstrapReport, KanbanError> {
+        let mut report = WorktreeBootstrapReport::default();
+        if wt_cfg.is_empty() {
+            return Ok(report);
+        }
+
+        let resolved_env = resolve_repo_env(card, worktree_path, state_dir, wt_cfg);
+        report.env_keys = resolved_env.keys().cloned().collect();
+
+        // 1. Symlink untracked local files/dirs from repo_path -> worktree_path (idempotent).
+        for raw_rel in &wt_cfg.symlink_paths {
+            let Some(rel) = validate_relative_symlink_path(raw_rel) else {
+                return Err(KanbanError::Worktree(format!(
+                    "invalid symlink_paths entry '{raw_rel}': must be a relative path inside the repository without '..' or '.git'"
+                )));
+            };
+            let src = repo_path.join(&rel);
+            let dst = worktree_path.join(&rel);
+            if std::fs::symlink_metadata(&src).is_err() {
+                report.skipped_symlinks.push(rel);
+                continue;
+            }
+            if std::fs::symlink_metadata(&dst).is_ok() {
+                // Never clobber an existing tracked file or already-created symlink.
+                report.skipped_symlinks.push(rel);
+                continue;
+            }
+            if let Some(parent) = dst.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    KanbanError::Worktree(format!(
+                        "failed creating parent directory for symlink '{}': {e}",
+                        dst.display()
+                    ))
+                })?;
+            }
+            create_symlink(&src, &dst).map_err(|e| {
+                KanbanError::Worktree(format!(
+                    "failed symlinking '{}' -> '{}': {e}",
+                    src.display(),
+                    dst.display()
+                ))
+            })?;
+            ensure_untracked_symlink_excluded(worktree_path, &rel);
+            report.created_symlinks.push(rel);
+        }
+
+        // 2. Run setup_cmd on fresh worktree creation.
+        if run_setup_cmd
+            && let Some(raw_cmd) = wt_cfg
+                .setup_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let cache_dir = repo_cache_dir(state_dir, &card.repo_path);
+            let expanded_cmd =
+                expand_factory_template(raw_cmd, card, worktree_path, state_dir, &cache_dir);
+            let mut hook_env: BTreeMap<String, String> = resolved_env;
+            hook_env.insert(
+                "MID_STATE_DIR".to_string(),
+                state_dir.to_string_lossy().into_owned(),
+            );
+            hook_env.insert(
+                "MID_CACHE_DIR".to_string(),
+                cache_dir.to_string_lossy().into_owned(),
+            );
+            let res = run_shell_command_bounded(
+                card,
+                worktree_path,
+                &expanded_cmd,
+                wt_cfg.setup_timeout_secs,
+                &hook_env,
+            );
+            report.setup_ran = true;
+            report.setup_duration_ms = res.duration_ms;
+            if !res.passed {
+                let detail = if !res.stderr.trim().is_empty() {
+                    res.stderr.trim().to_string()
+                } else if !res.stdout.trim().is_empty() {
+                    res.stdout.trim().to_string()
+                } else {
+                    format!(
+                        "exit={}",
+                        res.exit_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_string())
+                    )
+                };
+                return Err(KanbanError::Worktree(format!(
+                    "worktree setup_cmd `{raw_cmd}` failed in {}: {detail}",
+                    worktree_path.display()
+                )));
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Execute optional `teardown_cmd` inside `worktree_path` before removing the worktree.
+    /// Returns `Ok(Some(duration_ms))` when executed and succeeded, `Ok(None)` when not configured
+    /// or worktree does not exist, or `Err(reason)` on failure (callers treat teardown as best-effort).
+    pub fn run_teardown_hook(
+        card: &Card,
+        worktree_path: &Path,
+        state_dir: &Path,
+        wt_cfg: &WorktreeBootstrapConfig,
+    ) -> Result<Option<u64>, String> {
+        let Some(raw_cmd) = wt_cfg
+            .teardown_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        if !worktree_path.exists() {
+            return Ok(None);
+        }
+
+        let cache_dir = repo_cache_dir(state_dir, &card.repo_path);
+        let expanded_cmd =
+            expand_factory_template(raw_cmd, card, worktree_path, state_dir, &cache_dir);
+        let mut hook_env = resolve_repo_env(card, worktree_path, state_dir, wt_cfg);
+        hook_env.insert(
+            "MID_STATE_DIR".to_string(),
+            state_dir.to_string_lossy().into_owned(),
+        );
+        hook_env.insert(
+            "MID_CACHE_DIR".to_string(),
+            cache_dir.to_string_lossy().into_owned(),
+        );
+
+        let res = run_shell_command_bounded(
+            card,
+            worktree_path,
+            &expanded_cmd,
+            wt_cfg.teardown_timeout_secs,
+            &hook_env,
+        );
+        if res.passed {
+            Ok(Some(res.duration_ms))
+        } else {
+            let detail = if !res.stderr.trim().is_empty() {
+                res.stderr.trim().to_string()
+            } else if !res.stdout.trim().is_empty() {
+                res.stdout.trim().to_string()
+            } else {
+                format!(
+                    "exit={}",
+                    res.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".to_string())
+                )
+            };
+            Err(format!("teardown_cmd `{raw_cmd}` failed: {detail}"))
+        }
     }
 
     /// Explicitly remove a card's git worktree (never deletes the repo or branch automatically).
@@ -571,6 +765,104 @@ fn run_git(repo_path: &Path, args: &[&str]) -> Result<String, KanbanError> {
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn validate_relative_symlink_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed.trim_start_matches("./").trim_end_matches('/');
+    if stripped.is_empty() {
+        return None;
+    }
+    let path = Path::new(stripped);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os.to_str()?;
+                if s.is_empty() || s == ".git" {
+                    return None;
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn create_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinking is only supported on Unix platforms",
+        ))
+    }
+}
+
+/// If a newly created worktree symlink shows up as untracked (`??`) in `git status --porcelain`,
+/// add an idempotent entry to `<git-common-dir>/info/exclude` so `clean-worktree` verification
+/// stays green without modifying tracked `.gitignore`.
+fn ensure_untracked_symlink_excluded(worktree_path: &Path, rel: &str) {
+    let Ok(status_out) = Command::new("git")
+        .arg("-C")
+        .arg(worktree_path)
+        .args(["status", "--porcelain", "--", rel])
+        .output()
+    else {
+        return;
+    };
+    if !status_out.status.success() {
+        return;
+    }
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    if !status_text.lines().any(|l| l.starts_with("?? ")) {
+        return;
+    }
+
+    let Ok(common_raw) = run_git(worktree_path, &["rev-parse", "--git-common-dir"]) else {
+        return;
+    };
+    let common_dir = {
+        let p = PathBuf::from(common_raw.trim());
+        if p.is_absolute() {
+            p
+        } else {
+            worktree_path.join(p)
+        }
+    };
+    let exclude_path = common_dir.join("info").join("exclude");
+    if let Some(parent) = exclude_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let pattern = format!("/{rel}");
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == pattern || l.trim() == rel) {
+        return;
+    }
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude_path)
+    {
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            let _ = writeln!(file);
+        }
+        let _ = writeln!(file, "# mid-factory managed symlink");
+        let _ = writeln!(file, "{pattern}");
+    }
 }
 
 fn sanitize_card_slug(card_id: &str) -> String {

@@ -3,21 +3,24 @@ use crate::review::MergeReadiness;
 use crate::worktree::WorktreeManager;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Default per-command verification timeout (5 minutes).
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 300;
+/// Default worktree teardown hook timeout (60 seconds).
+pub const DEFAULT_TEARDOWN_TIMEOUT_SECS: u64 = 60;
 /// Maximum captured stdout/stderr bytes retained per verification step (tail-preserved).
 pub const MAX_VERIFY_OUTPUT_BYTES: usize = 16 * 1024;
 /// Default automated pre-human reviewer persona/role.
 pub const DEFAULT_PRE_REVIEW_ROLE: &str = "qa-breaker";
 /// Default max automated pre-human bounce cycles before escalating to human review.
 pub const DEFAULT_MAX_PRE_REVIEW_ROUNDS: u32 = 2;
-/// Optional repository-local verification & pre-review configuration filename.
+/// Optional repository-local verification, worktree bootstrap, & pre-review configuration filename.
 pub const REPO_FACTORY_CONFIG_FILE: &str = ".mid-factory.json";
 
 const fn default_true() -> bool {
@@ -26,6 +29,10 @@ const fn default_true() -> bool {
 
 const fn default_verify_timeout_secs() -> u64 {
     DEFAULT_VERIFY_TIMEOUT_SECS
+}
+
+const fn default_teardown_timeout_secs() -> u64 {
+    DEFAULT_TEARDOWN_TIMEOUT_SECS
 }
 
 fn default_reviewer_role() -> String {
@@ -150,7 +157,69 @@ impl Default for VerificationConfig {
     }
 }
 
-/// Optional repo-local override file (`.mid-factory.json`) loaded from the card's working directory.
+/// Worktree bootstrapping, shared cache environment, and teardown hooks declared in `.mid-factory.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeBootstrapConfig {
+    /// Optional shell command executed inside a freshly created worktree (skipped on reuse).
+    #[serde(default)]
+    pub setup_cmd: Option<String>,
+    /// Timeout in seconds for `setup_cmd` (default: 300s).
+    #[serde(default = "default_verify_timeout_secs")]
+    pub setup_timeout_secs: u64,
+    /// Optional best-effort shell command executed before removing a card's worktree.
+    #[serde(default)]
+    pub teardown_cmd: Option<String>,
+    /// Timeout in seconds for `teardown_cmd` (default: 60s).
+    #[serde(default = "default_teardown_timeout_secs")]
+    pub teardown_timeout_secs: u64,
+    /// Repo-relative paths (e.g. `.env`, `.env.local`, `node_modules`) to symlink from `repo_path`
+    /// into the newly created worktree when present in `repo_path` and absent in the worktree.
+    #[serde(default)]
+    pub symlink_paths: Vec<String>,
+    /// Extra environment variables injected into `setup_cmd`, `teardown_cmd`, verification commands,
+    /// and launched coding-agent harnesses. Supports `{repo_path}`, `{workdir}`, `{state_dir}`,
+    /// `{cache_dir}`, `{card_id}`, `{host_id}`, `{branch}`, and `{base_branch}` placeholders.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Convenience toggle: when `true` (and `CARGO_TARGET_DIR` is not explicitly set in `env`),
+    /// shares `<repo_path>/target` as `CARGO_TARGET_DIR` for Cargo repositories.
+    #[serde(default)]
+    pub share_cargo_target: bool,
+}
+
+impl Default for WorktreeBootstrapConfig {
+    fn default() -> Self {
+        Self {
+            setup_cmd: None,
+            setup_timeout_secs: DEFAULT_VERIFY_TIMEOUT_SECS,
+            teardown_cmd: None,
+            teardown_timeout_secs: DEFAULT_TEARDOWN_TIMEOUT_SECS,
+            symlink_paths: Vec::new(),
+            env: BTreeMap::new(),
+            share_cargo_target: false,
+        }
+    }
+}
+
+impl WorktreeBootstrapConfig {
+    pub fn is_empty(&self) -> bool {
+        self.setup_cmd
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && self
+                .teardown_cmd
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            && self.symlink_paths.is_empty()
+            && self.env.is_empty()
+            && !self.share_cargo_target
+    }
+}
+
+/// Optional repo-local factory configuration (`.mid-factory.json`), loaded securely from
+/// `base_branch` so an agent cannot tamper with its own verification gates or hooks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoVerificationOverride {
     #[serde(default)]
@@ -159,6 +228,118 @@ pub struct RepoVerificationOverride {
     pub commands: Option<Vec<VerificationCommand>>,
     #[serde(default)]
     pub pre_review: Option<PreReviewConfig>,
+    /// Additional repo-relative paths or directory prefixes (trailing `/`) flagged when modified
+    /// by a card (`.mid-factory.json` is always monitored automatically).
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    /// When `true`, touching `.mid-factory.json` or any configured `protected_paths` fails the
+    /// automated verification gate directly instead of emitting an audit/review warning.
+    #[serde(default)]
+    pub block_protected_paths: bool,
+    /// Structured worktree bootstrapping, shared cache env, and teardown configuration.
+    #[serde(default)]
+    pub worktree: Option<WorktreeBootstrapConfig>,
+    /// Top-level convenience alias for `worktree.setup_cmd`.
+    #[serde(default)]
+    pub setup_cmd: Option<String>,
+    /// Top-level convenience alias for `worktree.setup_timeout_secs`.
+    #[serde(default)]
+    pub setup_timeout_secs: Option<u64>,
+    /// Top-level convenience alias for `worktree.teardown_cmd`.
+    #[serde(default)]
+    pub teardown_cmd: Option<String>,
+    /// Top-level convenience alias for `worktree.teardown_timeout_secs`.
+    #[serde(default)]
+    pub teardown_timeout_secs: Option<u64>,
+    /// Top-level convenience alias for `worktree.symlink_paths`.
+    #[serde(default)]
+    pub symlink_paths: Vec<String>,
+    /// Top-level convenience alias for `worktree.env`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Top-level convenience alias for `worktree.share_cargo_target`.
+    #[serde(default)]
+    pub share_cargo_target: Option<bool>,
+}
+
+/// Ergonomic alias for `.mid-factory.json` repository factory configuration.
+pub type RepoFactoryConfig = RepoVerificationOverride;
+
+impl RepoVerificationOverride {
+    /// Merge top-level convenience fields and the nested `worktree` block into a single
+    /// effective `WorktreeBootstrapConfig` (`worktree.*` takes precedence over top-level aliases).
+    pub fn effective_worktree_config(&self) -> WorktreeBootstrapConfig {
+        let mut out = WorktreeBootstrapConfig {
+            setup_cmd: self.setup_cmd.clone(),
+            setup_timeout_secs: self
+                .setup_timeout_secs
+                .unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECS)
+                .max(1),
+            teardown_cmd: self.teardown_cmd.clone(),
+            teardown_timeout_secs: self
+                .teardown_timeout_secs
+                .unwrap_or(DEFAULT_TEARDOWN_TIMEOUT_SECS)
+                .max(1),
+            symlink_paths: self.symlink_paths.clone(),
+            env: self.env.clone(),
+            share_cargo_target: self.share_cargo_target.unwrap_or(false),
+        };
+
+        if let Some(ref wt) = self.worktree {
+            if wt.setup_cmd.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                out.setup_cmd = wt.setup_cmd.clone();
+            }
+            if wt.setup_timeout_secs != DEFAULT_VERIFY_TIMEOUT_SECS
+                || self.setup_timeout_secs.is_none()
+            {
+                out.setup_timeout_secs = wt.setup_timeout_secs.max(1);
+            }
+            if wt
+                .teardown_cmd
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                out.teardown_cmd = wt.teardown_cmd.clone();
+            }
+            if wt.teardown_timeout_secs != DEFAULT_TEARDOWN_TIMEOUT_SECS
+                || self.teardown_timeout_secs.is_none()
+            {
+                out.teardown_timeout_secs = wt.teardown_timeout_secs.max(1);
+            }
+            for p in &wt.symlink_paths {
+                if !out.symlink_paths.contains(p) {
+                    out.symlink_paths.push(p.clone());
+                }
+            }
+            for (k, v) in &wt.env {
+                out.env.insert(k.clone(), v.clone());
+            }
+            if wt.share_cargo_target {
+                out.share_cargo_target = true;
+            }
+        }
+
+        out
+    }
+}
+
+/// Trusted origin from which `.mid-factory.json` was loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "ref", rename_all = "snake_case")]
+pub enum RepoConfigSource {
+    /// Committed git blob read directly from `<base_ref>:.mid-factory.json` (tamper-proof).
+    BaseBranch(String),
+    /// Local file at `<repo_path>/.mid-factory.json` (used only for non-git dirs or when not in
+    /// `base_branch` and the agent runs in an isolated worktree separate from `repo_path`).
+    RepoLocalFile(PathBuf),
+}
+
+/// Result of securely loading `.mid-factory.json` for a repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustedRepoConfig {
+    pub config: Option<RepoVerificationOverride>,
+    pub source: Option<RepoConfigSource>,
+    pub parse_error: Option<String>,
 }
 
 /// Outcome of a single verification gate step.
@@ -186,6 +367,10 @@ pub struct VerificationReport {
     pub head_commit: Option<String>,
     pub checked_at: i64,
     pub steps: Vec<VerificationStepResult>,
+    /// Protected paths (always including `.mid-factory.json` plus repo-configured `protected_paths`)
+    /// modified on this card's branch relative to `base_branch`.
+    #[serde(default)]
+    pub protected_paths_touched: Vec<String>,
 }
 
 impl VerificationReport {
@@ -248,22 +433,134 @@ impl VerificationReport {
     }
 }
 
-/// Resolve the effective `VerificationConfig` for a card by layering:
+/// Securely load `.mid-factory.json` for `repo_path` + `base_branch`, never trusting the
+/// agent-writable card worktree:
+///
+/// 1. When `repo_path` is a git repository and `base_branch` resolves to a git ref:
+///    - Read `<base_ref>:.mid-factory.json` directly via `git show` (immutable to card branches).
+///    - If `.mid-factory.json` is committed on `base_ref`, use it exclusively (even if parsing
+///      fails, never fall back to an untrusted worktree copy).
+///    - If `.mid-factory.json` is NOT committed on `base_ref`, fall back to `<repo_path>/.mid-factory.json`
+///      ONLY when `workdir` is a separate isolated worktree (`workdir != repo_path`) so an in-place
+///      agent cannot create an untracked `.mid-factory.json` to override board-level gates.
+/// 2. When `repo_path` is not a git repository (or has no resolvable `base_ref`), fall back to
+///    `<repo_path>/.mid-factory.json`.
+pub fn load_trusted_repo_config(
+    repo_path: &Path,
+    base_branch: &str,
+    workdir: Option<&Path>,
+) -> TrustedRepoConfig {
+    let base = {
+        let b = base_branch.trim();
+        if b.is_empty() { "main" } else { b }
+    };
+
+    if repo_path.exists()
+        && is_git_worktree(repo_path)
+        && let Some(base_ref) = WorktreeManager::resolve_base_ref(repo_path, base)
+    {
+        let spec = format!("{base_ref}:{REPO_FACTORY_CONFIG_FILE}");
+        let exists_in_base = Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(["cat-file", "-e", &spec])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+
+        if exists_in_base {
+            match Command::new("git")
+                .arg("-C")
+                .arg(repo_path)
+                .args(["show", &spec])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    return match serde_json::from_str::<RepoVerificationOverride>(&raw) {
+                        Ok(cfg) => TrustedRepoConfig {
+                            config: Some(cfg),
+                            source: Some(RepoConfigSource::BaseBranch(base_ref)),
+                            parse_error: None,
+                        },
+                        Err(e) => TrustedRepoConfig {
+                            config: None,
+                            source: Some(RepoConfigSource::BaseBranch(base_ref)),
+                            parse_error: Some(format!("failed parsing {spec}: {e}")),
+                        },
+                    };
+                }
+                Ok(out) => {
+                    return TrustedRepoConfig {
+                        config: None,
+                        source: Some(RepoConfigSource::BaseBranch(base_ref)),
+                        parse_error: Some(format!(
+                            "failed reading {spec}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        )),
+                    };
+                }
+                Err(e) => {
+                    return TrustedRepoConfig {
+                        config: None,
+                        source: Some(RepoConfigSource::BaseBranch(base_ref)),
+                        parse_error: Some(format!("failed executing git show {spec}: {e}")),
+                    };
+                }
+            }
+        }
+
+        // Not committed on `base_ref`: only trust an untracked `<repo_path>/.mid-factory.json`
+        // if the agent is isolated in a separate worktree and cannot write into `repo_path`.
+        let isolated_from_repo = workdir.is_some_and(|w| !same_path_canonical(repo_path, w));
+        if !isolated_from_repo {
+            return TrustedRepoConfig::default();
+        }
+    }
+
+    let local_path = repo_path.join(REPO_FACTORY_CONFIG_FILE);
+    if local_path.is_file() {
+        match std::fs::read_to_string(&local_path) {
+            Ok(raw) => match serde_json::from_str::<RepoVerificationOverride>(&raw) {
+                Ok(cfg) => TrustedRepoConfig {
+                    config: Some(cfg),
+                    source: Some(RepoConfigSource::RepoLocalFile(local_path)),
+                    parse_error: None,
+                },
+                Err(e) => TrustedRepoConfig {
+                    config: None,
+                    source: Some(RepoConfigSource::RepoLocalFile(local_path)),
+                    parse_error: Some(format!("failed parsing {}: {e}", REPO_FACTORY_CONFIG_FILE)),
+                },
+            },
+            Err(e) => TrustedRepoConfig {
+                config: None,
+                source: Some(RepoConfigSource::RepoLocalFile(local_path)),
+                parse_error: Some(format!("failed reading {}: {e}", REPO_FACTORY_CONFIG_FILE)),
+            },
+        }
+    } else {
+        TrustedRepoConfig::default()
+    }
+}
+
+/// Resolve the effective `VerificationConfig` for a card using the tamper-proof trusted
+/// `.mid-factory.json` from `repo_path` + `base_branch`:
 /// 1. Board-level persisted/default `VerificationConfig`
-/// 2. Optional repo-local `<workdir>/.mid-factory.json` overrides
+/// 2. Trusted `.mid-factory.json` loaded from `base_branch` (never the agent worktree)
 /// 3. Optional per-card `verification_commands` override
-pub fn resolve_verification_config(
+pub fn resolve_verification_config_for_repo(
     board_cfg: &VerificationConfig,
-    workdir: &Path,
+    repo_path: &Path,
+    base_branch: &str,
+    workdir: Option<&Path>,
     card_override: Option<&[VerificationCommand]>,
 ) -> VerificationConfig {
     let mut cfg = board_cfg.clone();
 
-    let repo_cfg_path = workdir.join(REPO_FACTORY_CONFIG_FILE);
-    if repo_cfg_path.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&repo_cfg_path)
-        && let Ok(repo_ov) = serde_json::from_str::<RepoVerificationOverride>(&raw)
-    {
+    let trusted = load_trusted_repo_config(repo_path, base_branch, workdir);
+    if let Some(repo_ov) = trusted.config {
         if let Some(clean) = repo_ov.require_clean_worktree {
             cfg.require_clean_worktree = clean;
         }
@@ -282,6 +579,244 @@ pub fn resolve_verification_config(
     }
 
     cfg
+}
+
+/// Resolve the effective `VerificationConfig` for a directory (backwards-compatible wrapper).
+/// For git repositories, prefer [`resolve_verification_config_for_repo`] so `.mid-factory.json`
+/// is loaded from `base_branch` rather than the agent worktree.
+pub fn resolve_verification_config(
+    board_cfg: &VerificationConfig,
+    workdir: &Path,
+    card_override: Option<&[VerificationCommand]>,
+) -> VerificationConfig {
+    resolve_verification_config_for_repo(board_cfg, workdir, "main", None, card_override)
+}
+
+/// Deterministic cache directory for a repository under `<state_dir>/cache/<slug>-<hash>`.
+pub fn repo_cache_dir(state_dir: &Path, repo_path: &str) -> PathBuf {
+    let trimmed = repo_path.trim();
+    let canonical = std::fs::canonicalize(trimmed)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.to_string());
+    let base_name = Path::new(&canonical)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let slug: String = base_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "repo" } else { slug };
+    // FNV-1a 64-bit hash to keep different repos with identical folder names isolated.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in canonical.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    state_dir
+        .join("cache")
+        .join(format!("{slug}-{:012x}", hash & 0x0000_ffff_ffff_ffff))
+}
+
+/// Expand supported `.mid-factory.json` placeholders in an environment value or hook command.
+pub fn expand_factory_template(
+    raw: &str,
+    card: &Card,
+    workdir: &Path,
+    state_dir: &Path,
+    cache_dir: &Path,
+) -> String {
+    let branch = card
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(card.base_branch.as_str());
+    let base_branch = {
+        let b = card.base_branch.trim();
+        if b.is_empty() { "main" } else { b }
+    };
+    raw.replace("{repo_path}", card.repo_path.trim())
+        .replace("{workdir}", workdir.to_string_lossy().as_ref())
+        .replace("{state_dir}", state_dir.to_string_lossy().as_ref())
+        .replace("{cache_dir}", cache_dir.to_string_lossy().as_ref())
+        .replace("{card_id}", &card.id)
+        .replace("{host_id}", &card.host_id)
+        .replace("{branch}", branch)
+        .replace("{base_branch}", base_branch)
+}
+
+/// Environment variable names reserved by MidMngmnt that repo config may never spoof.
+const RESERVED_FACTORY_ENV_KEYS: &[&str] = &[
+    "MID_CARD_ID",
+    "MID_HOST_ID",
+    "MID_HARNESS",
+    "MID_REPO_PATH",
+    "MID_WORKDIR",
+    "MID_PROMPT_FILE",
+    "MID_STDIN_FILE",
+    "MID_REVIEWER_ROLE",
+    "MID_REVIEW_ROUND",
+];
+
+/// Compute resolved extra environment variables for a card from trusted `.mid-factory.json`
+/// worktree settings (expanding placeholders, creating `{cache_dir}` if referenced, and applying
+/// `share_cargo_target` for Cargo repos).
+pub fn resolve_repo_env(
+    card: &Card,
+    workdir: &Path,
+    state_dir: &Path,
+    wt_cfg: &WorktreeBootstrapConfig,
+) -> BTreeMap<String, String> {
+    let cache_dir = repo_cache_dir(state_dir, &card.repo_path);
+    let mut needs_cache_dir = wt_cfg
+        .setup_cmd
+        .as_deref()
+        .is_some_and(|s| s.contains("{cache_dir}"))
+        || wt_cfg
+            .teardown_cmd
+            .as_deref()
+            .is_some_and(|s| s.contains("{cache_dir}"));
+
+    let mut env = BTreeMap::new();
+    for (k, v) in &wt_cfg.env {
+        let key = k.trim();
+        if key.is_empty() || RESERVED_FACTORY_ENV_KEYS.contains(&key) {
+            continue;
+        }
+        if v.contains("{cache_dir}") {
+            needs_cache_dir = true;
+        }
+        let expanded = expand_factory_template(v, card, workdir, state_dir, &cache_dir);
+        env.insert(key.to_string(), expanded);
+    }
+
+    if needs_cache_dir {
+        let _ = std::fs::create_dir_all(&cache_dir);
+    }
+
+    if wt_cfg.share_cargo_target && !env.contains_key("CARGO_TARGET_DIR") {
+        let repo_path = Path::new(&card.repo_path);
+        if repo_path.join("Cargo.toml").is_file() {
+            env.insert(
+                "CARGO_TARGET_DIR".to_string(),
+                repo_path.join("target").to_string_lossy().into_owned(),
+            );
+        }
+    }
+
+    env
+}
+
+/// Detect whether the card's branch (or dirty worktree) modified `.mid-factory.json` or any
+/// configured `protected_paths` relative to `card.base_branch`.
+pub fn detect_touched_protected_paths(
+    card: &Card,
+    workdir: &Path,
+    extra_protected_paths: &[String],
+) -> Vec<String> {
+    if !workdir.exists() || !is_git_worktree(workdir) {
+        return Vec::new();
+    }
+
+    let base_branch = {
+        let b = card.base_branch.trim();
+        if b.is_empty() { "main" } else { b }
+    };
+
+    let mut changed: Vec<String> = Vec::new();
+
+    if let Some(base_ref) = WorktreeManager::resolve_base_ref(workdir, base_branch) {
+        let range = format!("{base_ref}...HEAD");
+        if let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(workdir)
+            .args(["diff", "--name-only", &range])
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let p = line.trim();
+                if !p.is_empty() && !changed.iter().any(|x| x == p) {
+                    changed.push(p.to_string());
+                }
+            }
+        }
+    }
+
+    // Also include uncommitted/untracked working tree changes so tampering is caught before commit.
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["status", "--porcelain"])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if line.len() > 3 {
+                let raw_path = line[3..].trim();
+                let path = raw_path
+                    .rsplit_once(" -> ")
+                    .map(|(_, dst)| dst.trim())
+                    .unwrap_or(raw_path)
+                    .trim_matches('"');
+                if !path.is_empty() && !changed.iter().any(|x| x == path) {
+                    changed.push(path.to_string());
+                }
+            }
+        }
+    }
+
+    let mut rules: Vec<String> = vec![REPO_FACTORY_CONFIG_FILE.to_string()];
+    for rule in extra_protected_paths {
+        let norm = normalize_protected_rule(rule);
+        if !norm.is_empty() && !rules.contains(&norm) {
+            rules.push(norm);
+        }
+    }
+
+    let mut touched = Vec::new();
+    for path in changed {
+        let norm_path = path.trim_start_matches("./");
+        if rules.iter().any(|rule| path_matches_protected_rule(norm_path, rule)) {
+            touched.push(norm_path.to_string());
+        }
+    }
+    touched.sort();
+    touched.dedup();
+    touched
+}
+
+fn normalize_protected_rule(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed.trim_start_matches("./").trim_start_matches('/');
+    stripped.to_string()
+}
+
+fn path_matches_protected_rule(path: &str, rule: &str) -> bool {
+    let norm_path = path.replace('\\', "/");
+    if let Some(dir_prefix) = rule.strip_suffix('/') {
+        norm_path == dir_prefix || norm_path.starts_with(rule)
+    } else {
+        norm_path == rule || norm_path.starts_with(&format!("{rule}/"))
+    }
+}
+
+fn same_path_canonical(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 /// Check only whether `workdir` has a clean git working tree (when inside a git work tree).
@@ -435,6 +970,19 @@ pub fn run_verification(
     workdir: &Path,
     cfg: &VerificationConfig,
 ) -> VerificationReport {
+    run_verification_with_options(card, workdir, cfg, &BTreeMap::new(), &[], false)
+}
+
+/// Execute the full automated verification gate with extra trusted repository environment
+/// variables and protected-path enforcement options.
+pub fn run_verification_with_options(
+    card: &Card,
+    workdir: &Path,
+    cfg: &VerificationConfig,
+    extra_env: &BTreeMap<String, String>,
+    protected_paths: &[String],
+    block_protected_paths: bool,
+) -> VerificationReport {
     let checked_at = Utc::now().timestamp();
     let head_commit = read_head_short_sha(workdir);
     let mut steps = Vec::new();
@@ -457,8 +1005,11 @@ pub fn run_verification(
             head_commit,
             checked_at,
             steps,
+            protected_paths_touched: Vec::new(),
         };
     }
+
+    let protected_paths_touched = detect_touched_protected_paths(card, workdir, protected_paths);
 
     if cfg.require_clean_worktree
         && let Some(clean_step) = check_clean_worktree_step(workdir)
@@ -472,8 +1023,37 @@ pub fn run_verification(
                 head_commit,
                 checked_at,
                 steps,
+                protected_paths_touched,
             };
         }
+    }
+
+    if block_protected_paths && !protected_paths_touched.is_empty() {
+        let list = protected_paths_touched
+            .iter()
+            .map(|p| format!("  - {p}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        steps.push(VerificationStepResult {
+            name: "protected-paths".to_string(),
+            command: "protected-paths policy check".to_string(),
+            passed: false,
+            exit_code: Some(1),
+            timed_out: false,
+            duration_ms: 0,
+            stdout: protected_paths_touched.join("\n"),
+            stderr: format!(
+                "Protected path(s) modified on this branch (blocked by base_branch {REPO_FACTORY_CONFIG_FILE} policy):\n{list}\nRevert changes to protected paths before re-submitting for review."
+            ),
+        });
+        return VerificationReport {
+            passed: false,
+            workdir: workdir.to_string_lossy().to_string(),
+            head_commit,
+            checked_at,
+            steps,
+            protected_paths_touched,
+        };
     }
 
     if let Some(merge_step) = check_merge_conflicts_step(card, workdir) {
@@ -486,6 +1066,7 @@ pub fn run_verification(
                 head_commit,
                 checked_at,
                 steps,
+                protected_paths_touched,
             };
         }
     }
@@ -495,7 +1076,7 @@ pub fn run_verification(
         if trimmed.is_empty() {
             continue;
         }
-        let step = run_shell_verification_command(card, workdir, cmd);
+        let step = run_shell_verification_command(card, workdir, cmd, extra_env);
         let ok = step.passed;
         steps.push(step);
         if !ok {
@@ -510,47 +1091,65 @@ pub fn run_verification(
         head_commit,
         checked_at,
         steps,
+        protected_paths_touched,
     }
 }
 
-fn run_shell_verification_command(
+pub(crate) struct ShellCommandResult {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Execute `sh -c <command>` in `workdir` with `extra_env`, standard `MID_*` environment
+/// variables, a hard timeout, and bounded tail-preserved stdout/stderr capture.
+pub(crate) fn run_shell_command_bounded(
     card: &Card,
     workdir: &Path,
-    cmd: &VerificationCommand,
-) -> VerificationStepResult {
+    command: &str,
+    timeout_secs: u64,
+    extra_env: &BTreeMap<String, String>,
+) -> ShellCommandResult {
     let started = Instant::now();
-    let timeout = Duration::from_secs(cmd.timeout_secs.max(1));
-    let name = if cmd.name.trim().is_empty() {
-        derive_command_name(&cmd.command)
-    } else {
-        cmd.name.trim().to_string()
-    };
+    let timeout = Duration::from_secs(timeout_secs.max(1));
 
     let mut proc_cmd = Command::new("sh");
     proc_cmd
         .arg("-c")
-        .arg(&cmd.command)
+        .arg(command)
         .current_dir(workdir)
+        .envs(extra_env)
         .env("MID_CARD_ID", &card.id)
         .env("MID_HOST_ID", &card.host_id)
         .env("MID_REPO_PATH", &card.repo_path)
         .env("MID_WORKDIR", workdir.to_string_lossy().as_ref())
+        .env("MID_BASE_BRANCH", &card.base_branch)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    if let Some(branch) = card
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        proc_cmd.env("MID_BRANCH", branch);
+    }
+
     let mut child = match proc_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return VerificationStepResult {
-                name,
-                command: cmd.command.clone(),
+            return ShellCommandResult {
                 passed: false,
                 exit_code: None,
                 timed_out: false,
                 duration_ms: started.elapsed().as_millis() as u64,
                 stdout: String::new(),
-                stderr: format!("failed to spawn verification command: {e}"),
+                stderr: format!("failed to spawn command: {e}"),
             };
         }
     };
@@ -588,23 +1187,45 @@ fn run_shell_verification_command(
             stderr_raw.push('\n');
         }
         stderr_raw.push_str(&format!(
-            "Verification command timed out after {}s and was terminated.",
-            cmd.timeout_secs.max(1)
+            "Command timed out after {}s and was terminated.",
+            timeout_secs.max(1)
         ));
     }
 
     let exit_code = exit_status.and_then(|s| s.code());
     let passed = !timed_out && exit_status.is_some_and(|s| s.success());
 
-    VerificationStepResult {
-        name,
-        command: cmd.command.clone(),
+    ShellCommandResult {
         passed,
         exit_code,
         timed_out,
         duration_ms: started.elapsed().as_millis() as u64,
         stdout: truncate_tail(&stdout_raw, MAX_VERIFY_OUTPUT_BYTES),
         stderr: truncate_tail(&stderr_raw, MAX_VERIFY_OUTPUT_BYTES),
+    }
+}
+
+fn run_shell_verification_command(
+    card: &Card,
+    workdir: &Path,
+    cmd: &VerificationCommand,
+    extra_env: &BTreeMap<String, String>,
+) -> VerificationStepResult {
+    let name = if cmd.name.trim().is_empty() {
+        derive_command_name(&cmd.command)
+    } else {
+        cmd.name.trim().to_string()
+    };
+    let res = run_shell_command_bounded(card, workdir, &cmd.command, cmd.timeout_secs, extra_env);
+    VerificationStepResult {
+        name,
+        command: cmd.command.clone(),
+        passed: res.passed,
+        exit_code: res.exit_code,
+        timed_out: res.timed_out,
+        duration_ms: res.duration_ms,
+        stdout: res.stdout,
+        stderr: res.stderr,
     }
 }
 

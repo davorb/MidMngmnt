@@ -13,12 +13,14 @@ use crate::resources::{ResourceProbe, ResourceSnapshot, SystemResourceProbe};
 use crate::review::{ReviewPreview, collect_review_preview};
 use crate::usage::UsageSnapshot;
 use crate::verify::{
-    VerificationConfig, VerificationReport, check_clean_worktree_step, resolve_verification_config,
-    run_verification,
+    TrustedRepoConfig, VerificationConfig, VerificationReport, check_clean_worktree_step,
+    load_trusted_repo_config, resolve_repo_env, resolve_verification_config_for_repo,
+    run_verification_with_options,
 };
 use crate::worktree::{MergeResult, WorktreeManager};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -351,14 +353,37 @@ impl BoardService {
         self.store.set_verification_config(cfg, now_epoch_secs())
     }
 
+    /// Securely load trusted `.mid-factory.json` for `card` from `card.repo_path` at
+    /// `card.base_branch` (never trusting the agent-writable worktree).
+    pub fn resolve_repo_factory_config(&self, card: &Card) -> TrustedRepoConfig {
+        let repo_path = Path::new(&card.repo_path);
+        let workdir = Path::new(card.effective_workdir());
+        load_trusted_repo_config(repo_path, &card.base_branch, Some(workdir))
+    }
+
+    /// Resolve extra shared cache & repo environment variables from trusted `.mid-factory.json`
+    /// for `card` running in `workdir`.
+    pub fn resolve_card_env(&self, card: &Card, workdir: &Path) -> BTreeMap<String, String> {
+        let trusted = self.resolve_repo_factory_config(card);
+        let Some(repo_cfg) = trusted.config else {
+            return BTreeMap::new();
+        };
+        let wt_cfg = repo_cfg.effective_worktree_config();
+        resolve_repo_env(card, workdir, &self.config.state_dir, &wt_cfg)
+    }
+
     /// Resolve the effective verification & pre-review configuration for a specific card,
-    /// layering board defaults, optional `<workdir>/.mid-factory.json`, and per-card overrides.
+    /// layering board defaults, trusted `.mid-factory.json` loaded from `card.base_branch`,
+    /// and optional per-card overrides.
     pub fn resolve_verification_config(&self, card: &Card) -> Result<VerificationConfig, KanbanError> {
         let board_cfg = self.verification_config()?;
+        let repo_path = Path::new(&card.repo_path);
         let workdir = Path::new(card.effective_workdir());
-        Ok(resolve_verification_config(
+        Ok(resolve_verification_config_for_repo(
             &board_cfg,
-            workdir,
+            repo_path,
+            &card.base_branch,
+            Some(workdir),
             card.verification_commands.as_deref(),
         ))
     }
@@ -372,8 +397,41 @@ impl BoardService {
     ) -> Result<VerificationReport, KanbanError> {
         let card = self.store.get_card(card_id)?;
         let vcfg = self.resolve_verification_config(&card)?;
+        let trusted = self.resolve_repo_factory_config(&card);
         let workdir = Path::new(card.effective_workdir());
-        let report = run_verification(&card, workdir, &vcfg);
+        let (extra_env, protected_paths, block_protected_paths) =
+            if let Some(ref repo_cfg) = trusted.config {
+                let wt_cfg = repo_cfg.effective_worktree_config();
+                (
+                    resolve_repo_env(&card, workdir, &self.config.state_dir, &wt_cfg),
+                    repo_cfg.protected_paths.clone(),
+                    repo_cfg.block_protected_paths,
+                )
+            } else {
+                (BTreeMap::new(), Vec::new(), false)
+            };
+        let report = run_verification_with_options(
+            &card,
+            workdir,
+            &vcfg,
+            &extra_env,
+            &protected_paths,
+            block_protected_paths,
+        );
+        let now = now_epoch_secs();
+        if !report.protected_paths_touched.is_empty() {
+            let _ = self.store.append_event(
+                &card.id,
+                &ActorKind::system("verifier"),
+                "protected_paths_modified",
+                &json!({
+                    "paths": &report.protected_paths_touched,
+                    "blocked": block_protected_paths,
+                    "on_demand": true,
+                }),
+                now,
+            );
+        }
         let event_type = if report.passed {
             "verification_passed"
         } else {
@@ -387,7 +445,7 @@ impl BoardService {
                 "on_demand": true,
                 "report": &report,
             }),
-            now_epoch_secs(),
+            now,
         );
         Ok(report)
     }
@@ -537,6 +595,18 @@ impl BoardService {
             && !paths_refer_to_same_dir(&wt, repo_path)
         {
             let wt_existed = wt.exists();
+            if wt_existed {
+                let trusted = load_trusted_repo_config(repo_path, &card.base_branch, Some(&wt));
+                if let Some(ref repo_cfg) = trusted.config {
+                    let wt_cfg = repo_cfg.effective_worktree_config();
+                    let _ = WorktreeManager::run_teardown_hook(
+                        card,
+                        &wt,
+                        &self.config.state_dir,
+                        &wt_cfg,
+                    );
+                }
+            }
             match WorktreeManager::remove_worktree(repo_path, &wt) {
                 Ok(removed) => {
                     out.worktree_removed = removed;
@@ -686,8 +756,27 @@ impl BoardService {
         }
 
         let vcfg = self.resolve_verification_config(&card)?;
+        let trusted = self.resolve_repo_factory_config(&card);
         let workdir = Path::new(card.effective_workdir());
-        let report = run_verification(&card, workdir, &vcfg);
+        let (extra_env, protected_paths, block_protected_paths) =
+            if let Some(ref repo_cfg) = trusted.config {
+                let wt_cfg = repo_cfg.effective_worktree_config();
+                (
+                    resolve_repo_env(&card, workdir, &self.config.state_dir, &wt_cfg),
+                    repo_cfg.protected_paths.clone(),
+                    repo_cfg.block_protected_paths,
+                )
+            } else {
+                (BTreeMap::new(), Vec::new(), false)
+            };
+        let report = run_verification_with_options(
+            &card,
+            workdir,
+            &vcfg,
+            &extra_env,
+            &protected_paths,
+            block_protected_paths,
+        );
 
         // Renew lease again after verification completes.
         if let Some(owner) = card.lease_owner.as_deref() {
@@ -695,6 +784,19 @@ impl BoardService {
         }
 
         let now = now_epoch_secs();
+        if !report.protected_paths_touched.is_empty() {
+            let _ = self.store.append_event(
+                &card.id,
+                &ActorKind::system("verifier"),
+                "protected_paths_modified",
+                &json!({
+                    "attempted_by": actor.as_db_string(),
+                    "paths": &report.protected_paths_touched,
+                    "blocked": block_protected_paths,
+                }),
+                now,
+            );
+        }
         if !report.passed {
             let _ = self.store.append_event(
                 &card.id,
@@ -764,6 +866,7 @@ impl BoardService {
                     head_commit: None,
                     checked_at: now_epoch_secs(),
                     steps: vec![clean_step],
+                    protected_paths_touched: Vec::new(),
                 };
                 return Err(KanbanError::VerificationFailed {
                     card_id: card.id,
@@ -1097,6 +1200,82 @@ impl BoardService {
             &card.id,
             &self.config.worktrees_dir(),
         )?;
+
+        let mut card_for_bootstrap = card.clone();
+        card_for_bootstrap.worktree_path = Some(info.worktree_path.to_string_lossy().into_owned());
+        card_for_bootstrap.branch_name = Some(info.branch_name.clone());
+
+        let trusted = load_trusted_repo_config(
+            Path::new(&card.repo_path),
+            &card.base_branch,
+            Some(&info.worktree_path),
+        );
+        if let Some(ref parse_err) = trusted.parse_error {
+            let _ = self.store.append_event(
+                &card.id,
+                &ActorKind::system("factory"),
+                "repo_config_parse_error",
+                &json!({
+                    "error": parse_err,
+                    "source": &trusted.source,
+                }),
+                now_epoch_secs(),
+            );
+        }
+        if let Some(ref repo_cfg) = trusted.config {
+            let wt_cfg = repo_cfg.effective_worktree_config();
+            if !wt_cfg.is_empty() {
+                match WorktreeManager::bootstrap_worktree(
+                    &card_for_bootstrap,
+                    Path::new(&card.repo_path),
+                    &info.worktree_path,
+                    &self.config.state_dir,
+                    &wt_cfg,
+                    !info.reused,
+                ) {
+                    Ok(report) => {
+                        if report.did_work() {
+                            let _ = self.store.append_event(
+                                &card.id,
+                                actor,
+                                "worktree_bootstrapped",
+                                &json!({
+                                    "worktree_path": info.worktree_path.to_string_lossy(),
+                                    "created_symlinks": report.created_symlinks,
+                                    "skipped_symlinks": report.skipped_symlinks,
+                                    "setup_ran": report.setup_ran,
+                                    "setup_duration_ms": report.setup_duration_ms,
+                                    "env_keys": report.env_keys,
+                                    "config_source": &trusted.source,
+                                }),
+                                now_epoch_secs(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self.store.append_event(
+                            &card.id,
+                            &ActorKind::system("factory"),
+                            "worktree_bootstrap_failed",
+                            &json!({
+                                "worktree_path": info.worktree_path.to_string_lossy(),
+                                "error": err.to_string(),
+                            }),
+                            now_epoch_secs(),
+                        );
+                        // Roll back freshly created worktree so the next retry runs setup_cmd again.
+                        if !info.reused {
+                            let _ = WorktreeManager::remove_worktree(
+                                Path::new(&card.repo_path),
+                                &info.worktree_path,
+                            );
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
         self.store.set_worktree_info(
             &card.id,
             &info.worktree_path.to_string_lossy(),
@@ -1123,7 +1302,8 @@ impl BoardService {
         Ok(info.worktree_path)
     }
 
-    /// Explicitly remove the git worktree attached to `card_id`, if any.
+    /// Explicitly remove the git worktree attached to `card_id`, if any (running optional
+    /// best-effort `teardown_cmd` from trusted `base_branch` `.mid-factory.json` first).
     pub fn cleanup_worktree(
         &self,
         card_id: &str,
@@ -1133,9 +1313,49 @@ impl BoardService {
         let Some(wt_path) = card.worktree_path.clone() else {
             return Ok(false);
         };
+        let wt = Path::new(&wt_path);
+        if wt.exists() {
+            let trusted =
+                load_trusted_repo_config(Path::new(&card.repo_path), &card.base_branch, Some(wt));
+            if let Some(ref repo_cfg) = trusted.config {
+                let wt_cfg = repo_cfg.effective_worktree_config();
+                match WorktreeManager::run_teardown_hook(
+                    &card,
+                    wt,
+                    &self.config.state_dir,
+                    &wt_cfg,
+                ) {
+                    Ok(Some(duration_ms)) => {
+                        let _ = self.store.append_event(
+                            card_id,
+                            actor,
+                            "worktree_teardown",
+                            &json!({
+                                "worktree_path": &wt_path,
+                                "duration_ms": duration_ms,
+                            }),
+                            now_epoch_secs(),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = self.store.append_event(
+                            card_id,
+                            &ActorKind::system("factory"),
+                            "worktree_teardown_failed",
+                            &json!({
+                                "worktree_path": &wt_path,
+                                "error": err,
+                            }),
+                            now_epoch_secs(),
+                        );
+                    }
+                }
+            }
+        }
         let removed = WorktreeManager::remove_worktree(
             Path::new(&card.repo_path),
-            Path::new(&wt_path),
+            wt,
         )?;
         self.store
             .clear_worktree_info(card_id, &wt_path, actor, now_epoch_secs())?;

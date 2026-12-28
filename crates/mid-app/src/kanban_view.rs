@@ -4665,6 +4665,18 @@ fn draw_verification_report_panel(
                     );
                 }
             });
+            if !report.protected_paths_touched.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "! PROTECTED PATHS MODIFIED: {}",
+                        report.protected_paths_touched.join(", ")
+                    ))
+                    .font(FontId::monospace(9.2))
+                    .strong()
+                    .color(COL_PROG),
+                );
+            }
             ui.add_space(3.0);
 
             for (idx, step) in report.steps.iter().enumerate() {

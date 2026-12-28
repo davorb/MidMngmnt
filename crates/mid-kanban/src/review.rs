@@ -1,5 +1,7 @@
 use crate::model::{Card, CardEvent};
-use crate::verify::{VerificationReport, is_git_worktree};
+use crate::verify::{
+    VerificationReport, detect_touched_protected_paths, is_git_worktree, load_trusted_repo_config,
+};
 use crate::worktree::WorktreeManager;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -104,6 +106,10 @@ pub struct ReviewPreview {
     pub latest_diff_ref: Option<String>,
     pub latest_verification: Option<VerificationReport>,
     pub latest_pre_review_summary: Option<String>,
+    /// Protected paths (always including `.mid-factory.json` plus repo-configured `protected_paths`)
+    /// modified on this card's branch relative to `base_branch`.
+    #[serde(default)]
+    pub protected_paths_touched: Vec<String>,
     pub generated_at: i64,
     pub error: Option<String>,
 }
@@ -153,6 +159,7 @@ pub fn collect_review_preview(
         latest_diff_ref,
         latest_verification,
         latest_pre_review_summary,
+        protected_paths_touched: Vec::new(),
         generated_at,
         error: None,
     };
@@ -312,6 +319,18 @@ pub fn collect_review_preview(
     let (diff_files, diff_truncated) = parse_unified_diff(&raw_diff, &stats_by_path);
     preview.diff_files = diff_files;
     preview.diff_truncated = diff_truncated;
+    let trusted_cfg = load_trusted_repo_config(
+        Path::new(&card.repo_path),
+        &base_branch,
+        Some(dir_path),
+    );
+    let extra_protected = trusted_cfg
+        .config
+        .as_ref()
+        .map(|c| c.protected_paths.as_slice())
+        .unwrap_or(&[]);
+    preview.protected_paths_touched =
+        detect_touched_protected_paths(card, dir_path, extra_protected);
     preview
 }
 
@@ -337,6 +356,18 @@ pub fn format_review_summary_for_prompt(preview: &ReviewPreview) -> String {
         preview.total_additions,
         preview.total_deletions,
     ));
+
+    if !preview.protected_paths_touched.is_empty() {
+        out.push_str(&format!(
+            "- **PROTECTED PATHS MODIFIED (Inspect Carefully):** {}\n",
+            preview
+                .protected_paths_touched
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
 
     if !preview.commits.is_empty() {
         out.push_str("\n### Commits\n");

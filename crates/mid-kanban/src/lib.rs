@@ -61,10 +61,13 @@ pub use usage::{
     strip_ansi_escapes,
 };
 pub use verify::{
-    DEFAULT_MAX_PRE_REVIEW_ROUNDS, DEFAULT_PRE_REVIEW_ROLE, DEFAULT_VERIFY_TIMEOUT_SECS,
-    MAX_VERIFY_OUTPUT_BYTES, PreReviewConfig, REPO_FACTORY_CONFIG_FILE, RepoVerificationOverride,
+    DEFAULT_MAX_PRE_REVIEW_ROUNDS, DEFAULT_PRE_REVIEW_ROLE, DEFAULT_TEARDOWN_TIMEOUT_SECS,
+    DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_OUTPUT_BYTES, PreReviewConfig, REPO_FACTORY_CONFIG_FILE,
+    RepoConfigSource, RepoFactoryConfig, RepoVerificationOverride, TrustedRepoConfig,
     VerificationCommand, VerificationConfig, VerificationReport, VerificationStepResult,
-    check_clean_worktree_step, check_merge_conflicts_step, resolve_verification_config,
-    run_verification,
+    WorktreeBootstrapConfig, check_clean_worktree_step, check_merge_conflicts_step,
+    detect_touched_protected_paths, expand_factory_template, load_trusted_repo_config,
+    repo_cache_dir, resolve_repo_env, resolve_verification_config,
+    resolve_verification_config_for_repo, run_verification, run_verification_with_options,
 };
-pub use worktree::{MergeResult, WorktreeInfo, WorktreeManager};
+pub use worktree::{MergeResult, WorktreeBootstrapReport, WorktreeInfo, WorktreeManager};

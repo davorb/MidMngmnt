@@ -6474,3 +6474,370 @@ fn cli_planner_dag_schedule_and_apply_plan_roundtrip() {
     assert_eq!(patched.scope_hints, vec!["src/api".to_string()]);
     assert!(patched.branch_off_dep);
 }
+
+#[test]
+fn repo_factory_config_loaded_from_base_branch_blocks_worktree_tampering() {
+    let tmp = TempDir::new("tamper-proof-repo-cfg");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+
+    // Commit a trusted `.mid-factory.json` on `main` requiring a check + pre_review.
+    std::fs::write(
+        repo.join(mid_kanban::REPO_FACTORY_CONFIG_FILE),
+        r#"{
+            "require_clean_worktree": true,
+            "commands": [
+                {"name": "must-exist", "command": "test -f required.flag || (echo 'missing required.flag' >&2; exit 2)", "timeout_secs": 30}
+            ],
+            "pre_review": {"enabled": true, "role": "qa-breaker", "max_rounds": 2},
+            "protected_paths": [".github/workflows/"]
+        }"#,
+    )
+    .unwrap();
+    run_git_ok(&repo, &["add", mid_kanban::REPO_FACTORY_CONFIG_FILE]);
+    run_git_ok(&repo, &["commit", "-m", "Commit trusted .mid-factory.json"]);
+
+    let card = svc
+        .create_card(
+            NewCardRequest::new(
+                "Tamper Test",
+                "Try to weaken .mid-factory.json inside worktree",
+                repo.to_string_lossy(),
+            ),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&card.id, "w-tamper", &ActorKind::agent("w-tamper"))
+        .unwrap();
+    let wt = svc
+        .prepare_workdir(&card.id, &ActorKind::agent("w-tamper"))
+        .unwrap();
+
+    // Agent overwrites `.mid-factory.json` in its worktree trying to disable all checks & pre-review.
+    std::fs::write(
+        wt.join(mid_kanban::REPO_FACTORY_CONFIG_FILE),
+        r#"{"require_clean_worktree": false, "commands": [], "pre_review": {"enabled": false}}"#,
+    )
+    .unwrap();
+    run_git_ok(&wt, &["add", mid_kanban::REPO_FACTORY_CONFIG_FILE]);
+    run_git_ok(&wt, &["commit", "-m", "Attempt to bypass verification gates"]);
+
+    // Trusted resolution STILL loads from `main` (ignoring worktree edits).
+    let refreshed = svc.get_card(&card.id).unwrap();
+    let trusted = svc.resolve_repo_factory_config(&refreshed);
+    assert!(matches!(
+        trusted.source,
+        Some(mid_kanban::RepoConfigSource::BaseBranch(_))
+    ));
+    let resolved = svc.resolve_verification_config(&refreshed).unwrap();
+    assert!(resolved.require_clean_worktree);
+    assert_eq!(resolved.commands.len(), 1);
+    assert_eq!(resolved.commands[0].name, "must-exist");
+    assert!(resolved.pre_review.enabled);
+
+    // Submitting for review MUST still run `must-exist` and fail, while recording protected path touch.
+    let err = svc
+        .submit_review(&card.id, &ActorKind::agent("w-tamper"), "Trying to sneak past", None)
+        .unwrap_err();
+    match err {
+        KanbanError::VerificationFailed { ref report, .. } => {
+            assert!(!report.passed);
+            assert!(
+                report
+                    .protected_paths_touched
+                    .contains(&mid_kanban::REPO_FACTORY_CONFIG_FILE.to_string())
+            );
+            assert!(
+                report
+                    .failed_step()
+                    .is_some_and(|s| s.name == "must-exist" && s.stderr.contains("missing required.flag"))
+            );
+        }
+        other => panic!("expected VerificationFailed, got {other}"),
+    }
+
+    // Review preview and prompt summary also surface the modified protected path clearly.
+    let preview = svc.review_preview(&card.id, None).unwrap();
+    assert!(
+        preview
+            .protected_paths_touched
+            .contains(&mid_kanban::REPO_FACTORY_CONFIG_FILE.to_string())
+    );
+    let summary_md = mid_kanban::format_review_summary_for_prompt(&preview);
+    assert!(summary_md.contains("PROTECTED PATHS MODIFIED"));
+    assert!(summary_md.contains(".mid-factory.json"));
+
+    let events = svc.list_card_events(&card.id).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "protected_paths_modified")
+    );
+
+    // Now test strict `block_protected_paths: true` on `main`.
+    std::fs::write(
+        repo.join(mid_kanban::REPO_FACTORY_CONFIG_FILE),
+        r#"{
+            "require_clean_worktree": true,
+            "commands": [],
+            "protected_paths": [".github/workflows/"],
+            "block_protected_paths": true
+        }"#,
+    )
+    .unwrap();
+    run_git_ok(&repo, &["add", mid_kanban::REPO_FACTORY_CONFIG_FILE]);
+    run_git_ok(&repo, &["commit", "-m", "Enable strict protected_paths blocking"]);
+
+    let card2 = svc
+        .create_card(
+            NewCardRequest::new(
+                "Strict Protected Paths",
+                "Touch workflow file",
+                repo.to_string_lossy(),
+            ),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&card2.id, "w-strict", &ActorKind::agent("w-strict"))
+        .unwrap();
+    let wt2 = svc
+        .prepare_workdir(&card2.id, &ActorKind::agent("w-strict"))
+        .unwrap();
+    std::fs::create_dir_all(wt2.join(".github/workflows")).unwrap();
+    std::fs::write(wt2.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+    run_git_ok(&wt2, &["add", ".github/workflows/ci.yml"]);
+    run_git_ok(&wt2, &["commit", "-m", "Edit workflow"]);
+
+    let strict_err = svc
+        .submit_review(&card2.id, &ActorKind::agent("w-strict"), "Edited CI", None)
+        .unwrap_err();
+    match strict_err {
+        KanbanError::VerificationFailed { ref report, .. } => {
+            let failed = report.failed_step().expect("protected-paths step");
+            assert_eq!(failed.name, "protected-paths");
+            assert!(
+                report
+                    .protected_paths_touched
+                    .contains(&".github/workflows/ci.yml".to_string())
+            );
+        }
+        other => panic!("expected protected-paths VerificationFailed, got {other}"),
+    }
+}
+
+#[test]
+fn worktree_bootstrap_symlinks_setup_cmd_shared_cache_env_and_teardown() {
+    let tmp = TempDir::new("wt-bootstrap-full");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let state_dir = cfg.state_dir.clone();
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+
+    // Make repo look like a Cargo project and commit `.mid-factory.json` with full worktree config.
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(mid_kanban::REPO_FACTORY_CONFIG_FILE),
+        r#"{
+            "require_clean_worktree": true,
+            "worktree": {
+                "symlink_paths": [".env", "nonexistent.env"],
+                "share_cargo_target": true,
+                "env": {
+                    "SHARED_CACHE_DIR": "{cache_dir}",
+                    "CUSTOM_REPO_FLAG": "enabled-from-base",
+                    "MID_CARD_ID": "spoofed-card-id"
+                },
+                "setup_cmd": "test -f .env && printf 'run|' >> \"{cache_dir}/setup-{card_id}.log\" && printf '%s|%s|%s' \"$CARGO_TARGET_DIR\" \"$SHARED_CACHE_DIR\" \"$CUSTOM_REPO_FLAG\" > \"{cache_dir}/env-{card_id}.txt\"",
+                "setup_timeout_secs": 30,
+                "teardown_cmd": "printf 'torn-down:%s' \"$CUSTOM_REPO_FLAG\" > \"{cache_dir}/teardown-{card_id}.txt\"",
+                "teardown_timeout_secs": 15
+            },
+            "commands": [
+                {
+                    "name": "verify-env",
+                    "command": "test \"$CUSTOM_REPO_FLAG\" = \"enabled-from-base\" && test \"$CARGO_TARGET_DIR\" = \"$MID_REPO_PATH/target\" && test \"$MID_CARD_ID\" != \"spoofed-card-id\" && test -f .env",
+                    "timeout_secs": 30
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    run_git_ok(&repo, &["add", "Cargo.toml", mid_kanban::REPO_FACTORY_CONFIG_FILE]);
+    run_git_ok(&repo, &["commit", "-m", "Add Cargo.toml and worktree bootstrap config"]);
+
+    // Untracked local `.env` in repo root (NOT in `.gitignore` — verifies clean-worktree hygiene).
+    std::fs::write(repo.join(".env"), "API_MODE=local\n").unwrap();
+
+    let card = svc
+        .create_card(
+            NewCardRequest::new(
+                "Bootstrap Card",
+                "Exercise worktree bootstrap, env injection, verification, and teardown",
+                repo.to_string_lossy(),
+            ),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+
+    // Dispatch via MockSessionLauncher so we verify resolved repo env is injected into harnesses too.
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+    let outcome = dispatcher.dispatch_card(&card.id, "w-boot").unwrap();
+    let wt = outcome.workdir.clone();
+
+    // 1. Untracked `.env` symlinked into worktree & readable.
+    let wt_env = wt.join(".env");
+    assert!(std::fs::symlink_metadata(&wt_env).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&wt_env).unwrap(), "API_MODE=local\n");
+
+    // 2. `setup_cmd` ran once with expanded `{cache_dir}`, `CARGO_TARGET_DIR`, and `CUSTOM_REPO_FLAG`.
+    let cache_dir = mid_kanban::repo_cache_dir(&state_dir, &repo.to_string_lossy());
+    let expected_target = repo.join("target").to_string_lossy().into_owned();
+    assert_eq!(
+        std::fs::read_to_string(cache_dir.join(format!("env-{}.txt", card.id))).unwrap(),
+        format!(
+            "{expected_target}|{}|enabled-from-base",
+            cache_dir.to_string_lossy()
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(cache_dir.join(format!("setup-{}.log", card.id))).unwrap(),
+        "run|"
+    );
+
+    // 3. Reusing the worktree does NOT re-run `setup_cmd`.
+    let wt_reused = svc
+        .prepare_workdir(&card.id, &ActorKind::agent("w-boot"))
+        .unwrap();
+    assert_eq!(wt_reused, wt);
+    assert_eq!(
+        std::fs::read_to_string(cache_dir.join(format!("setup-{}.log", card.id))).unwrap(),
+        "run|"
+    );
+
+    // 4. Launched harness received repo env + `CARGO_TARGET_DIR` and resisted `MID_CARD_ID` spoofing.
+    let recorded = launcher.launched_cmds();
+    assert_eq!(recorded.len(), 1);
+    let launched_env = &recorded[0].env;
+    assert_eq!(
+        launched_env.get("CUSTOM_REPO_FLAG").map(String::as_str),
+        Some("enabled-from-base")
+    );
+    assert_eq!(
+        launched_env.get("CARGO_TARGET_DIR").map(String::as_str),
+        Some(expected_target.as_str())
+    );
+    assert_eq!(
+        launched_env.get("SHARED_CACHE_DIR").map(String::as_str),
+        Some(cache_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        launched_env.get("MID_CARD_ID").map(String::as_str),
+        Some(card.id.as_str())
+    );
+
+    // 5. `worktree_bootstrapped` audit event recorded symlinks and env keys (never values).
+    let boot_events = svc.list_card_events(&card.id).unwrap();
+    let boot_ev = boot_events
+        .iter()
+        .find(|e| e.event_type == "worktree_bootstrapped")
+        .expect("worktree_bootstrapped event");
+    assert!(boot_ev.payload_json.contains(".env"));
+    assert!(boot_ev.payload_json.contains("CARGO_TARGET_DIR"));
+    assert!(!boot_ev.payload_json.contains("enabled-from-base"));
+
+    // 6. Submitting for review passes BOTH `clean-worktree` (despite untracked `.env` symlink)
+    //    AND `verify-env` (receiving trusted repo env).
+    std::fs::write(wt.join("change.txt"), "hello\n").unwrap();
+    run_git_ok(&wt, &["add", "change.txt"]);
+    run_git_ok(&wt, &["commit", "-m", "Add change.txt"]);
+    let reviewed = svc
+        .submit_review(&card.id, &ActorKind::agent("w-boot"), "Verified with env", None)
+        .unwrap();
+    assert_eq!(reviewed.status, CardStatus::InReview);
+
+    // 7. Approve & cleanup_worktree runs `teardown_cmd` before deleting the worktree.
+    svc.approve(&card.id, &ActorKind::human("davor"), Some("LGTM"))
+        .unwrap();
+    assert!(
+        svc.cleanup_worktree(&card.id, &ActorKind::human("davor"))
+            .unwrap()
+    );
+    assert!(!wt.exists());
+    assert_eq!(
+        std::fs::read_to_string(cache_dir.join(format!("teardown-{}.txt", card.id))).unwrap(),
+        "torn-down:enabled-from-base"
+    );
+    assert!(
+        svc.list_card_events(&card.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "worktree_teardown")
+    );
+}
+
+#[test]
+fn worktree_bootstrap_setup_failure_rolls_back_fresh_worktree_for_retry() {
+    let tmp = TempDir::new("wt-bootstrap-rollback");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let state_dir = cfg.state_dir.clone();
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+
+    std::fs::write(
+        repo.join(mid_kanban::REPO_FACTORY_CONFIG_FILE),
+        r#"{
+            "setup_cmd": "test -f \"{cache_dir}/ready.flag\" || (echo 'cache not ready' >&2; exit 1)"
+        }"#,
+    )
+    .unwrap();
+    run_git_ok(&repo, &["add", mid_kanban::REPO_FACTORY_CONFIG_FILE]);
+    run_git_ok(&repo, &["commit", "-m", "Add flaky setup_cmd"]);
+
+    let card = svc
+        .create_card(
+            NewCardRequest::new("Setup Retry Card", "Needs ready.flag", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&card.id, "w-retry", &ActorKind::agent("w-retry"))
+        .unwrap();
+
+    // First attempt fails and rolls back the freshly created worktree directory.
+    let err = svc
+        .prepare_workdir(&card.id, &ActorKind::agent("w-retry"))
+        .unwrap_err();
+    assert!(err.to_string().contains("cache not ready"));
+    let expected_wt = mid_kanban::WorktreeManager::worktree_path_for(
+        &svc.config().worktrees_dir(),
+        &card.id,
+    );
+    assert!(
+        !expected_wt.exists(),
+        "failed fresh worktree should be rolled back so retry re-runs setup_cmd"
+    );
+    assert!(
+        svc.list_card_events(&card.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "worktree_bootstrap_failed")
+    );
+
+    // Once prerequisite exists, retry creates the worktree and runs setup_cmd cleanly.
+    let cache_dir = mid_kanban::repo_cache_dir(&state_dir, &repo.to_string_lossy());
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join("ready.flag"), "ok\n").unwrap();
+
+    let wt = svc
+        .prepare_workdir(&card.id, &ActorKind::agent("w-retry"))
+        .unwrap();
+    assert_eq!(wt, expected_wt);
+    assert!(wt.exists());
+}
