@@ -1,4 +1,7 @@
 use crate::model::AgentState;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
 use std::collections::HashSet;
 
 /// Deadpan, slightly ironic, subtly anti-work institutional wall slogans.
@@ -137,43 +140,180 @@ const AMBIENT_MEMOS: &[&str] = &[
     "IT DESK: Persistent terminals remain alive even after spiritual departure.",
 ];
 
-const COFFEE_DEPARTURE_LINES: &[&str] = &[
-    "Idle threshold exceeded. Heading to the break room for lukewarm coffee.",
-    "Stepping away from workstation for state-sanctioned caffeine replenishment.",
-    "No active directives. Initiating Q4 break room coffee protocol.",
-    "Standing down from blinking cursor. Proceeding to coffee carafe.",
+/// Deadpan 1990s corporate office-slave chatter for floating agent speech bubbles.
+/// Inspired by Office Space, The Matrix, Fight Club, Being John Malkovich, Dilbert,
+/// Seinfeld, Glengarry Glen Ross, Joe Versus the Volcano, American Psycho, Brazil,
+/// Clockwatchers, The Office, Severance, and classic 1990s cubicle life.
+pub const OFFICE_CHATTER: &[&str] = &[
+    // Office Space
+    "Did anyone get the memo about the new cover sheets for the TPS reports?",
+    "I submitted the TPS report. Apparently the new cover sheet was mandatory.",
+    "Received my third reminder about the TPS report cover sheet. Morale holds steady.",
+    "Has anyone seen my red Swingline stapler? Accounting swears they returned it.",
+    "They switched us to Boston staplers. They bind up almost as much as the old ones.",
+    "I currently report to eight different managers. None of them agree on Friday.",
+    "If I make one small mistake, eight separate supervisors will gently circle back.",
+    "Someone in Accounting just asked if I have a case of the Mondays.",
+    "It is Wednesday, yet telemetry still indicates a severe case of the Mondays.",
+    "Management asked if I could come in on Saturday. It was phrased as a question.",
+    "Good news: Saturday overtime has been reclassified as a team-building opportunity.",
+    "The hallway printer says PC Load Letter again. Nobody knows what that means.",
+    "I am one paper jam away from escorting the laser printer into an open field.",
+    "Facilities mentioned relocating my desk to Storage B. Again.",
+    "HR says they fixed the payroll glitch. I have not been formally notified.",
+    "I was told I could listen to the radio at a reasonable volume between nine and eleven.",
+    "HR informed me that fifteen pieces of flair is merely the minimum baseline.",
+    "Two consultants named Bob asked what I do here. I showed them a spreadsheet.",
+    "I would not say I have been missing work, Bob. That would be inaccurate.",
+    "In any given week, I probably do about fifteen minutes of real, actual work.",
+    "The ratio of people to birthday cake in the break room was unacceptable again.",
+    "Someone in Product pitched a Jump to Conclusions mat during morning standup.",
+    "Corporate accounts payable, Nina speaking. Just a moment.",
+    // The Matrix (1999 cubicle farm)
+    "My supervisor says I have a problem with authority. I filed that under Q3 feedback.",
+    "The window washers outside look significantly happier than anyone on this floor.",
+    "I believe the cubicle maze expanded overnight. Row four now loops back to Payroll.",
+    "A courier dropped off a Nokia phone at my desk. I logged it with Facilities.",
+    "Someone on the landline told me to crawl onto the ledge. I put them on hold.",
+    "Either I am trapped in a simulated cubicle farm, or Q4 planning started early.",
+    // Fight Club (1999 corporate drone)
+    "Nothing feels quite real anymore. Everything is a copy of a copy of a copy.",
+    "I am wearing a cornflower blue tie today. Leadership considers this bold.",
+    "My job is to apply the formula. If the cost is lower, we do not issue a recall.",
+    "With corporate insomnia, you are never really asleep and never really awake.",
+    // Being John Malkovich (Floor 7 1/2)
+    "The ceiling on floor seven and a half is low, but the overhead savings are real.",
+    "Orientation explained why we hunch over on this floor. Apparently it builds character.",
+    "Found a small wooden door behind the filing cabinet. Submitted a facilities ticket.",
+    // Dilbert & 1990s cubicle engineering
+    "Management unveiled a new mission statement. It contains four synergistic paradigms.",
+    "I am currently prairie-dogging over the partition to see if the meeting ended.",
+    "Our Y2K compliance binder is now heavier than the beige monitor beside it.",
+    "The pointy-haired director wants this done yesterday, ideally without budget.",
+    "We replaced the token ring cable again. Productivity briefly approached baseline.",
+    "Marketing promised a feature we have not invented yet. Engineering is thrilled.",
+    // Seinfeld (1990s office episodes)
+    "I have been transferring documents into the Penske file all morning. Very promising.",
+    "Pro tip: if you look visibly annoyed at your monitor, people assume you are busy.",
+    "Someone called asking for Vandelay Industries. I transferred them to Legal.",
+    "I cleared a small napping space under the desk. Purely for ergonomic testing.",
+    // Glengarry Glen Ross
+    "Sales taped a note to the carafe reminding everyone that coffee is for closers.",
+    "Second prize this quarter is a set of steak knives. Third prize is a performance plan.",
+    "Always be closing. Unless IT is rebooting the mail server again.",
+    // Joe Versus the Volcano
+    "The fluorescent tube overhead has been flickering since April. It builds character.",
+    "Four years under these buzzing fluorescents and my soul feels lightly toasted.",
+    // American Psycho
+    "Look at the subtle off-white coloring on the new memo. It even has a watermark.",
+    "Accounting upgraded their business cards to Silian Rail. I am visibly rattled.",
+    // Brazil / Severance / The Office / Clockwatchers
+    "Form 27B stroke 6 was rejected because I signed in blue ink instead of black.",
+    "My outie probably assumes I spend all day doing something deeply meaningful.",
+    "Qualifying for the quarterly waffle party requires zero unresolved objections.",
+    "Someone put my stapler in gelatin again. I have opened a ticket with Facilities.",
+    "The temp badge stopped opening the supply closet. I am taking this personally.",
+    // Classic 1990s office-slave culture
+    "Someone microwaved fish in the break room. Facilities declared a soft lockdown.",
+    "Saving this spreadsheet to a floppy disk labeled Q3 Final Final Two.",
+    "My Windows 95 pipes screensaver has better direction than this roadmap.",
+    "Per my previous interoffice memo, I am circling back to circle back.",
+    "Casual Friday permits khakis, provided they convey an appropriate level of deference.",
+    "The thermostat is locked at 64 degrees to preserve mainframe and morale.",
+    "Lotus Notes froze mid-sentence. Honestly, it improved the tone of my reply.",
+    "I degaussed my CRT monitor for emotional relief. The beige looks slightly warmer.",
+    "A mandatory fun committee meeting is scheduled during lunch. Attendance is tracked.",
+    "My ergonomic wrist rest request has been escalated to the vice president of synergy.",
+    "Password written on a yellow sticky note under the keyboard, per standard protocol.",
+    "Fax transmission failed on page nineteen of twenty. Beginning the ritual anew.",
+    "Toner is low, so my quarterly goals are fading into existential gray.",
+    "HR sent a wellness pamphlet suggesting we breathe during unpaid overtime.",
+    "Management replaced the annual bonus with a laminated certificate of appreciation.",
+    "The vending machine ate my last dollar. I am adding it to the Q4 risk register.",
+    "I have been copied on a reply-all chain that began before I was hired.",
+    "The dot-matrix printer is screaming down the hall. Sounds like payroll is running.",
+    "Another brown-bag lunch seminar on doing more with less. Mostly less.",
+    "Someone left a passive-aggressive note on the fridge. Penmanship was exemplary.",
 ];
 
-const COFFEE_BREW_LINES: &[&str] = &[
-    "Pouring Compliance Roast. Bitterness remains within nominal tolerances.",
-    "Acquiring hot beverage. The break room coffee is mysterious and important.",
-    "Dispensing corporate caffeine unit. Refill telemetry logged.",
-    "Decaf pot empty as expected. Selecting standard burnt blend.",
-];
+/// Shuffle-bag deck for non-repeating random deadpan office chatter.
+#[derive(Debug, Clone)]
+pub struct OfficeChatterDeck {
+    rng: StdRng,
+    order: Vec<usize>,
+    cursor: usize,
+    last_idx: Option<usize>,
+}
 
-const COFFEE_GOT_LINES: &[&str] = &[
-    "Caffeine acquired. Taking a brief supervisory hydration pause.",
-    "Mug secured. Pausing in break room before returning to cubicle.",
-    "Fresh cup obtained. Morale provisionally stabilized.",
-];
+impl Default for OfficeChatterDeck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-const COFFEE_INTERRUPT_LINES: &[&str] = &[
-    "New directive detected. Expediting return to assigned workstation.",
-    "Break terminated by leadership priority. Returning to desk immediately.",
-    "Urgent synergy requested. Accelerating cubicle re-entry.",
-];
+impl OfficeChatterDeck {
+    /// Create a freshly shuffled chatter deck seeded from OS randomness.
+    pub fn new() -> Self {
+        let mut seed_rng = rand::rng();
+        let seed: u64 = seed_rng.random();
+        Self::from_seed(seed)
+    }
 
-const COFFEE_RETURN_LINES: &[&str] = &[
-    "Returned to workstation with beverage. Ready for next directive.",
-    "Back at desk. Coffee mug positioned safely clear of keyboard.",
-    "Workstation re-occupied with fresh coffee. Resuming compliant standby.",
-];
+    /// Create a deterministically shuffled chatter deck (useful for reproducible tests).
+    pub fn from_seed(seed: u64) -> Self {
+        let mut deck = Self {
+            rng: StdRng::seed_from_u64(seed),
+            order: (0..OFFICE_CHATTER.len()).collect(),
+            cursor: 0,
+            last_idx: None,
+        };
+        deck.reshuffle();
+        deck
+    }
 
-const COFFEE_RETURN_EMPTY_LINES: &[&str] = &[
-    "Back at workstation. Resuming compliant execution.",
-    "Returned to desk ahead of schedule. Caffeine acquisition deferred.",
-    "Cubicle re-occupied. Ready to synergize without beverage.",
-];
+    fn reshuffle(&mut self) {
+        self.order.shuffle(&mut self.rng);
+        // Never repeat the previous cycle's final line as the first line of the new cycle.
+        if self.order.len() > 1
+            && let Some(prev) = self.last_idx
+            && self.order[0] == prev
+        {
+            let last = self.order.len() - 1;
+            self.order.swap(0, last);
+        }
+        self.cursor = 0;
+    }
+
+    /// Pop the next non-repeating deadpan office chatter line, reshuffling once exhausted.
+    pub fn next_line(&mut self) -> &'static str {
+        if self.cursor >= self.order.len() {
+            self.reshuffle();
+        }
+        let idx = self.order[self.cursor];
+        self.cursor += 1;
+        self.last_idx = Some(idx);
+        OFFICE_CHATTER[idx]
+    }
+
+    /// Return a uniformly sampled duration in `[min_secs, max_secs]`.
+    pub fn next_interval_secs(&mut self, min_secs: f32, max_secs: f32) -> f32 {
+        let lo = min_secs.min(max_secs);
+        let hi = min_secs.max(max_secs);
+        if (hi - lo).abs() < f32::EPSILON {
+            return lo;
+        }
+        self.rng.random_range(lo..=hi)
+    }
+
+    /// Pick a random index in `0..len` (returns `None` when `len == 0`).
+    pub fn pick_index(&mut self, len: usize) -> Option<usize> {
+        if len == 0 {
+            None
+        } else {
+            Some(self.rng.random_range(0..len))
+        }
+    }
+}
 
 const CFO_GREETING_LINES: &[&str] = &[
     "Ah, management. Come in — I have updated the Q4 throughput ledger.",
@@ -198,28 +338,38 @@ pub fn pick_ambient_memo(seed: usize) -> &'static str {
     AMBIENT_MEMOS[seed % AMBIENT_MEMOS.len()]
 }
 
+/// Deterministic lookup into the deadpan 1990s office chatter pool.
+pub fn pick_office_chatter(seed: usize) -> &'static str {
+    OFFICE_CHATTER[seed % OFFICE_CHATTER.len()]
+}
+
+/// Recommended floating speech-bubble display duration in seconds, scaled gently by length.
+pub fn chatter_bubble_ttl(text: &str) -> f32 {
+    (3.2 + text.len() as f32 * 0.035).clamp(4.6, 6.4)
+}
+
 pub fn pick_coffee_departure_line(seed: usize) -> &'static str {
-    COFFEE_DEPARTURE_LINES[seed % COFFEE_DEPARTURE_LINES.len()]
+    pick_office_chatter(seed.wrapping_mul(17).wrapping_add(3))
 }
 
 pub fn pick_coffee_brew_line(seed: usize) -> &'static str {
-    COFFEE_BREW_LINES[seed % COFFEE_BREW_LINES.len()]
+    pick_office_chatter(seed.wrapping_mul(19).wrapping_add(11))
 }
 
 pub fn pick_coffee_got_line(seed: usize) -> &'static str {
-    COFFEE_GOT_LINES[seed % COFFEE_GOT_LINES.len()]
+    pick_office_chatter(seed.wrapping_mul(23).wrapping_add(29))
 }
 
 pub fn pick_coffee_interrupt_line(seed: usize) -> &'static str {
-    COFFEE_INTERRUPT_LINES[seed % COFFEE_INTERRUPT_LINES.len()]
+    pick_office_chatter(seed.wrapping_mul(29).wrapping_add(41))
 }
 
 pub fn pick_coffee_return_line(seed: usize) -> &'static str {
-    COFFEE_RETURN_LINES[seed % COFFEE_RETURN_LINES.len()]
+    pick_office_chatter(seed.wrapping_mul(31).wrapping_add(53))
 }
 
 pub fn pick_coffee_return_empty_line(seed: usize) -> &'static str {
-    COFFEE_RETURN_EMPTY_LINES[seed % COFFEE_RETURN_EMPTY_LINES.len()]
+    pick_office_chatter(seed.wrapping_mul(37).wrapping_add(67))
 }
 
 pub fn pick_cfo_greeting(seed: usize) -> &'static str {
@@ -280,6 +430,77 @@ mod tests {
             unique.len(),
             WALL_SLOGANS.len(),
             "every host room up to pool size must get a unique slogan"
+        );
+    }
+
+    #[test]
+    fn office_chatter_pool_is_rich_unique_bubble_sized_and_not_coffee_narration() {
+        assert!(
+            OFFICE_CHATTER.len() >= 60,
+            "expected at least 60 deadpan office chatter lines, got {}",
+            OFFICE_CHATTER.len()
+        );
+        let mut seen = HashSet::new();
+        let mut has_tps = false;
+        let mut has_stapler = false;
+        let mut has_printer = false;
+
+        for &line in OFFICE_CHATTER {
+            let trimmed = line.trim();
+            assert!(!trimmed.is_empty(), "chatter line must not be empty");
+            assert_eq!(trimmed, line, "chatter line must not have outer whitespace: {line:?}");
+            assert!(
+                line.len() <= 110,
+                "chatter line too long for compact 2-4 line bubble ({} chars): {line:?}",
+                line.len()
+            );
+            assert!(seen.insert(line), "duplicate office chatter line: {line:?}");
+
+            // Ensure old coffee-run status narration is completely replaced.
+            assert!(!line.contains("Heading to the break room"));
+            assert!(!line.contains("Compliance Roast"));
+            assert!(!line.contains("Returned to workstation"));
+
+            if line.contains("TPS") {
+                has_tps = true;
+            }
+            if line.to_ascii_lowercase().contains("stapler") {
+                has_stapler = true;
+            }
+            if line.contains("PC Load Letter") {
+                has_printer = true;
+            }
+        }
+        assert!(has_tps, "expected TPS report chatter reference");
+        assert!(has_stapler, "expected stapler chatter reference");
+        assert!(has_printer, "expected PC Load Letter chatter reference");
+    }
+
+    #[test]
+    fn office_chatter_deck_exhausts_pool_without_repeats_and_never_repeats_across_reshuffle() {
+        let mut deck = OfficeChatterDeck::from_seed(42);
+        let n = OFFICE_CHATTER.len();
+
+        let first_pass: Vec<&'static str> = (0..n).map(|_| deck.next_line()).collect();
+        let unique_first: HashSet<&str> = first_pass.iter().copied().collect();
+        assert_eq!(
+            unique_first.len(),
+            n,
+            "first pass must yield every unique chatter line once before repeating"
+        );
+
+        let last_of_first = *first_pass.last().unwrap();
+        let first_of_second = deck.next_line();
+        assert_ne!(
+            last_of_first, first_of_second,
+            "reshuffle boundary must never repeat the immediately preceding line"
+        );
+
+        let mut other_deck = OfficeChatterDeck::from_seed(9999);
+        let other_pass: Vec<&'static str> = (0..n).map(|_| other_deck.next_line()).collect();
+        assert_ne!(
+            first_pass, other_pass,
+            "distinct seeds should produce distinct randomized chatter orders"
         );
     }
 }

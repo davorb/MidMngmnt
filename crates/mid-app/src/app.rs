@@ -390,6 +390,9 @@ pub struct MidMngmntCore {
     pub time_secs: f32,
     pub memo_toast: Option<(String, f32)>,
     pub speech_bubbles: HashMap<String, SpeechBubble>,
+    pub office_chatter: dialogue::OfficeChatterDeck,
+    pub ambient_chatter_timer: f32,
+    pub last_chatter_speaker_id: Option<String>,
     pub pressed_keys: HashSet<KeyCode>,
     pub nudge_counter: usize,
     pub ambient_memo_timer: f32,
@@ -453,6 +456,8 @@ impl MidMngmntCore {
         let kanban_resource_probe: Arc<dyn mid_kanban::ResourceProbe> =
             Arc::new(mid_kanban::SystemResourceProbe::new());
 
+        let mut office_chatter = dialogue::OfficeChatterDeck::new();
+        let initial_chatter_delay = office_chatter.next_interval_secs(4.5, 7.5);
         let mut core = Self {
             cfg,
             layout,
@@ -511,6 +516,9 @@ impl MidMngmntCore {
                 6.0,
             )),
             speech_bubbles: HashMap::new(),
+            office_chatter,
+            ambient_chatter_timer: initial_chatter_delay,
+            last_chatter_speaker_id: None,
             pressed_keys: HashSet::new(),
             nudge_counter: 0,
             ambient_memo_timer: 18.0,
@@ -1738,19 +1746,17 @@ impl MidMngmntCore {
             }
         }
 
-        // Advance idle-worker break-room coffee simulation & display deadpan transition bubbles.
+        // Advance idle-worker break-room simulation; drop at most one deadpan break-room chatter
+        // remark when a worker pauses at the coffee station (instead of narrating every coffee step).
         let worker_events = self.worker_sim.update(dt, &self.layout, &self.sessions);
+        let overlays_closed = !self.inspect_open && !self.kanban_open && !self.cfo_open;
         if !self.inspect_open {
-            let speak_ambient = !self.kanban_open && !self.cfo_open;
             for ev in worker_events {
-                let ttl = match ev.kind {
-                    WorkerSimEventKind::HeadingForCoffee => 3.8,
-                    WorkerSimEventKind::StartedBrewing => 4.2,
-                    WorkerSimEventKind::GotCoffee => 4.2,
-                    WorkerSimEventKind::InterruptedToWork => 3.6,
-                    WorkerSimEventKind::ReturnedToDesk => 3.0,
-                };
-                self.show_speech_bubble(ev.agent_id, ev.line, ttl, speak_ambient, false);
+                if ev.kind == WorkerSimEventKind::StartedBrewing
+                    && !self.speech_bubbles.contains_key(&ev.agent_id)
+                {
+                    self.emit_ambient_chatter_for(&ev.agent_id, overlays_closed);
+                }
             }
         }
 
@@ -1929,14 +1935,27 @@ impl MidMngmntCore {
             b.ttl > 0.0
         });
 
-        // Periodic deadpan ambient corporate memo when idle (suppressed while inspecting terminal, Kanban, or CFO).
-        if !self.inspect_open && !self.kanban_open && !self.cfo_open {
+        // Periodic deadpan ambient corporate memo & random 1990s office chatter across the floor
+        // (suppressed while inspecting terminal, Kanban, or CFO).
+        if overlays_closed {
             self.ambient_memo_timer -= dt;
             if self.ambient_memo_timer <= 0.0 {
                 self.ambient_memo_timer = 28.0;
                 if self.memo_toast.is_none() {
                     self.nudge_counter += 1;
                     self.set_toast(dialogue::pick_ambient_memo(self.nudge_counter), 5.0);
+                }
+            }
+
+            if !self.sessions.is_empty() {
+                self.ambient_chatter_timer -= dt;
+                if self.ambient_chatter_timer <= 0.0 {
+                    if let Some(speaker_id) = self.pick_random_chatter_speaker() {
+                        self.emit_ambient_chatter_for(&speaker_id, true);
+                    } else {
+                        self.ambient_chatter_timer =
+                            self.office_chatter.next_interval_secs(4.0, 7.0);
+                    }
                 }
             }
         }
@@ -3781,6 +3800,58 @@ impl MidMngmntCore {
                 self.voice.speak_bubble(text);
             }
         }
+    }
+
+    fn emit_ambient_chatter_for(&mut self, agent_id: &str, speak_aloud: bool) {
+        let line = self.office_chatter.next_line();
+        let ttl = dialogue::chatter_bubble_ttl(line);
+        self.show_speech_bubble(agent_id, line, ttl, speak_aloud, false);
+        self.last_chatter_speaker_id = Some(agent_id.to_string());
+        self.ambient_chatter_timer = self.office_chatter.next_interval_secs(9.0, 16.0);
+    }
+
+    fn pick_random_chatter_speaker(&mut self) -> Option<String> {
+        if self.sessions.is_empty() {
+            return None;
+        }
+        let (vw, vh) = self.last_viewport_logical;
+        let is_on_screen = |agent: &AgentSession| -> bool {
+            let anchor = self.worker_sim.worker_label_anchor(agent, &self.layout);
+            self.camera.world_to_screen(anchor, vw, vh).is_some_and(|p| {
+                p.x >= 40.0 && p.x <= vw - 40.0 && p.y >= 30.0 && p.y <= vh - 60.0
+            })
+        };
+
+        // Prefer on-screen agents without an active bubble; fall back to any agent without a bubble.
+        let mut candidates: Vec<&str> = self
+            .sessions
+            .iter()
+            .filter(|s| !self.speech_bubbles.contains_key(&s.id) && is_on_screen(s))
+            .map(|s| s.id.as_str())
+            .collect();
+
+        if candidates.is_empty() {
+            candidates = self
+                .sessions
+                .iter()
+                .filter(|s| !self.speech_bubbles.contains_key(&s.id))
+                .map(|s| s.id.as_str())
+                .collect();
+        }
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Avoid the same agent talking twice in a row when other eligible agents exist.
+        if candidates.len() > 1
+            && let Some(last) = self.last_chatter_speaker_id.as_deref()
+        {
+            candidates.retain(|&id| id != last);
+        }
+
+        let idx = self.office_chatter.pick_index(candidates.len())?;
+        Some(candidates[idx].to_string())
     }
 
     pub fn toggle_tts_mute(&mut self) {
@@ -8253,6 +8324,72 @@ mod tests {
         core.show_speech_bubble(&idle_id, "Overlay silent test", 3.0, !core.kanban_open, false);
         assert!(core.speech_bubbles.contains_key(&idle_id));
         assert_eq!(core.voice.spoken_count(), count_before_overlay);
+    }
+
+    #[test]
+    fn random_office_chatter_fires_across_active_agents_without_repeating_and_pauses_in_overlays() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        core.allow_kanban_auto_dispatch = false;
+        core.office_chatter = dialogue::OfficeChatterDeck::from_seed(1999);
+        core.ambient_chatter_timer = 0.2;
+
+        // Force all agents to Working so no coffee breaks occur — chatter must still happen!
+        for s in &mut core.sessions {
+            s.state = AgentState::Working;
+        }
+        core.speech_bubbles.clear();
+
+        let mut observed_lines: Vec<String> = Vec::new();
+        let mut observed_speakers: Vec<String> = Vec::new();
+
+        // Trigger 6 consecutive ambient chatter emissions.
+        for _ in 0..6 {
+            core.speech_bubbles.clear();
+            core.ambient_chatter_timer = 0.05;
+            core.update(0.1);
+
+            assert_eq!(
+                core.speech_bubbles.len(),
+                1,
+                "expected exactly one agent to emit random office chatter"
+            );
+            let (speaker_id, bubble) = core.speech_bubbles.iter().next().unwrap();
+            assert!(
+                dialogue::OFFICE_CHATTER.contains(&bubble.text.as_str()),
+                "chatter bubble must come from OFFICE_CHATTER, got {:?}",
+                bubble.text
+            );
+            assert!(
+                bubble.ttl >= 4.5 && bubble.ttl <= 6.5,
+                "unexpected chatter bubble ttl: {}",
+                bubble.ttl
+            );
+            if let Some(prev_speaker) = observed_speakers.last() {
+                assert_ne!(
+                    prev_speaker, speaker_id,
+                    "consecutive chatter bubbles should rotate speakers when multiple agents exist"
+                );
+            }
+            observed_speakers.push(speaker_id.clone());
+            observed_lines.push(bubble.text.clone());
+        }
+
+        let unique_lines: HashSet<&str> = observed_lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique_lines.len(),
+            observed_lines.len(),
+            "consecutive office chatter lines must not repeat"
+        );
+
+        // Opening Kanban pauses ambient chatter timer so bubbles aren't wasted off-screen.
+        core.speech_bubbles.clear();
+        core.ambient_chatter_timer = 0.05;
+        core.open_kanban_board(false);
+        core.update(0.2);
+        assert!(
+            core.speech_bubbles.is_empty(),
+            "ambient office chatter should pause while full-screen Kanban overlay is open"
+        );
     }
 
     #[test]

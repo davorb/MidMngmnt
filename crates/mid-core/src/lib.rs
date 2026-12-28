@@ -21,7 +21,10 @@ pub use model::{
     AdapterStatus, AgentCounts, AgentSession, AgentSource, AgentState, HostInfo, SendOutcome,
     TerminalSnapshot, derive_hosts_from_sessions, parse_host_from_address,
 };
-pub use dialogue::{WALL_SLOGANS, assign_host_wall_slogans};
+pub use dialogue::{
+    OFFICE_CHATTER, OfficeChatterDeck, WALL_SLOGANS, assign_host_wall_slogans, chatter_bubble_ttl,
+    pick_office_chatter,
+};
 pub use office::{
     BreakRoomSpot, BreakRoomSpotKind, CfoCorridor, CfoOffice, ColliderAabb, CubicleSlot,
     FilingCabinet, FloorZone, FloorZoneKind, HostCorridor, HostPod, HostPodSpec, LightFixture,

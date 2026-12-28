@@ -284,7 +284,7 @@ impl VoiceEngine {
         true
     }
 
-    /// Speak an ambient chat bubble (e.g. coffee break chatter) through local TTS.
+    /// Speak an ambient chat bubble (e.g. random deadpan office chatter) through local TTS.
     /// Does not interrupt active speech; at most one latest ambient line is buffered so
     /// multiple concurrent bubbles never pile up a stale audio backlog.
     pub fn speak_bubble(&self, text: impl Into<String>) -> bool {
