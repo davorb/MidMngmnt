@@ -16,6 +16,9 @@ pub enum CardStatus {
     Done,
 }
 
+/// Default maximum automatic conflict-resolution bounce cycles before escalating to human attention.
+pub const MAX_CONFLICT_RESOLUTION_ROUNDS: u32 = 3;
+
 /// Optional automated pre-human review sub-stage for a card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -30,6 +33,8 @@ pub enum ReviewStage {
     ReadyForHuman,
     /// Automated pre-human reviewer found issues and bounced work back (or escalated after max rounds).
     AutoRejected,
+    /// Returned to the primary agent to merge `base_branch` and resolve git merge conflicts.
+    ResolvingConflicts,
 }
 
 impl ReviewStage {
@@ -40,6 +45,7 @@ impl ReviewStage {
             ReviewStage::AutoReviewing => "AUTO_REVIEWING",
             ReviewStage::ReadyForHuman => "READY_FOR_HUMAN",
             ReviewStage::AutoRejected => "AUTO_REJECTED",
+            ReviewStage::ResolvingConflicts => "RESOLVING_CONFLICTS",
         }
     }
 
@@ -50,6 +56,7 @@ impl ReviewStage {
             ReviewStage::AutoReviewing => "QA REVIEWING",
             ReviewStage::ReadyForHuman => "READY FOR HUMAN",
             ReviewStage::AutoRejected => "QA BOUNCED",
+            ReviewStage::ResolvingConflicts => "RESOLVING CONFLICTS",
         }
     }
 
@@ -77,6 +84,7 @@ impl FromStr for ReviewStage {
             "AUTO_REVIEWING" | "AUTO-REVIEWING" => Ok(ReviewStage::AutoReviewing),
             "READY_FOR_HUMAN" | "READY-FOR-HUMAN" => Ok(ReviewStage::ReadyForHuman),
             "AUTO_REJECTED" | "AUTO-REJECTED" => Ok(ReviewStage::AutoRejected),
+            "RESOLVING_CONFLICTS" | "RESOLVING-CONFLICTS" => Ok(ReviewStage::ResolvingConflicts),
             other => Err(KanbanError::Validation(format!(
                 "Invalid review stage '{other}'"
             ))),
@@ -600,6 +608,19 @@ pub struct Card {
     /// Optional per-card verification command overrides (layered over board/repo config).
     #[serde(default)]
     pub verification_commands: Option<Vec<VerificationCommand>>,
+    /// Human actor (`human:<name>`) who approved this card while it had merge conflicts,
+    /// queuing automatic merge completion to `DONE` once conflicts are resolved and verified.
+    #[serde(default)]
+    pub pending_approval_actor: Option<String>,
+    /// Optional approval note persisted alongside `pending_approval_actor`.
+    #[serde(default)]
+    pub pending_approval_note: Option<String>,
+    /// Epoch seconds when the deferred human approval was recorded.
+    #[serde(default)]
+    pub pending_approval_at: Option<i64>,
+    /// Number of conflict-resolution bounce cycles executed on this card.
+    #[serde(default)]
+    pub conflict_resolution_rounds: u32,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -616,6 +637,14 @@ impl Card {
     /// Seconds remaining on the current lease relative to `now_epoch`, if any.
     pub fn lease_remaining_secs(&self, now_epoch: i64) -> Option<i64> {
         self.lease_expires_at.map(|exp| exp - now_epoch)
+    }
+
+    /// Returns `true` when a human operator has already approved this card and queued
+    /// automatic merge completion once merge conflicts are resolved and verified.
+    pub fn has_pending_approval(&self) -> bool {
+        self.pending_approval_actor
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
     }
 }
 
@@ -807,6 +836,14 @@ pub enum KanbanError {
     #[error("git worktree error: {0}")]
     Worktree(String),
 
+    #[error("merge conflict merging '{branch_name}' into '{base_branch}'{}: {detail}", format_conflict_files_suffix(files))]
+    MergeConflict {
+        branch_name: String,
+        base_branch: String,
+        files: Vec<String>,
+        detail: String,
+    },
+
     #[error("harness/session error: {0}")]
     Harness(String),
 
@@ -818,4 +855,12 @@ pub enum KanbanError {
 
     #[error("{0}")]
     Other(String),
+}
+
+fn format_conflict_files_suffix(files: &[String]) -> String {
+    if files.is_empty() {
+        String::new()
+    } else {
+        format!(" (files: {})", files.join(", "))
+    }
 }

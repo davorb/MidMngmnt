@@ -29,8 +29,8 @@ pub use harness::{
 pub use model::{
     ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, CardTelemetry, DEFAULT_MAX_RUNTIME_SECS,
     GuardrailKind, GuardrailOverrides, GuardrailPolicy, GuardrailTrip, KanbanError, KanbanSummary,
-    NewCardRequest, PragmaStatus, ResourceProfile, ReviewStage, SweepOutcome, TelemetryState,
-    UpdateCardRequest, format_guardrail_duration,
+    MAX_CONFLICT_RESOLUTION_ROUNDS, NewCardRequest, PragmaStatus, ResourceProfile, ReviewStage,
+    SweepOutcome, TelemetryState, UpdateCardRequest, format_guardrail_duration,
 };
 pub use resources::{
     GateDecision, ResourceProbe, ResourceSnapshot, StaticResourceProbe, SystemResourceProbe,
@@ -45,6 +45,7 @@ pub use verify::{
     DEFAULT_MAX_PRE_REVIEW_ROUNDS, DEFAULT_PRE_REVIEW_ROLE, DEFAULT_VERIFY_TIMEOUT_SECS,
     MAX_VERIFY_OUTPUT_BYTES, PreReviewConfig, REPO_FACTORY_CONFIG_FILE, RepoVerificationOverride,
     VerificationCommand, VerificationConfig, VerificationReport, VerificationStepResult,
-    check_clean_worktree_step, resolve_verification_config, run_verification,
+    check_clean_worktree_step, check_merge_conflicts_step, resolve_verification_config,
+    run_verification,
 };
 pub use worktree::{MergeResult, WorktreeInfo, WorktreeManager};

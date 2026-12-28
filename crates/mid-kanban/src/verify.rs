@@ -1,4 +1,6 @@
 use crate::model::Card;
+use crate::review::MergeReadiness;
+use crate::worktree::WorktreeManager;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -351,9 +353,83 @@ pub fn check_clean_worktree_step(workdir: &Path) -> Option<VerificationStepResul
     }
 }
 
+/// Dry-run check that the card's dedicated branch merges cleanly into `card.base_branch` without
+/// conflicts. Returns `None` when the card has no dedicated branch (e.g. `use_worktree = false`),
+/// when working directly on `base_branch`, when not inside a git worktree, or when
+/// `git merge-tree` is unavailable.
+pub fn check_merge_conflicts_step(card: &Card, workdir: &Path) -> Option<VerificationStepResult> {
+    if !is_git_worktree(workdir) {
+        return None;
+    }
+
+    let base_branch = {
+        let b = card.base_branch.trim();
+        if b.is_empty() { "main" } else { b }
+    };
+
+    let branch_name = card
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if branch_name == base_branch {
+        return None;
+    }
+
+    let base_ref = WorktreeManager::resolve_base_ref(workdir, base_branch)?;
+    let started = Instant::now();
+    let readiness = WorktreeManager::check_merge_readiness(workdir, &base_ref, "HEAD", &[]);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let cmd_label = format!("git merge-tree --write-tree --name-only {base_ref} HEAD");
+
+    match readiness {
+        MergeReadiness::FastForward | MergeReadiness::CleanMerge | MergeReadiness::AlreadyMerged => {
+            Some(VerificationStepResult {
+                name: "merge-readiness".to_string(),
+                command: cmd_label,
+                passed: true,
+                exit_code: Some(0),
+                timed_out: false,
+                duration_ms,
+                stdout: readiness.short_label().to_string(),
+                stderr: String::new(),
+            })
+        }
+        MergeReadiness::Conflict { files, detail } => {
+            let file_list = if files.is_empty() {
+                format!("  ({detail})")
+            } else {
+                files
+                    .iter()
+                    .map(|f| format!("  - {f}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let stderr = format!(
+                "Merge conflict detected between '{branch_name}' and '{base_branch}':\n{file_list}\n\
+                 Run `git merge {base_branch}` in this worktree ({}), resolve all conflicts (preserving both '{base_branch}' and your changes), \
+                 re-run build/test checks, commit the merge resolution, and re-run `mid-factory board review`.",
+                workdir.display()
+            );
+            Some(VerificationStepResult {
+                name: "merge-readiness".to_string(),
+                command: cmd_label,
+                passed: false,
+                exit_code: Some(1),
+                timed_out: false,
+                duration_ms,
+                stdout: files.join("\n"),
+                stderr: truncate_tail(&stderr, MAX_VERIFY_OUTPUT_BYTES),
+            })
+        }
+        MergeReadiness::DirtyWorktree { .. } | MergeReadiness::Unknown { .. } => None,
+    }
+}
+
 /// Execute the full automated verification gate for `card` in `workdir`.
-/// Runs clean-worktree check first (if enabled and inside a git repo), followed sequentially
-/// by every configured shell verification command (fail-fast on first failing step).
+/// Runs clean-worktree check first (if enabled and inside a git repo), followed by a non-mutating
+/// merge-conflict check against `base_branch`, then every configured shell verification command
+/// sequentially (fail-fast on first failing step).
 pub fn run_verification(
     card: &Card,
     workdir: &Path,
@@ -389,6 +465,20 @@ pub fn run_verification(
     {
         let ok = clean_step.passed;
         steps.push(clean_step);
+        if !ok {
+            return VerificationReport {
+                passed: false,
+                workdir: workdir.to_string_lossy().to_string(),
+                head_commit,
+                checked_at,
+                steps,
+            };
+        }
+    }
+
+    if let Some(merge_step) = check_merge_conflicts_step(card, workdir) {
+        let ok = merge_step.passed;
+        steps.push(merge_step);
         if !ok {
             return VerificationReport {
                 passed: false,

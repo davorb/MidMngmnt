@@ -607,7 +607,7 @@ impl BoardService {
             );
         }
 
-        if vcfg.pre_review.enabled {
+        if vcfg.pre_review.enabled && !card.has_pending_approval() {
             self.store.queue_pre_review(
                 card_id,
                 actor,
@@ -861,6 +861,55 @@ impl BoardService {
             self.config.lease_secs,
             now_epoch_secs(),
         )
+    }
+
+    /// **Mandatory human-only** transition `IN_REVIEW -> IN_PROGRESS` to send a card back to its
+    /// agent to merge `base_branch` and resolve git merge conflicts (optionally queuing automatic
+    /// merge completion to `DONE` when triggered by human approval).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_conflict_resolution(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        auto_merge: bool,
+        approval_note: Option<&str>,
+        conflicting_files: &[String],
+        conflict_detail: &str,
+        new_owner: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store.start_conflict_resolution(
+            card_id,
+            actor,
+            auto_merge,
+            approval_note,
+            conflicting_files,
+            conflict_detail,
+            new_owner,
+            self.config.lease_secs,
+            now_epoch_secs(),
+        )
+    }
+
+    /// **Mandatory human-only** cancellation of a queued auto-merge (`pending_approval_*`).
+    pub fn cancel_pending_approval(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .cancel_pending_approval(card_id, actor, note, now_epoch_secs())
+    }
+
+    /// Clear pending auto-merge and flag human attention when automatic merge completion fails.
+    pub fn clear_pending_approval_and_flag_attention(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .clear_pending_approval_and_flag_attention(card_id, actor, reason, now_epoch_secs())
     }
 
     pub fn clear_attention_and_requeue(

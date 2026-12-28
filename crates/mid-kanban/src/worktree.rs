@@ -1,7 +1,12 @@
 use crate::model::KanbanError;
+use crate::review::MergeReadiness;
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Result of preparing a card's git worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,12 +157,112 @@ impl WorktreeManager {
         Ok(true)
     }
 
+    /// Resolve `base_branch` to a valid git ref (`<base>`, `origin/<base>`, or exact ref).
+    pub fn resolve_base_ref(dir: &Path, base_branch: &str) -> Option<String> {
+        let base = base_branch.trim();
+        if base.is_empty() {
+            return None;
+        }
+        if git_ref_exists(dir, &format!("refs/heads/{base}")) {
+            return Some(base.to_string());
+        }
+        if git_ref_exists(dir, &format!("refs/remotes/origin/{base}")) {
+            return Some(format!("origin/{base}"));
+        }
+        if git_ref_exists(dir, base) {
+            return Some(base.to_string());
+        }
+        None
+    }
+
+    /// Non-mutating dry-run check of whether `target_ref` can merge cleanly into `base_ref`
+    /// using `git merge-tree --write-tree --name-only` (never touches working tree or index).
+    pub fn check_merge_readiness(
+        dir: &Path,
+        base_ref: &str,
+        target_ref: &str,
+        dirty_files: &[String],
+    ) -> MergeReadiness {
+        if !dirty_files.is_empty() {
+            return MergeReadiness::DirtyWorktree {
+                files: dirty_files.to_vec(),
+            };
+        }
+
+        if target_ref == base_ref
+            || git_status_ok(dir, &["merge-base", "--is-ancestor", target_ref, base_ref])
+        {
+            return MergeReadiness::AlreadyMerged;
+        }
+
+        if git_status_ok(dir, &["merge-base", "--is-ancestor", base_ref, target_ref]) {
+            return MergeReadiness::FastForward;
+        }
+
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                base_ref,
+                target_ref,
+            ])
+            .output();
+
+        match output {
+            Ok(out) if out.status.success() => MergeReadiness::CleanMerge,
+            Ok(out) if out.status.code() == Some(1) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut conflict_files = Vec::new();
+                let mut detail_lines = Vec::new();
+                let mut lines = stdout.lines();
+                // First line is the tree OID; subsequent non-empty lines before blank line are conflicted paths.
+                let _tree_oid = lines.next();
+                let mut in_files = true;
+                for line in lines {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        in_files = false;
+                        continue;
+                    }
+                    if in_files {
+                        conflict_files.push(trimmed.to_string());
+                    } else {
+                        detail_lines.push(trimmed.to_string());
+                    }
+                }
+                let detail = if detail_lines.is_empty() {
+                    format!(
+                        "Conflicting merge between '{}' and '{}'",
+                        target_ref, base_ref
+                    )
+                } else {
+                    detail_lines.join("; ")
+                };
+                MergeReadiness::Conflict {
+                    files: conflict_files,
+                    detail,
+                }
+            }
+            Ok(out) => MergeReadiness::Unknown {
+                reason: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            },
+            Err(e) => MergeReadiness::Unknown {
+                reason: format!("git merge-tree unavailable: {e}"),
+            },
+        }
+    }
+
     /// Merge `branch_name` into `base_branch` in `repo_path` as part of moving a card to `DONE`.
     ///
-    /// Fails cleanly without leaving partial merge state if:
+    /// Serializes concurrent merges against the same repository via an exclusive lock file in
+    /// the repo's common `.git` directory. Fails cleanly without leaving partial merge state if:
     /// - the card's worktree has uncommitted changes,
     /// - the repository has uncommitted changes when a checkout/merge is needed, or
-    /// - the merge conflicts (aborts the merge and restores the prior branch).
+    /// - the merge conflicts (aborts the merge, restores the prior branch, and returns
+    ///   `KanbanError::MergeConflict` with the conflicting file paths).
     pub fn merge_into_base(
         repo_path: &Path,
         worktree_path: Option<&Path>,
@@ -170,6 +275,8 @@ impl WorktreeManager {
                 repo_path.display()
             )));
         }
+
+        let _merge_lock = RepoMergeLock::acquire(repo_path)?;
 
         let branch = branch_name.trim();
         let base = {
@@ -239,10 +346,9 @@ impl WorktreeManager {
             }
 
             if let Err(e) = run_git_with_identity(repo_path, &["merge", "--no-edit", branch]) {
+                let conflict_files = read_unmerged_files(repo_path);
                 let _ = run_git(repo_path, &["merge", "--abort"]);
-                return Err(KanbanError::Worktree(format!(
-                    "failed to merge '{branch}' into '{base}': {e}"
-                )));
+                return Err(classify_merge_failure(branch, base, conflict_files, e));
             }
 
             let target_commit = run_git(repo_path, &["rev-parse", &base_ref])?;
@@ -286,11 +392,10 @@ impl WorktreeManager {
         };
         run_git(repo_path, &["checkout", base])?;
         if let Err(e) = run_git_with_identity(repo_path, &["merge", "--no-edit", branch]) {
+            let conflict_files = read_unmerged_files(repo_path);
             let _ = run_git(repo_path, &["merge", "--abort"]);
             let _ = run_git(repo_path, &["checkout", &prev_ref]);
-            return Err(KanbanError::Worktree(format!(
-                "failed to merge '{branch}' into '{base}': {e}"
-            )));
+            return Err(classify_merge_failure(branch, base, conflict_files, e));
         }
         let target_commit = run_git(repo_path, &["rev-parse", &base_ref])?;
         let _ = run_git(repo_path, &["checkout", &prev_ref]);
@@ -305,11 +410,121 @@ impl WorktreeManager {
     }
 }
 
+struct RepoMergeLock {
+    path: Option<PathBuf>,
+}
+
+impl RepoMergeLock {
+    fn acquire(repo_path: &Path) -> Result<Self, KanbanError> {
+        let Ok(common_raw) = run_git(repo_path, &["rev-parse", "--git-common-dir"]) else {
+            return Ok(Self { path: None });
+        };
+        let common_dir = {
+            let p = PathBuf::from(common_raw.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                repo_path.join(p)
+            }
+        };
+        if !common_dir.exists() {
+            return Ok(Self { path: None });
+        }
+
+        let lock_path = common_dir.join("mid-factory-merge.lock");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let stale_after = Duration::from_secs(60);
+
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "pid={}", std::process::id());
+                    return Ok(Self {
+                        path: Some(lock_path),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = std::fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age > stale_after)
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(KanbanError::Worktree(format!(
+                            "timed out waiting for repository merge lock at {}",
+                            lock_path.display()
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => return Ok(Self { path: None }),
+            }
+        }
+    }
+}
+
+impl Drop for RepoMergeLock {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn read_unmerged_files(repo_path: &Path) -> Vec<String> {
+    run_git(repo_path, &["diff", "--name-only", "--diff-filter=U"])
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn classify_merge_failure(
+    branch: &str,
+    base: &str,
+    conflict_files: Vec<String>,
+    err: KanbanError,
+) -> KanbanError {
+    let detail = err.to_string();
+    let is_conflict = !conflict_files.is_empty()
+        || detail.contains("CONFLICT")
+        || detail.contains("Automatic merge failed")
+        || detail.contains("fix conflicts and then commit");
+    if is_conflict {
+        KanbanError::MergeConflict {
+            branch_name: branch.to_string(),
+            base_branch: base.to_string(),
+            files: conflict_files,
+            detail,
+        }
+    } else {
+        KanbanError::Worktree(format!("failed to merge '{branch}' into '{base}': {detail}"))
+    }
+}
+
+fn git_ref_exists(repo_path: &Path, reference: &str) -> bool {
+    git_status_ok(repo_path, &["rev-parse", "--verify", "--quiet", reference])
+}
+
 fn git_status_ok(repo_path: &Path, args: &[&str]) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(repo_path)
         .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
