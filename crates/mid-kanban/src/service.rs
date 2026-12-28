@@ -194,6 +194,9 @@ impl BoardService {
     }
 
     /// **Mandatory human-only** approval (`IN_REVIEW -> DONE`).
+    /// When the card ran on a dedicated branch (`branch_name`), merges that branch into
+    /// `card.base_branch` before marking the card `DONE`. Fails without transitioning if the
+    /// worktree has uncommitted changes or the merge into `base_branch` fails.
     /// Leaves git worktree intact unless `config.auto_cleanup_worktree_on_done` is `true`.
     pub fn approve(
         &self,
@@ -201,7 +204,55 @@ impl BoardService {
         actor: &ActorKind,
         note: Option<&str>,
     ) -> Result<Card, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "approve".into(),
+            });
+        }
+
+        let current = self.store.get_card(card_id)?;
+        if current.status != CardStatus::InReview {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card_id.to_string(),
+                from: current.status,
+                to: CardStatus::Done,
+                reason: "only IN_REVIEW cards can be approved to DONE".into(),
+            });
+        }
+
+        let merge_result = if let Some(branch) = current
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(WorktreeManager::merge_into_base(
+                Path::new(&current.repo_path),
+                current.worktree_path.as_deref().map(Path::new),
+                branch,
+                &current.base_branch,
+            )?)
+        } else {
+            None
+        };
+
         let mut card = self.store.approve(card_id, actor, note, now_epoch_secs())?;
+        if let Some(mr) = merge_result {
+            let _ = self.store.append_event(
+                card_id,
+                actor,
+                "branch_merged",
+                &serde_json::json!({
+                    "branch_name": mr.branch_name,
+                    "base_branch": mr.base_branch,
+                    "target_commit": mr.target_commit,
+                    "already_merged": mr.already_merged,
+                    "fast_forward": mr.fast_forward,
+                }),
+                now_epoch_secs(),
+            );
+        }
         if self.config.auto_cleanup_worktree_on_done && card.worktree_path.is_some() {
             let _ = self.cleanup_worktree(card_id, actor)?;
             card = self.store.get_card(card_id)?;

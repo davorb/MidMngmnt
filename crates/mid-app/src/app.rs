@@ -1354,8 +1354,13 @@ impl MidMngmntCore {
         match svc.approve(card_id, &actor, note) {
             Ok(card) => {
                 self.refresh_kanban_now();
+                let merge_suffix = if card.branch_name.is_some() {
+                    format!(" & MERGED -> {}", card.base_branch)
+                } else {
+                    String::new()
+                };
                 self.kanban_status_feedback(
-                    format!("APPROVED {} -> DONE (by {})", card.id, actor),
+                    format!("APPROVED {} -> DONE{merge_suffix} (by {actor})", card.id),
                     false,
                 );
             }

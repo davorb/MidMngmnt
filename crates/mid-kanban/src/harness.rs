@@ -348,9 +348,10 @@ pub fn render_card_prompt(
         card.host_id, card.id, owner
     ));
     out.push_str("```\n\n");
-    out.push_str(
-        "**IMPORTANT:** Only a human operator may approve `IN_REVIEW -> DONE`. Do not attempt to approve your own card.\n",
-    );
+    out.push_str(&format!(
+        "**IMPORTANT:** Commit all changes on `{branch_line}` before submitting for review — approving `IN_REVIEW -> DONE` automatically merges `{branch_line}` into `{}`. Only a human operator may approve `IN_REVIEW -> DONE`; do not attempt to approve your own card.\n",
+        card.base_branch
+    ));
 
     out
 }

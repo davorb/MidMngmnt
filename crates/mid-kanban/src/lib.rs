@@ -28,4 +28,4 @@ pub use resources::{
     evaluate_resource_gate,
 };
 pub use service::BoardService;
-pub use worktree::{WorktreeInfo, WorktreeManager};
+pub use worktree::{MergeResult, WorktreeInfo, WorktreeManager};

@@ -11,6 +11,16 @@ pub struct WorktreeInfo {
     pub reused: bool,
 }
 
+/// Result of merging a card's branch into its target `base_branch` on approval (`DONE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeResult {
+    pub branch_name: String,
+    pub base_branch: String,
+    pub target_commit: String,
+    pub already_merged: bool,
+    pub fast_forward: bool,
+}
+
 /// Manages per-card isolated git worktrees (`factory/<card_id>`).
 #[derive(Debug, Clone, Default)]
 pub struct WorktreeManager;
@@ -103,6 +113,168 @@ impl WorktreeManager {
         let _ = run_git(repo_path, &["worktree", "prune"]);
         Ok(true)
     }
+
+    /// Merge `branch_name` into `base_branch` in `repo_path` as part of moving a card to `DONE`.
+    ///
+    /// Fails cleanly without leaving partial merge state if:
+    /// - the card's worktree has uncommitted changes,
+    /// - the repository has uncommitted changes when a checkout/merge is needed, or
+    /// - the merge conflicts (aborts the merge and restores the prior branch).
+    pub fn merge_into_base(
+        repo_path: &Path,
+        worktree_path: Option<&Path>,
+        branch_name: &str,
+        base_branch: &str,
+    ) -> Result<MergeResult, KanbanError> {
+        if !repo_path.exists() {
+            return Err(KanbanError::Worktree(format!(
+                "repository path does not exist: {}",
+                repo_path.display()
+            )));
+        }
+
+        let branch = branch_name.trim();
+        let base = {
+            let b = base_branch.trim();
+            if b.is_empty() { "main" } else { b }
+        };
+
+        let branch_ref = format!("refs/heads/{branch}");
+        let base_ref = format!("refs/heads/{base}");
+
+        if !git_status_ok(repo_path, &["show-ref", "--verify", "--quiet", &branch_ref]) {
+            return Err(KanbanError::Worktree(format!(
+                "card branch '{branch}' does not exist in {}",
+                repo_path.display()
+            )));
+        }
+        if !git_status_ok(repo_path, &["show-ref", "--verify", "--quiet", &base_ref]) {
+            return Err(KanbanError::Worktree(format!(
+                "base branch '{base}' does not exist in {}",
+                repo_path.display()
+            )));
+        }
+
+        if let Some(wt) = worktree_path
+            && wt.exists()
+        {
+            let wt_status = run_git(wt, &["status", "--porcelain"])?;
+            if !wt_status.is_empty() {
+                return Err(KanbanError::Worktree(format!(
+                    "worktree {} has uncommitted changes; commit or discard them before moving card to DONE",
+                    wt.display()
+                )));
+            }
+        }
+
+        if branch == base
+            || git_status_ok(
+                repo_path,
+                &["merge-base", "--is-ancestor", &branch_ref, &base_ref],
+            )
+        {
+            let target_commit = run_git(repo_path, &["rev-parse", &base_ref])?;
+            return Ok(MergeResult {
+                branch_name: branch.to_string(),
+                base_branch: base.to_string(),
+                target_commit,
+                already_merged: true,
+                fast_forward: false,
+            });
+        }
+
+        let is_ff = git_status_ok(
+            repo_path,
+            &["merge-base", "--is-ancestor", &base_ref, &branch_ref],
+        );
+        let current_branch = run_git(repo_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .filter(|s| !s.is_empty());
+
+        if current_branch.as_deref() == Some(base) {
+            let repo_status = run_git(repo_path, &["status", "--porcelain"])?;
+            if !repo_status.is_empty() {
+                return Err(KanbanError::Worktree(format!(
+                    "repository {} has uncommitted changes on '{base}'; commit or stash them before approving",
+                    repo_path.display()
+                )));
+            }
+
+            if let Err(e) = run_git(repo_path, &["merge", "--no-edit", branch]) {
+                let _ = run_git(repo_path, &["merge", "--abort"]);
+                return Err(KanbanError::Worktree(format!(
+                    "failed to merge '{branch}' into '{base}': {e}"
+                )));
+            }
+
+            let target_commit = run_git(repo_path, &["rev-parse", &base_ref])?;
+            return Ok(MergeResult {
+                branch_name: branch.to_string(),
+                base_branch: base.to_string(),
+                target_commit,
+                already_merged: false,
+                fast_forward: is_ff,
+            });
+        }
+
+        // Fast-forward base branch ref directly when not checked out in repo_path.
+        if is_ff {
+            let refspec = format!("{branch_ref}:{base_ref}");
+            if run_git(repo_path, &["fetch", ".", &refspec]).is_ok() {
+                let target_commit = run_git(repo_path, &["rev-parse", &base_ref])?;
+                return Ok(MergeResult {
+                    branch_name: branch.to_string(),
+                    base_branch: base.to_string(),
+                    target_commit,
+                    already_merged: false,
+                    fast_forward: true,
+                });
+            }
+        }
+
+        // Non-FF merge while repo_path is on another branch: require clean tree, switch, merge, restore.
+        let repo_status = run_git(repo_path, &["status", "--porcelain"])?;
+        if !repo_status.is_empty() {
+            return Err(KanbanError::Worktree(format!(
+                "repository {} is on '{}' with uncommitted changes; cannot switch to '{base}' to merge '{branch}'",
+                repo_path.display(),
+                current_branch.as_deref().unwrap_or("detached HEAD")
+            )));
+        }
+
+        let prev_ref = match current_branch {
+            Some(b) => b,
+            None => run_git(repo_path, &["rev-parse", "HEAD"])?,
+        };
+        run_git(repo_path, &["checkout", base])?;
+        if let Err(e) = run_git(repo_path, &["merge", "--no-edit", branch]) {
+            let _ = run_git(repo_path, &["merge", "--abort"]);
+            let _ = run_git(repo_path, &["checkout", &prev_ref]);
+            return Err(KanbanError::Worktree(format!(
+                "failed to merge '{branch}' into '{base}': {e}"
+            )));
+        }
+        let target_commit = run_git(repo_path, &["rev-parse", &base_ref])?;
+        let _ = run_git(repo_path, &["checkout", &prev_ref]);
+
+        Ok(MergeResult {
+            branch_name: branch.to_string(),
+            base_branch: base.to_string(),
+            target_commit,
+            already_merged: false,
+            fast_forward: is_ff,
+        })
+    }
+}
+
+fn git_status_ok(repo_path: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn run_git(repo_path: &Path, args: &[&str]) -> Result<String, KanbanError> {

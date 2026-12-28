@@ -1150,3 +1150,131 @@ fn reject_and_resume_records_failure_and_frees_wip_on_launch_error() {
         .unwrap();
     assert!(svc.claim_card(&card2.id, "w3", &ActorKind::agent("w3")).is_ok());
 }
+
+fn run_git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} in {} failed: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn approve_merges_card_branch_into_base_branch_and_guards_dirty_and_conflicts() {
+    let tmp = TempDir::new("approve-merge");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+
+    // 1. Fast-forward merge into main on approve -> DONE.
+    let c1 = svc
+        .create_card(
+            NewCardRequest::new("Feature FF", "Add feature_a.txt", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&c1.id, "w1", &ActorKind::agent("w1")).unwrap();
+    let wt1 = svc.prepare_workdir(&c1.id, &ActorKind::agent("w1")).unwrap();
+
+    // Uncommitted change in worktree blocks approval and leaves card in IN_REVIEW.
+    std::fs::write(wt1.join("feature_a.txt"), "hello from card 1\n").unwrap();
+    svc.submit_review(&c1.id, &ActorKind::agent("w1"), "Added feature_a", None)
+        .unwrap();
+    let dirty_err = svc
+        .approve(&c1.id, &ActorKind::human("davor"), None)
+        .unwrap_err();
+    assert!(matches!(dirty_err, KanbanError::Worktree(_)));
+    assert_eq!(svc.get_card(&c1.id).unwrap().status, CardStatus::InReview);
+    assert!(!repo.join("feature_a.txt").exists());
+
+    // Commit in worktree, then approve -> fast-forwards main and marks DONE.
+    run_git_ok(&wt1, &["add", "feature_a.txt"]);
+    run_git_ok(&wt1, &["commit", "-m", "Add feature_a.txt"]);
+    let done1 = svc
+        .approve(&c1.id, &ActorKind::human("davor"), Some("LGTM"))
+        .unwrap();
+    assert_eq!(done1.status, CardStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("feature_a.txt")).unwrap(),
+        "hello from card 1\n"
+    );
+    let evs1 = svc.list_card_events(&c1.id).unwrap();
+    assert!(evs1.iter().any(|e| e.event_type == "branch_merged"));
+
+    // 2. Non-FF merge when main has advanced with a non-conflicting commit.
+    let c2 = svc
+        .create_card(
+            NewCardRequest::new("Feature Non-FF", "Add feature_b.txt", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&c2.id, "w2", &ActorKind::agent("w2")).unwrap();
+    let wt2 = svc.prepare_workdir(&c2.id, &ActorKind::agent("w2")).unwrap();
+
+    std::fs::write(wt2.join("feature_b.txt"), "hello from card 2\n").unwrap();
+    run_git_ok(&wt2, &["add", "feature_b.txt"]);
+    run_git_ok(&wt2, &["commit", "-m", "Add feature_b.txt"]);
+
+    // Advance main independently with another file.
+    std::fs::write(repo.join("main_change.txt"), "from main\n").unwrap();
+    run_git_ok(&repo, &["add", "main_change.txt"]);
+    run_git_ok(&repo, &["commit", "-m", "Independent main commit"]);
+
+    svc.submit_review(&c2.id, &ActorKind::agent("w2"), "Added feature_b", None)
+        .unwrap();
+    let done2 = svc
+        .approve(&c2.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(done2.status, CardStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("feature_b.txt")).unwrap(),
+        "hello from card 2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("main_change.txt")).unwrap(),
+        "from main\n"
+    );
+
+    // 3. Merge conflict keeps card in IN_REVIEW and aborts merge cleanly on main.
+    let c3 = svc
+        .create_card(
+            NewCardRequest::new("Conflicting Card", "Edit README.md", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&c3.id, "w3", &ActorKind::agent("w3")).unwrap();
+    let wt3 = svc.prepare_workdir(&c3.id, &ActorKind::agent("w3")).unwrap();
+
+    std::fs::write(wt3.join("README.md"), "# Branch version\n").unwrap();
+    run_git_ok(&wt3, &["add", "README.md"]);
+    run_git_ok(&wt3, &["commit", "-m", "Branch README edit"]);
+
+    std::fs::write(repo.join("README.md"), "# Main version\n").unwrap();
+    run_git_ok(&repo, &["add", "README.md"]);
+    run_git_ok(&repo, &["commit", "-m", "Main README edit"]);
+
+    svc.submit_review(&c3.id, &ActorKind::agent("w3"), "Updated README", None)
+        .unwrap();
+    let conflict_err = svc
+        .approve(&c3.id, &ActorKind::human("davor"), None)
+        .unwrap_err();
+    assert!(matches!(conflict_err, KanbanError::Worktree(_)));
+    assert_eq!(svc.get_card(&c3.id).unwrap().status, CardStatus::InReview);
+    assert!(
+        run_git_ok(&repo, &["status", "--porcelain"]).is_empty(),
+        "repo must remain clean after aborted merge conflict"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# Main version\n"
+    );
+}

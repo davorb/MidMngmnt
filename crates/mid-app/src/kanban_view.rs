@@ -833,7 +833,12 @@ fn draw_card_inspector(
                                         .hint_text("e.g. LGTM, tests verified"),
                                 );
                                 ui.add_space(4.0);
-                                if action_btn(ui, "[APPROVE -> DONE]", COL_DONE) {
+                                let approve_label = if card.branch_name.is_some() {
+                                    format!("[APPROVE & MERGE -> {}]", card.base_branch)
+                                } else {
+                                    "[APPROVE -> DONE]".to_string()
+                                };
+                                if action_btn(ui, &approve_label, COL_DONE) {
                                     let note = ui_state.approve_note.trim();
                                     actions.push(HudAction::KanbanApproveCard {
                                         card_id: card.id.clone(),
@@ -907,7 +912,7 @@ fn draw_card_inspector(
                     } else {
                         for ev in card_events.iter().rev() {
                             let ev_col = match ev.event_type.as_str() {
-                                "approved" | "worktree_cleaned" => COL_DONE,
+                                "approved" | "branch_merged" | "worktree_cleaned" => COL_DONE,
                                 "rejected"
                                 | "failed"
                                 | "execution_failed"
