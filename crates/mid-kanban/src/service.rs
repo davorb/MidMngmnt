@@ -366,6 +366,20 @@ impl BoardService {
             .reorder_card(card_id, target_index, actor, now_epoch_secs())
     }
 
+    /// Permanently delete a card currently in `TODO` (human-only).
+    /// Also removes any leftover git worktree directory attached to the card (best-effort)
+    /// once the database row has been atomically removed.
+    pub fn delete_card(&self, card_id: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
+        let deleted = self.store.delete_card(card_id, actor)?;
+        if let Some(wt_path) = deleted.worktree_path.as_deref() {
+            let wt = Path::new(wt_path);
+            if wt.exists() {
+                let _ = WorktreeManager::remove_worktree(Path::new(&deleted.repo_path), wt);
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Atomically claim the next eligible `TODO` card under WIP and live resource gating.
     pub fn claim_next(&self, owner: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
         let snap = self.probe.sample();

@@ -950,6 +950,7 @@ impl MidMngmntCore {
         self.kanban_ui.create_modal_open = false;
         self.kanban_ui.guardrails_modal_open = false;
         self.kanban_ui.gate_config_modal_open = false;
+        self.kanban_ui.confirm_delete_card_id = None;
         self.kanban_ui.review_surface_open = false;
         self.kanban_ui.wip_edit_active = false;
         self.kanban_ui.wip_edit_just_opened = false;
@@ -1798,6 +1799,9 @@ impl MidMngmntCore {
                 } => {
                     self.kanban_reorder_card(&card_id, target_index);
                 }
+                HudAction::KanbanDeleteCard(card_id) => {
+                    self.kanban_delete_card(&card_id);
+                }
                 HudAction::KanbanClaimCard(card_id) => {
                     self.kanban_claim_card(&card_id);
                 }
@@ -1987,6 +1991,37 @@ impl MidMngmntCore {
             }
             Err(e) => {
                 self.kanban_status_feedback(format!("Reorder failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_delete_card(&mut self, card_id: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        self.kanban_ui.confirm_delete_card_id = None;
+        match svc.delete_card(card_id, &actor) {
+            Ok(deleted) => {
+                if self.kanban_ui.selected_card_id.as_deref() == Some(card_id) {
+                    self.kanban_ui.selected_card_id = None;
+                    self.kanban_selected_events.clear();
+                    self.kanban_review_preview = None;
+                    self.kanban_ui.review_surface_open = false;
+                    self.kanban_ui.review_selected_commit = None;
+                    self.kanban_ui.review_selected_file = None;
+                    self.kanban_ui.review_expanded_verify_step = None;
+                }
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!("DELETED CARD {} \"{}\"", deleted.id, deleted.title),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("Delete failed: {e}"), true);
             }
         }
     }
@@ -3614,8 +3649,12 @@ impl MidMngmntCore {
             if code == KeyCode::Escape {
                 if self.kanban_ui.active_drag.is_some() {
                     self.kanban_ui.active_drag = None;
+                } else if self.kanban_ui.confirm_delete_card_id.is_some() {
+                    self.kanban_ui.confirm_delete_card_id = None;
                 } else if self.kanban_ui.create_modal_open {
                     self.kanban_ui.create_modal_open = false;
+                } else if self.kanban_ui.guardrails_modal_open {
+                    self.kanban_ui.guardrails_modal_open = false;
                 } else if self.kanban_ui.gate_config_modal_open {
                     self.kanban_ui.gate_config_modal_open = false;
                 } else if self.kanban_ui.wip_edit_active {
@@ -3624,6 +3663,25 @@ impl MidMngmntCore {
                     self.kanban_ui.review_surface_open = false;
                 } else {
                     self.close_kanban_board();
+                }
+            } else if !self.egui_ctx.egui_wants_keyboard_input()
+                && !self.kanban_ui.create_modal_open
+                && !self.kanban_ui.guardrails_modal_open
+                && !self.kanban_ui.gate_config_modal_open
+                && self.kanban_ui.confirm_delete_card_id.is_none()
+                && !self.kanban_ui.review_surface_open
+                && !self.kanban_ui.wip_edit_active
+                && self.kanban_ui.active_drag.is_none()
+                && code == KeyCode::Delete
+            {
+                if let Some(sel_id) = self.kanban_ui.selected_card_id.as_deref()
+                    && let Some(snap) = self.kanban_snapshot.as_ref()
+                    && snap
+                        .cards
+                        .iter()
+                        .any(|c| c.id == sel_id && c.status == mid_kanban::CardStatus::Todo)
+                {
+                    self.kanban_ui.confirm_delete_card_id = Some(sel_id.to_string());
                 }
             } else if !self.egui_ctx.egui_wants_keyboard_input()
                 && !self.kanban_ui.review_surface_open
@@ -6939,5 +6997,128 @@ mod tests {
         assert_eq!(core.modifiers, Modifiers::NONE);
         assert!(!core.super_key);
         assert!(!core.window_focused);
+    }
+
+    #[test]
+    fn kanban_todo_card_delete_button_modal_shortcuts_and_state_cleanup() {
+        let tmp_state = std::env::temp_dir().join(format!(
+            "mid-app-kanban-delete-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(tmp_state.clone());
+        let mut core = MidMngmntCore::new(cfg);
+        core.allow_kanban_auto_dispatch = false;
+
+        let svc = core.kanban_service.clone().unwrap();
+        let human = ActorKind::human("davor");
+        let agent = ActorKind::agent("worker-ui-del");
+
+        let mut req1 = NewCardRequest::new("Delete Me First", "spec 1", "/tmp");
+        req1.use_worktree = Some(false);
+        let c1 = svc.create_card(req1, &human).unwrap();
+
+        let mut req2 = NewCardRequest::new("Keep Me Second", "spec 2", "/tmp");
+        req2.use_worktree = Some(false);
+        let c2 = svc.create_card(req2, &human).unwrap();
+
+        let mut req3 = NewCardRequest::new("Active In Progress", "spec 3", "/tmp");
+        req3.use_worktree = Some(false);
+        let c3 = svc.create_card(req3, &human).unwrap();
+        svc.claim_card(&c3.id, "worker-ui-del", &agent).unwrap();
+
+        core.open_kanban_board(false);
+        step_ui(&mut core);
+        step_ui(&mut core);
+
+        // Quick-delete [×] buttons appear ONLY for TODO cards, never for IN_PROGRESS cards.
+        assert!(core.kanban_ui.last_delete_btn_rects.contains_key(&c1.id));
+        assert!(core.kanban_ui.last_delete_btn_rects.contains_key(&c2.id));
+        assert!(!core.kanban_ui.last_delete_btn_rects.contains_key(&c3.id));
+
+        // 1. Clicking the [×] button on a TODO card opens the delete confirmation modal
+        //    without starting a drag or immediately deleting the card.
+        let del_pos = core.kanban_ui.last_delete_btn_rects[&c1.id].center();
+        click_at(&mut core, del_pos);
+        assert_eq!(
+            core.kanban_ui.confirm_delete_card_id.as_deref(),
+            Some(c1.id.as_str())
+        );
+        assert!(core.kanban_ui.active_drag.is_none());
+        assert!(svc.get_card(&c1.id).is_ok());
+
+        // 2. Pressing Escape closes the delete confirmation modal without closing the board.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(core.kanban_ui.confirm_delete_card_id.is_none());
+        assert!(core.kanban_open);
+        assert!(svc.get_card(&c1.id).is_ok());
+
+        // 3. Pressing Delete key with a TODO card selected opens the confirmation modal,
+        //    whereas pressing Delete with an IN_PROGRESS card selected does nothing.
+        core.kanban_ui.selected_card_id = Some(c1.id.clone());
+        step_ui(&mut core);
+        core.handle_shortcut_key(KeyCode::Delete);
+        assert_eq!(
+            core.kanban_ui.confirm_delete_card_id.as_deref(),
+            Some(c1.id.as_str())
+        );
+
+        core.kanban_ui.confirm_delete_card_id = None;
+        core.kanban_ui.selected_card_id = Some(c3.id.clone());
+        step_ui(&mut core);
+        core.handle_shortcut_key(KeyCode::Delete);
+        assert!(core.kanban_ui.confirm_delete_card_id.is_none());
+
+        // 4. Confirming deletion via HudAction removes the TODO card, densifies remaining TODO
+        //    sort_order, and clears stale selection/events state.
+        core.kanban_ui.selected_card_id = Some(c1.id.clone());
+        core.refresh_selected_kanban_events();
+        assert!(!core.kanban_selected_events.is_empty());
+
+        core.handle_hud_actions(vec![HudAction::KanbanDeleteCard(c1.id.clone())]);
+        assert!(matches!(
+            svc.get_card(&c1.id),
+            Err(mid_kanban::KanbanError::NotFound(_))
+        ));
+        assert!(core.kanban_ui.confirm_delete_card_id.is_none());
+        assert_ne!(
+            core.kanban_ui.selected_card_id.as_deref(),
+            Some(c1.id.as_str())
+        );
+        assert!(
+            core.kanban_selected_events
+                .iter()
+                .all(|e| e.card_id != c1.id)
+        );
+        assert!(
+            core.kanban_ui
+                .last_status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("DELETED CARD")),
+            "expected deletion banner, got {:?}",
+            core.kanban_ui.last_status_banner
+        );
+
+        let todo_after = svc.list_cards(Some(CardStatus::Todo)).unwrap();
+        assert_eq!(todo_after.len(), 1);
+        assert_eq!(todo_after[0].id, c2.id);
+        assert_eq!(todo_after[0].sort_order, 0);
+
+        // 5. Attempting HudAction::KanbanDeleteCard on an IN_PROGRESS card is refused safely.
+        core.handle_hud_actions(vec![HudAction::KanbanDeleteCard(c3.id.clone())]);
+        assert_eq!(svc.get_card(&c3.id).unwrap().status, CardStatus::InProgress);
+        assert!(
+            core.kanban_ui
+                .last_status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("Delete failed")),
+            "expected refusal banner, got {:?}",
+            core.kanban_ui.last_status_banner
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_state);
     }
 }

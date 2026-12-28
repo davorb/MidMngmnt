@@ -4259,3 +4259,174 @@ fn cli_board_reorder_updates_card_priority() {
     let ids: Vec<&str> = arr.iter().map(|v| v["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec![id3.as_str(), id1.as_str(), id2.as_str()]);
 }
+
+#[test]
+fn delete_card_allows_todo_densifies_sort_order_cascades_events_and_rejects_other_statuses() {
+    let tmp = TempDir::new("delete-todo-cards");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let human = ActorKind::human("davor");
+    let agent = ActorKind::agent("worker-del");
+
+    let mk = |title: &str| {
+        let mut req = NewCardRequest::new(title, "spec", repo.to_string_lossy());
+        req.use_worktree = Some(false);
+        svc.create_card(req, &human).unwrap()
+    };
+
+    let c0 = mk("First TODO");
+    let c1 = mk("Middle TODO");
+    let c2 = mk("Third TODO");
+    assert_eq!(c0.sort_order, 0);
+    assert_eq!(c1.sort_order, 1);
+    assert_eq!(c2.sort_order, 2);
+    assert!(!svc.list_card_events(&c1.id).unwrap().is_empty());
+
+    // 1. Non-human actor cannot delete a TODO card.
+    let err = svc.delete_card(&c1.id, &agent).unwrap_err();
+    assert!(
+        matches!(err, KanbanError::HumanApprovalRequired { .. }),
+        "expected HumanApprovalRequired, got {err:?}"
+    );
+    assert!(svc.get_card(&c1.id).is_ok());
+
+    // 2. Human deletes middle TODO card -> removed, events cascaded, remaining sort_order densified.
+    let deleted = svc.delete_card(&c1.id, &human).unwrap();
+    assert_eq!(deleted.id, c1.id);
+    assert_eq!(deleted.status, CardStatus::Todo);
+    assert!(matches!(svc.get_card(&c1.id), Err(KanbanError::NotFound(_))));
+    assert!(svc.list_card_events(&c1.id).unwrap().is_empty());
+
+    let remaining = svc.list_cards(Some(CardStatus::Todo)).unwrap();
+    let rem_ids_and_orders: Vec<(String, i64)> =
+        remaining.iter().map(|c| (c.id.clone(), c.sort_order)).collect();
+    assert_eq!(rem_ids_and_orders, vec![(c0.id.clone(), 0), (c2.id.clone(), 1)]);
+    assert_eq!(svc.summary().unwrap().todo, 2);
+
+    // 3. Deleting a non-existent card returns NotFound.
+    assert!(matches!(
+        svc.delete_card("card-doesnotexist", &human),
+        Err(KanbanError::NotFound(_))
+    ));
+
+    // 4. Cards in IN_PROGRESS, IN_REVIEW, and DONE cannot be deleted.
+    svc.claim_card(&c0.id, "worker-del", &agent).unwrap();
+    assert!(matches!(
+        svc.delete_card(&c0.id, &human),
+        Err(KanbanError::Validation(_))
+    ));
+    assert_eq!(svc.get_card(&c0.id).unwrap().status, CardStatus::InProgress);
+
+    svc.submit_review(&c0.id, &agent, "ready for review", None)
+        .unwrap();
+    assert!(matches!(
+        svc.delete_card(&c0.id, &human),
+        Err(KanbanError::Validation(_))
+    ));
+    assert_eq!(svc.get_card(&c0.id).unwrap().status, CardStatus::InReview);
+
+    svc.approve(&c0.id, &human, Some("LGTM")).unwrap();
+    assert!(matches!(
+        svc.delete_card(&c0.id, &human),
+        Err(KanbanError::Validation(_))
+    ));
+    assert_eq!(svc.get_card(&c0.id).unwrap().status, CardStatus::Done);
+
+    // 5. A requeued TODO card (even with needs_human_attention=true and a leftover git worktree)
+    //    CAN be deleted and its leftover worktree directory is cleaned up.
+    let mut wt_req = NewCardRequest::new("Retryable Worktree Card", "spec", repo.to_string_lossy());
+    wt_req.use_worktree = Some(true);
+    wt_req.max_retries = Some(0);
+    let wt_card = svc.create_card(wt_req, &human).unwrap();
+    svc.claim_card(&wt_card.id, "worker-wt", &agent).unwrap();
+    let wt_path = svc.prepare_workdir(&wt_card.id, &agent).unwrap();
+    assert!(wt_path.exists());
+    let failed = svc.record_failure(&wt_card.id, &agent, "fatal error").unwrap();
+    assert_eq!(failed.status, CardStatus::Todo);
+    assert!(failed.needs_human_attention);
+
+    let deleted_wt = svc.delete_card(&wt_card.id, &human).unwrap();
+    assert_eq!(deleted_wt.id, wt_card.id);
+    assert!(matches!(
+        svc.get_card(&wt_card.id),
+        Err(KanbanError::NotFound(_))
+    ));
+    assert!(
+        !wt_path.exists(),
+        "deleting a requeued TODO card should remove its leftover worktree"
+    );
+}
+
+#[test]
+fn cli_board_delete_deletes_todo_and_rejects_in_progress() {
+    let tmp = TempDir::new("cli-delete");
+    let state_str = tmp.path().join("state").to_string_lossy().to_string();
+
+    let create = |title: &str| -> String {
+        let out = run_from_args([
+            "mid-factory",
+            "--state-dir",
+            &state_str,
+            "--host-id",
+            "delete-host",
+            "board",
+            "create",
+            "--title",
+            title,
+            "--repo",
+            "/tmp",
+            "--json",
+        ])
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        val["id"].as_str().unwrap().to_string()
+    };
+
+    let id_todo = create("Disposable TODO");
+    let id_active = create("Active Card");
+
+    // Delete TODO card via CLI succeeds and returns deleted card JSON.
+    let del_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "delete-host",
+        "board",
+        "delete",
+        &id_todo,
+        "--json",
+    ])
+    .unwrap();
+    let deleted: serde_json::Value = serde_json::from_str(&del_out).unwrap();
+    assert_eq!(deleted["id"], id_todo);
+    assert_eq!(deleted["status"], "TODO");
+
+    // Move the remaining card into IN_PROGRESS deterministically (independent of host CPU load),
+    // then verify CLI `board delete` refuses it.
+    let cfg = FactoryConfig {
+        state_dir: tmp.path().join("state"),
+        host_id: "delete-host".to_string(),
+        ..FactoryConfig::default()
+    };
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    svc.claim_card(&id_active, "worker-cli", &ActorKind::agent("worker-cli"))
+        .unwrap();
+
+    let err = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "delete-host",
+        "board",
+        "delete",
+        &id_active,
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("only TODO cards can be deleted"),
+        "unexpected error: {err}"
+    );
+}

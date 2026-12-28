@@ -423,6 +423,7 @@ pub struct KanbanUiState {
     pub guardrails_error: Option<String>,
     pub gate_config_modal_open: bool,
     pub gate_config_form: GateConfigForm,
+    pub confirm_delete_card_id: Option<String>,
     pub review_surface_open: bool,
     pub review_selected_commit: Option<String>,
     pub review_selected_file: Option<String>,
@@ -444,6 +445,8 @@ pub struct KanbanUiState {
     pub last_column_scroll_offsets: std::collections::HashMap<CardStatus, f32>,
     #[cfg(test)]
     pub last_column_viewport_rects: std::collections::HashMap<CardStatus, Rect>,
+    #[cfg(test)]
+    pub last_delete_btn_rects: std::collections::HashMap<String, Rect>,
 }
 
 /// Find a live `AgentSession` in `sessions` matching a card's `herdr_session_id`.
@@ -493,6 +496,7 @@ pub fn draw_fullscreen_kanban_workspace(
         ui_state.last_column_rects.clear();
         ui_state.last_column_scroll_offsets.clear();
         ui_state.last_column_viewport_rects.clear();
+        ui_state.last_delete_btn_rects.clear();
     }
 
     egui::Area::new(egui::Id::unique("fullscreen_kanban_workspace"))
@@ -571,9 +575,21 @@ pub fn draw_fullscreen_kanban_workspace(
                 return;
             };
 
+            // Clear pending delete confirmation if the card vanished or left TODO.
+            if let Some(del_id) = ui_state.confirm_delete_card_id.as_deref()
+                && !snap
+                    .cards
+                    .iter()
+                    .any(|c| c.id == del_id && c.status == CardStatus::Todo)
+            {
+                ui_state.confirm_delete_card_id = None;
+            }
+
             // Validate any active drag against the current board snapshot and Escape/modal state.
             if ui_state.create_modal_open
+                || ui_state.guardrails_modal_open
                 || ui_state.gate_config_modal_open
+                || ui_state.confirm_delete_card_id.is_some()
                 || ui_state.review_surface_open
                 || ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
@@ -655,6 +671,7 @@ pub fn draw_fullscreen_kanban_workspace(
             let board_kb_active = !ui_state.create_modal_open
                 && !ui_state.guardrails_modal_open
                 && !ui_state.gate_config_modal_open
+                && ui_state.confirm_delete_card_id.is_none()
                 && !ui_state.wip_edit_active
                 && !ui_state.review_surface_open
                 && ui_state.active_drag.is_none()
@@ -858,6 +875,15 @@ pub fn draw_fullscreen_kanban_workspace(
     }
     if ui_state.gate_config_modal_open {
         draw_gate_config_modal(ctx, ui_state, actions);
+    }
+    if let Some(del_id) = ui_state.confirm_delete_card_id.clone()
+        && let Some(snap) = snapshot
+        && let Some(card) = snap
+            .cards
+            .iter()
+            .find(|c| c.id == del_id && c.status == CardStatus::Todo)
+    {
+        draw_delete_card_modal(ctx, card, ui_state, actions);
     }
 }
 
@@ -1176,6 +1202,7 @@ fn draw_kanban_column(
                             1.0
                         };
 
+                        let mut delete_btn_rect: Option<Rect> = None;
                         let frame_resp = Frame::new()
                             .fill(fill_col)
                             .stroke(Stroke::new(stroke_w, stroke_col))
@@ -1225,6 +1252,13 @@ fn draw_kanban_column(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            if status == CardStatus::Todo && !is_being_dragged {
+                                                let (del_r, _) = ui.allocate_exact_size(
+                                                    Vec2::new(16.0, 15.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                delete_btn_rect = Some(del_r);
+                                            }
                                             if card.is_blocked {
                                                 let blk_tag = match card.blocked_kind.as_deref() {
                                                     Some(k) if !k.is_empty() && k != "blocked" => {
@@ -1416,7 +1450,60 @@ fn draw_kanban_column(
                             },
                         );
 
+                        // Interactive quick-delete [×] button on TODO cards (registered after
+                        // `card_rect` so clicks hit the button without triggering card drag).
+                        let mut delete_btn_interacted = false;
+                        if let Some(del_rect) = delete_btn_rect {
+                            #[cfg(test)]
+                            ui_state
+                                .last_delete_btn_rects
+                                .insert(card.id.clone(), del_rect);
+
+                            let hovered = if ui_state.active_drag.is_none() {
+                                let del_id =
+                                    ui.make_persistent_id(("kanban_card_delete_btn", &card.id));
+                                let del_resp = ui
+                                    .interact(del_rect, del_id, egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Delete card from TODO");
+                                delete_btn_interacted = del_resp.hovered()
+                                    || del_resp.is_pointer_button_down_on()
+                                    || del_resp.clicked();
+                                if del_resp.clicked() {
+                                    ui_state.selected_card_id = Some(card.id.clone());
+                                    ui_state.confirm_delete_card_id = Some(card.id.clone());
+                                    ui_state.reject_validation_error = None;
+                                    actions.push(HudAction::KanbanSelectCard(card.id.clone()));
+                                }
+                                del_resp.hovered()
+                            } else {
+                                false
+                            };
+
+                            let (btn_bg, btn_border, btn_fg) = if hovered {
+                                (Color32::from_rgb(76, 22, 24), COL_RED, COL_RED_SOFT)
+                            } else {
+                                (Color32::from_rgb(24, 30, 38), BORDER_SUBTLE, TEXT_MUTED)
+                            };
+                            let painter = ui.painter();
+                            painter.rect_filled(del_rect, CornerRadius::same(2), btn_bg);
+                            painter.rect_stroke(
+                                del_rect,
+                                CornerRadius::same(2),
+                                Stroke::new(0.8, btn_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.text(
+                                del_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "×",
+                                FontId::monospace(10.5),
+                                btn_fg,
+                            );
+                        }
+
                         if can_reorder
+                            && !delete_btn_interacted
                             && ui_state.active_drag.is_none()
                             && resp.dragged_by(egui::PointerButton::Primary)
                         {
@@ -1446,13 +1533,19 @@ fn draw_kanban_column(
                             }
                         }
 
-                        if resp.double_clicked() && ui_state.active_drag.is_none() {
+                        if !delete_btn_interacted
+                            && resp.double_clicked()
+                            && ui_state.active_drag.is_none()
+                        {
                             ui_state.selected_card_id = Some(card.id.clone());
                             ui_state.reject_validation_error = None;
                             ui_state.review_selected_commit = None;
                             ui_state.review_selected_file = None;
                             actions.push(HudAction::KanbanOpenReviewSurface(card.id.clone()));
-                        } else if resp.clicked() && ui_state.active_drag.is_none() {
+                        } else if !delete_btn_interacted
+                            && resp.clicked()
+                            && ui_state.active_drag.is_none()
+                        {
                             ui_state.selected_card_id = Some(card.id.clone());
                             ui_state.reject_validation_error = None;
                             ui_state.review_selected_commit = None;
@@ -2116,6 +2209,14 @@ fn draw_card_inspector(
                         ui.add_space(4.0);
                     }
 
+                    // Permanent Delete (strictly TODO cards only; opens confirmation modal).
+                    if card.status == CardStatus::Todo {
+                        if action_btn(ui, "[DELETE CARD]", COL_RED) {
+                            ui_state.confirm_delete_card_id = Some(card.id.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+
                     // Active Automated Pre-Human QA Controls
                     if card.status == CardStatus::InProgress
                         && card.review_stage.is_auto_review_active()
@@ -2533,6 +2634,95 @@ fn draw_create_card_modal(
                         }
                         if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
                             ui_state.create_modal_open = false;
+                        }
+                    });
+                });
+        });
+}
+
+fn draw_delete_card_modal(
+    ctx: &Context,
+    card: &Card,
+    ui_state: &mut KanbanUiState,
+    actions: &mut Vec<HudAction>,
+) {
+    egui::Area::new(egui::Id::unique("kanban_delete_card_modal"))
+        .fade_in(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(MODAL_BG)
+                .stroke(Stroke::new(1.6, COL_RED))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(430.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("DELETE TODO CARD")
+                                .font(FontId::monospace(13.5))
+                                .strong()
+                                .color(COL_RED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(
+                                    RichText::new("[×]")
+                                        .font(FontId::monospace(11.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .clicked()
+                            {
+                                ui_state.confirm_delete_card_id = None;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        badge_pill(ui, card.status.display_label(), COL_TODO);
+                        ui.label(
+                            RichText::new(&card.id)
+                                .font(FontId::monospace(10.5))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&card.title)
+                            .font(FontId::proportional(14.0))
+                            .strong()
+                            .color(TEXT_BRIGHT),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "This permanently removes the card and its event log from TODO. This action cannot be undone.",
+                        )
+                        .font(FontId::monospace(10.5))
+                        .color(COL_RED_SOFT),
+                    );
+                    if card.worktree_path.is_some() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Any leftover git worktree directory attached to this card will also be cleaned up.",
+                            )
+                            .font(FontId::monospace(10.0))
+                            .color(TEXT_SECONDARY),
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if action_btn(ui, "[DELETE CARD]", COL_RED) {
+                            actions.push(HudAction::KanbanDeleteCard(card.id.clone()));
+                            ui_state.confirm_delete_card_id = None;
+                        }
+                        if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
+                            ui_state.confirm_delete_card_id = None;
                         }
                     });
                 });
