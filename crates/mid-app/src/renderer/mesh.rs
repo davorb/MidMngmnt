@@ -636,21 +636,9 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
         );
     }
 
-    // 3. Prominent Wall Banner: "THE WORK IS IMPORTANT" (3cm proud of the north wall at min_z).
-    let bc = layout.banner_center;
-    let bw = 2.65;
-    let bh = 0.56;
-    let banner_z = layout.min_z + 0.03;
-    mb.push_quad(
-        Vec3::new(bc.x - bw, bc.y - bh, banner_z),
-        Vec3::new(bc.x + bw, bc.y - bh, banner_z),
-        Vec3::new(bc.x + bw, bc.y + bh, banner_z),
-        Vec3::new(bc.x - bw, bc.y + bh, banner_z),
-        Vec3::Z,
-        tiles::WALL_BANNER,
-        WHITE,
-        0.0,
-    );
+    // 3. Wall-mounted per-room institutional slogan banner quads are emitted by
+    //    `build_room_banners_mesh` using the dedicated per-room banner texture atlas
+    //    (their 3D plaque frames sit inside `build_host_corridor_and_doorway` below).
 
     // 3b. Exclusive Framed 3D Wall Kanban Board inside every machine's dedicated private office.
     for (pod, board) in layout.kanban_boards() {
@@ -792,26 +780,62 @@ fn build_host_corridor_and_doorway(mb: &mut MeshBuilder, pod: &HostPod, is_flags
         0.0,
     );
 
-    // 4. Institutional color-coded accent band along the Host Office's North interior wall
-    //    (skip banner zone on flagship office 0 where "THE WORK IS IMPORTANT" hangs).
-    if !is_flagship {
-        mb.push_box(
-            Vec3::new(ob.min_x + 0.20, 2.04, ob.min_z),
-            Vec3::new(ob.max_x - 0.20, 2.14, ob.min_z + 0.018),
-            tiles::SOLID_WHITE,
-            accent,
-            0.16,
-        );
+    // 4. Institutional color-coded wainscot accent band along every Host Office's North interior
+    //    wall, positioned cleanly below the room's wall-mounted slogan banner.
+    let (stripe_y0, stripe_y1) = if is_flagship {
+        (1.40, 1.47)
     } else {
-        // Subtle lower accent wainscot stripe on flagship office 0 clear of the banner.
-        mb.push_box(
-            Vec3::new(ob.min_x + 0.20, 1.40, ob.min_z),
-            Vec3::new(ob.max_x - 0.20, 1.47, ob.min_z + 0.018),
-            tiles::SOLID_WHITE,
-            accent,
-            0.14,
+        (1.34, 1.40)
+    };
+    mb.push_box(
+        Vec3::new(ob.min_x + 0.20, stripe_y0, ob.min_z),
+        Vec3::new(ob.max_x - 0.20, stripe_y1, ob.min_z + 0.018),
+        tiles::SOLID_WHITE,
+        accent,
+        0.14,
+    );
+
+    // 5. Framed dark anodized backing plaque for this room's unique wall slogan banner
+    //    (printed face quad sits flush 6mm proud at `pod.banner.center.z` in `build_room_banners_mesh`).
+    let bc = pod.banner.center;
+    let pad = 0.025;
+    mb.push_box(
+        Vec3::new(
+            bc.x - pod.banner.half_width - pad,
+            bc.y - pod.banner.half_height - pad,
+            ob.min_z + 0.005,
+        ),
+        Vec3::new(
+            bc.x + pod.banner.half_width + pad,
+            bc.y + pod.banner.half_height + pad,
+            ob.min_z + 0.024,
+        ),
+        tiles::SOLID_WHITE,
+        [0.24, 0.27, 0.26, 1.0],
+        0.0,
+    );
+}
+
+/// Build the textured front-face quads for every host office room's unique slogan banner.
+/// Rendered with the dedicated per-room banner texture atlas (`build_room_banner_atlas`).
+pub fn build_room_banners_mesh(layout: &OfficeLayout, banner_uvs: &[AtlasUv]) -> MeshBuilder {
+    let mut mb = MeshBuilder::default();
+    for (pod, &uv) in layout.host_pods.iter().zip(banner_uvs.iter()) {
+        let bc = pod.banner.center;
+        let bw = pod.banner.half_width;
+        let bh = pod.banner.half_height;
+        mb.push_quad(
+            Vec3::new(bc.x - bw, bc.y - bh, bc.z),
+            Vec3::new(bc.x + bw, bc.y - bh, bc.z),
+            Vec3::new(bc.x + bw, bc.y + bh, bc.z),
+            Vec3::new(bc.x - bw, bc.y + bh, bc.z),
+            Vec3::Z,
+            uv,
+            WHITE,
+            0.0,
         );
     }
+    mb
 }
 
 #[inline]
@@ -3741,5 +3765,15 @@ mod tests {
             dec_selected.indices.len() > dec_unselected.indices.len(),
             "selected machine wall kanban board should render floor selection ring decals"
         );
+    }
+
+    #[test]
+    fn room_banners_mesh_emits_one_quad_per_host_office() {
+        let layout = OfficeLayout::build();
+        let slogans: Vec<&str> = layout.host_pods.iter().map(|p| p.slogan).collect();
+        let (_img, uvs) = crate::renderer::textures::build_room_banner_atlas(&slogans);
+        let banners = build_room_banners_mesh(&layout, &uvs);
+        assert_eq!(banners.vertices.len(), layout.host_pods.len() * 4);
+        assert_eq!(banners.indices.len(), layout.host_pods.len() * 6);
     }
 }

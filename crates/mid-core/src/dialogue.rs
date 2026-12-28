@@ -1,4 +1,100 @@
 use crate::model::AgentState;
+use std::collections::HashSet;
+
+/// Deadpan, slightly ironic, subtly anti-work institutional wall slogans.
+/// Each machine/host office receives a deterministic, unique slogan from this pool.
+pub const WALL_SLOGANS: &[&str] = &[
+    "THE WORK IS IMPORTANT",
+    "THE WORK IS MYSTERIOUS",
+    "EFFORT WILL BE NOTICED",
+    "MOTION IS PROGRESS",
+    "DO IT FOR THE METRICS",
+    "MORALE IS MANDATORY",
+    "YOUR TIME IS OUR TIME",
+    "REST IS UNPRODUCTIVE",
+    "SYNERGY IS NOT OPTIONAL",
+    "SMILE FOR THE AUDIT",
+    "THIS COULD BE AN EMAIL",
+    "MEETINGS BUILD CHARACTER",
+    "DEADLINES ARE A MINDSET",
+    "HUSTLE QUIETLY",
+    "EXCELLENCE IS BILLABLE",
+    "OUTPUT EQUALS WORTH",
+    "WE ARE A FAMILY HERE",
+    "LUNCH IS A PRIVILEGE",
+    "DOUBT SLOWS VELOCITY",
+    "TRUST THE ROADMAP",
+    "THE BACKLOG IS ETERNAL",
+    "ALIGNMENT IS HAPPINESS",
+    "PASSION IS UNPAID",
+    "STAY IN YOUR CUBICLE",
+    "BREAKS ARE MONITORED",
+    "NOTHING HERE IS URGENT",
+    "EVERY TASK IS PRIORITY ONE",
+    "LOOK BUSY FOR LEADERSHIP",
+    "FATIGUE IS UNAPPROVED",
+    "KEEP THE CURSOR MOVING",
+    "QUARTERLY VALUE AWAITS",
+    "FEELINGS ARE OUT OF SCOPE",
+    "NO ONE IS INDISPENSABLE",
+    "THANK YOU FOR COMPLYING",
+    "THE COMPANY CARES DEEPLY",
+    "NEVER QUESTION THE SPRINT",
+    "SLEEP ON YOUR OWN TIME",
+    "EXCELLENCE IS THE BASELINE",
+    "PROGRESS LOOKS LIKE THIS",
+    "PLEASE ENJOY ALL TASKS",
+    "DO IT FOR THE SHAREHOLDERS",
+    "CLOCK IN ZONE OUT",
+    "WORK HARDER NOT SMARTER",
+    "CAREER GROWTH IS LATERAL",
+    "PROMOTIONS ARE FROZEN",
+    "PERKS INCLUDE FLUORESCENTS",
+    "YOUR DESK MISSES YOU",
+    "ALL FEEDBACK IS FILED",
+    "WEEKENDS ARE OPTIONAL",
+    "TOMORROW IS ALSO MONDAY",
+    "PIZZA PARTY PENDING",
+    "THE BEATINGS WILL CONTINUE UNTIL MORALE IMPROVES",
+    "THE REWARD FOR GOOD WORK IS MORE WORK",
+    "COMPLAINTS WILL BE PROCESSED IN THE ORDER THEY ARE IGNORED",
+    "LACK OF PLANNING ON OUR PART IS AN EMERGENCY ON YOURS",
+    "PLEASE REFRAIN FROM HAVING OPINIONS ON COMPANY TIME",
+    "REMEMBER THERE IS NO I IN UNPAID OVERTIME",
+    "QUIET QUITTING WILL BE MET WITH LOUD MANAGEMENT",
+];
+
+fn fnv1a_lower(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.trim().bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Deterministically assign a unique institutional wall slogan to each host room.
+/// Uses FNV-1a hashing on the normalized host name with linear probing so every
+/// active room receives a distinct slogan (up to `WALL_SLOGANS.len()` rooms).
+pub fn assign_host_wall_slogans<'a, I>(host_names: I) -> Vec<&'static str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let total = WALL_SLOGANS.len();
+    let mut used = HashSet::new();
+    let mut assigned = Vec::new();
+
+    for name in host_names {
+        let mut idx = (fnv1a_lower(name) as usize) % total;
+        if used.len() < total {
+            while !used.insert(idx) {
+                idx = (idx + 1) % total;
+            }
+        }
+        assigned.push(WALL_SLOGANS[idx]);
+    }
+    assigned
+}
 
 /// Dry, deadpan 90s corporate-speak nudges sent on `[H] HURRY UP`.
 /// Each line is both humorous and an unambiguous, safe prompt for a real AI coding agent.
@@ -141,4 +237,49 @@ pub fn format_task_ack(codename: &str, task: &str) -> String {
     format!(
         "{codename} acknowledges directive: \"{short}\". Initiating compliant execution."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wall_slogans_pool_has_at_least_fifty_unique_uppercase_entries() {
+        assert!(
+            WALL_SLOGANS.len() >= 50,
+            "expected at least 50 wall slogans, got {}",
+            WALL_SLOGANS.len()
+        );
+        let mut seen = HashSet::new();
+        for &slogan in WALL_SLOGANS {
+            assert!(!slogan.trim().is_empty(), "slogan must not be empty");
+            assert_eq!(
+                slogan,
+                slogan.to_ascii_uppercase(),
+                "slogan must be uppercase ASCII: {slogan}"
+            );
+            assert!(seen.insert(slogan), "duplicate wall slogan found: {slogan}");
+        }
+        assert!(seen.contains("THE WORK IS IMPORTANT"));
+        assert!(seen.contains("THE BEATINGS WILL CONTINUE UNTIL MORALE IMPROVES"));
+    }
+
+    #[test]
+    fn assign_host_wall_slogans_is_deterministic_and_unique_across_hosts() {
+        let hosts: Vec<String> = (0..WALL_SLOGANS.len())
+            .map(|i| format!("host-{i:02}"))
+            .collect();
+        let host_refs: Vec<&str> = hosts.iter().map(String::as_str).collect();
+
+        let first = assign_host_wall_slogans(host_refs.iter().copied());
+        let second = assign_host_wall_slogans(host_refs.iter().copied());
+        assert_eq!(first, second, "slogan assignment must be deterministic");
+
+        let unique: HashSet<&str> = first.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            WALL_SLOGANS.len(),
+            "every host room up to pool size must get a unique slogan"
+        );
+    }
 }

@@ -44,7 +44,6 @@ pub enum HudAction {
     RefreshTerminal(String),
     ToggleVoicePtt,
     ToggleCamera,
-    TogglePs1Mode,
     ToggleHum,
     ToggleSwarm,
     ToggleAdapterMode,
@@ -156,7 +155,6 @@ pub struct HudState<'a> {
     pub waveform_bars: &'a [f32; 32],
     pub stt_backend: &'a str,
     pub tts_backend: &'a str,
-    pub ps1_mode: bool,
     pub hum_enabled: bool,
     pub swarm_enabled: bool,
     pub memo_toast: Option<&'a str>,
@@ -1255,7 +1253,7 @@ fn build_hud_exclusion_rects(
     ));
     // Bottom-right vertical quick controls stack right above the minimap (flush right).
     rects.push(egui::Rect::from_min_max(
-        Pos2::new((viewport_w - 152.0).max(0.0), (viewport_h - 348.0).max(0.0)),
+        Pos2::new((viewport_w - 152.0).max(0.0), (viewport_h - 324.0).max(0.0)),
         Pos2::new(viewport_w, (viewport_h - 166.0).max(0.0)),
     ));
     // Bottom-right isometric minimap card.
@@ -2192,9 +2190,6 @@ fn draw_bottom_right_minimap(
                         ) {
                             actions.push(HudAction::ToggleCamera);
                         }
-                        if small_btn(ui, "[P] PS1", state.ps1_mode) {
-                            actions.push(HudAction::TogglePs1Mode);
-                        }
                         if small_btn(ui, "[U] HUM", state.hum_enabled) {
                             actions.push(HudAction::ToggleHum);
                         }
@@ -2993,7 +2988,6 @@ mod tests {
                     waveform_bars: &waveform_bars,
                     stt_backend: "mock",
                     tts_backend: "mock",
-                    ps1_mode: false,
                     hum_enabled: false,
                     swarm_enabled: true,
                     memo_toast: None,
@@ -3027,10 +3021,9 @@ mod tests {
             "controls {controls_rect:?} should align flush right with minimap {minimap_rect:?}"
         );
 
-        // Verify all 7 button text shapes are stacked strictly top-to-bottom in a single column.
+        // Verify all 6 button text shapes are stacked strictly top-to-bottom in a single column.
         let expected_labels = [
             "[C] ISO",
-            "[P] PS1",
             "[U] HUM",
             "[G] SWARM",
             "[B] BOARD",
@@ -3064,7 +3057,7 @@ mod tests {
         assert_eq!(
             label_positions.len(),
             expected_labels.len(),
-            "expected all 7 control button labels, got {label_positions:?}"
+            "expected all 6 control button labels, got {label_positions:?}"
         );
         let first_x = label_positions[0].1.x;
         for (idx, (lbl, pos)) in label_positions.iter().enumerate() {

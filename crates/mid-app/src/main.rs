@@ -44,10 +44,6 @@ struct Cli {
     #[arg(long, default_value = "iso")]
     camera: String,
 
-    /// Enable retro PS1 vertex & color quantization (off by default; toggle in-app with `[P]`).
-    #[arg(long)]
-    ps1: bool,
-
     /// Disable ambient fluorescent hum and audio output.
     #[arg(long)]
     mute: bool,
@@ -146,7 +142,6 @@ fn main() -> Result<()> {
         herdr_bin: cli.herdr_bin,
         herdr_session: cli.session,
         initial_camera,
-        ps1_mode: cli.ps1,
         enable_audio: !cli.mute && cli.screenshot.is_none(),
         start_inspect: cli.inspect,
         start_kanban: cli.kanban,
