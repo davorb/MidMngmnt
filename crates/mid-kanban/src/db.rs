@@ -1277,6 +1277,29 @@ impl KanbanStore {
         Ok(enabled)
     }
 
+    /// Read the persisted board-level WIP limit override, if configured (`>= 1`).
+    /// Note: this only configures the user WIP ceiling and never bypasses CPU/RAM/VRAM resource gates.
+    pub fn get_max_wip(&self) -> Result<Option<usize>, KanbanError> {
+        Ok(self
+            .get_setting(SETTING_MAX_WIP)?
+            .as_deref()
+            .map(str::trim)
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v >= 1))
+    }
+
+    /// Persist the board-level WIP limit (`>= 1`).
+    /// Note: this only configures the user WIP ceiling and never bypasses CPU/RAM/VRAM resource gates.
+    pub fn set_max_wip(&self, max_wip: usize, now: i64) -> Result<usize, KanbanError> {
+        if max_wip < 1 {
+            return Err(KanbanError::Validation(
+                "WIP limit must be at least 1".into(),
+            ));
+        }
+        self.set_setting(SETTING_MAX_WIP, &max_wip.to_string(), now)?;
+        Ok(max_wip)
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KanbanError> {
         self.conn
             .lock()
@@ -1475,6 +1498,7 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
 }
 
 const SETTING_AUTO_DISPATCH: &str = "auto_dispatch";
+const SETTING_MAX_WIP: &str = "max_wip";
 
 fn generate_card_id() -> String {
     let raw = Uuid::new_v4().simple().to_string();
