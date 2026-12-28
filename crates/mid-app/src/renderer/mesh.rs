@@ -1,7 +1,7 @@
 use crate::renderer::textures::{AtlasUv, tiles};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
-use mid_core::office::{CfoOffice, WallKanbanBoard, WallKind};
+use mid_core::office::{CfoOffice, FloorZoneKind, WallKanbanBoard, WallKind};
 use mid_core::{
     AgentSession, AgentState, CubicleSlot, HostPod, OfficeLayout, PlayerState, WorkerBreakPhase,
     WorkerBreakSim, WorkerMotionState,
@@ -326,52 +326,91 @@ impl MeshBuilder {
 
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
-/// Build the complete static procedural 3D office shell, break room, desks, chairs,
-/// filing cabinets, overhead fluorescent fixtures, and `"THE WORK IS IMPORTANT"` banner.
+/// Build the complete static procedural 3D office shell, central spine, per-host corridors &
+/// private offices, break room, CFO suite, desks, chairs, filing cabinets, fluorescent fixtures,
+/// and `"THE WORK IS IMPORTANT"` banner.
 pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
     let mut mb = MeshBuilder::default();
 
-    // 1. Tiled Floor (2m x 2m quads so the carpet & break-room linoleum textures repeat cleanly).
+    // 1. Tiled Floor per discrete `FloorZone` (leaving true dark obsidian void between offices & corridors).
     let step = 2.0f32;
-    let mut x = layout.min_x;
-    while x < layout.max_x - 0.01 {
-        let nx = (x + step).min(layout.max_x);
-        let mut z = layout.min_z;
-        while z < layout.max_z - 0.01 {
-            let nz = (z + step).min(layout.max_z);
-            let cx = (x + nx) * 0.5;
-            let cz = (z + nz) * 0.5;
-            let in_break = cx >= layout.break_room_bounds.min_x
-                && cx <= layout.break_room_bounds.max_x
-                && cz >= layout.break_room_bounds.min_z
-                && cz <= layout.break_room_bounds.max_z;
-            let in_cfo = cx >= layout.cfo_office.bounds.min_x
-                && cx <= layout.cfo_office.bounds.max_x
-                && cz >= layout.cfo_office.bounds.min_z
-                && cz <= layout.cfo_office.bounds.max_z;
-            let uv = if in_break {
-                tiles::BREAK_FLOOR
-            } else if in_cfo {
-                tiles::CFO_FLOOR
-            } else {
-                tiles::CARPET
-            };
-            mb.push_floor_quad(x, nx, z, nz, 0.0, uv, WHITE, 0.0);
-            z = nz;
+    for zone in &layout.floor_zones {
+        let (uv, tint) = match zone.kind {
+            FloorZoneKind::BreakRoom => (tiles::BREAK_FLOOR, WHITE),
+            FloorZoneKind::CfoOffice => (tiles::CFO_FLOOR, WHITE),
+            FloorZoneKind::CommonHallway => (tiles::CARPET, [0.96, 0.98, 0.97, 1.0]),
+            FloorZoneKind::HostCorridor { .. } => (tiles::CARPET, [1.05, 1.07, 1.04, 1.0]),
+            FloorZoneKind::HostOffice { .. } => (tiles::CARPET, WHITE),
+        };
+        let b = zone.bounds;
+        let mut x = b.min_x;
+        while x < b.max_x - 0.01 {
+            let nx = (x + step).min(b.max_x);
+            let mut z = b.min_z;
+            while z < b.max_z - 0.01 {
+                let nz = (z + step).min(b.max_z);
+                mb.push_floor_quad(x, nx, z, nz, 0.0, uv, tint, 0.0);
+                z = nz;
+            }
+            x = nx;
         }
-        x = nx;
     }
 
-    // Thick dark diorama slab base underneath the floor (top at y=-0.02 to avoid z-fighting).
+    // Thick dark cutaway diorama slab bases strictly underneath each room & corridor (never covering void gaps).
+    let slab_col = [0.14, 0.16, 0.16, 1.0];
+    let spine = layout.spine_bounds;
+    // Hub west rooms slab (Kanban Gallery + CFO Office + Break Room)
     mb.push_box(
-        Vec3::new(layout.min_x - 0.2, -0.35, layout.min_z - 0.2),
-        Vec3::new(layout.max_x + 0.18, -0.02, layout.max_z + 0.18),
+        Vec3::new(layout.min_x - 0.20, -0.35, layout.min_z - 0.20),
+        Vec3::new(spine.min_x, -0.02, 7.50 + 0.18),
         tiles::SOLID_WHITE,
-        [0.14, 0.16, 0.16, 1.0],
+        slab_col,
         0.0,
     );
+    // Central spine corridor slab
+    mb.push_box(
+        Vec3::new(spine.min_x, -0.35, layout.min_z - 0.20),
+        Vec3::new(spine.max_x + 0.18, -0.02, spine.max_z + 0.18),
+        tiles::SOLID_WHITE,
+        slab_col,
+        0.0,
+    );
+    // West wall base strip south of Break Room when spine extends past z=7.50
+    if spine.max_z > 7.50 + 1e-3 {
+        mb.push_box(
+            Vec3::new(spine.min_x - 0.16, -0.35, 7.50 + 0.18),
+            Vec3::new(spine.min_x, -0.02, spine.max_z + 0.18),
+            tiles::SOLID_WHITE,
+            slab_col,
+            0.0,
+        );
+    }
+    // Individual slabs for each host corridor and its private office island
+    for (idx, pod) in layout.host_pods.iter().enumerate() {
+        let cb = pod.corridor.bounds;
+        let ob = pod.bounds;
+        let north_t = if idx == 0 { 0.20 } else { 0.16 };
+        // Corridor slab butts cleanly between spine slab (spine.max_x + 0.18) and office slab (ob.min_x - 0.16).
+        if ob.min_x - 0.16 > spine.max_x + 0.18 + 1e-3 {
+            mb.push_box(
+                Vec3::new(spine.max_x + 0.18, -0.35, cb.min_z - 0.16),
+                Vec3::new(ob.min_x - 0.16, -0.02, cb.max_z + 0.18),
+                tiles::SOLID_WHITE,
+                slab_col,
+                0.0,
+            );
+        }
+        // Host office slab
+        mb.push_box(
+            Vec3::new(ob.min_x - 0.16, -0.35, ob.min_z - north_t),
+            Vec3::new(ob.max_x + 0.18, -0.02, ob.max_z + 0.18),
+            tiles::SOLID_WHITE,
+            slab_col,
+            0.0,
+        );
+    }
 
-    // 2. Structural walls & open-entrance cubicle partitions (with non-overlapping corners & caps).
+    // 2. Structural walls, corridor partitions, host office shells & open-entrance cubicle dividers.
     for w in &layout.walls {
         let (uv, tint, cap_tint) = match w.kind {
             WallKind::OuterBack => (
@@ -394,6 +433,16 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
                 [0.95, 0.94, 0.89, 1.0],
                 [0.32, 0.23, 0.17, 1.0],
             ),
+            WallKind::CorridorWall => (
+                tiles::WALL_PLASTER,
+                [0.97, 0.98, 0.95, 1.0],
+                [0.26, 0.29, 0.28, 1.0],
+            ),
+            WallKind::HostOfficeWall => (
+                tiles::WALL_PLASTER,
+                [0.96, 0.96, 0.93, 1.0],
+                [0.25, 0.28, 0.27, 1.0],
+            ),
             WallKind::CubicleDivider => (
                 tiles::CUBICLE_FABRIC,
                 WHITE,
@@ -401,29 +450,12 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
             ),
         };
 
-        // Trim corner intersections cleanly so perpendicular walls butt without coplanar overlap.
         let x0 = w.min_x;
-        let mut x1 = w.max_x;
-        let mut z0 = w.min_z;
-        let mut z1 = w.max_z;
+        let x1 = w.max_x;
+        let z0 = w.min_z;
+        let z1 = w.max_z;
         let dx = x1 - x0;
         let dz = z1 - z0;
-
-        match w.kind {
-            WallKind::OuterBack if dz > dx && z0 < layout.min_z => {
-                // West back wall butts cleanly against North back wall at `min_z`.
-                z0 = layout.min_z;
-            }
-            WallKind::OuterCutawayTrim if dz > dx && z1 > layout.max_z => {
-                // East cutaway trim butts cleanly against South cutaway trim at `max_z`.
-                z1 = layout.max_z;
-            }
-            WallKind::BreakRoomPartition if dx > dz && z0 > 7.0 && x1 > -5.96 => {
-                // Optional south closure wall when office expands past z=7.55 butts cleanly against br_right_bot.
-                x1 = -5.96;
-            }
-            _ => {}
-        }
 
         if x1 <= x0 + 1e-4 || z1 <= z0 + 1e-4 {
             continue;
@@ -534,6 +566,11 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
     // 4b. CFO Executive Suite (doorway + brass plaque + mahogany desk + leather chair + wall chart + credenza + ficus).
     build_cfo_office(&mut mb, &layout.cfo_office);
 
+    // 4c. Per-host corridor accent stripes, framed office doorways, lintels & office back-wall accents.
+    for (idx, pod) in layout.host_pods.iter().enumerate() {
+        build_host_corridor_and_doorway(&mut mb, pod, idx == 0);
+    }
+
     // 5. All dynamic open-entrance Cubicle Desks, Keyboards, Chairs, Corkboards, and Desk Clutter.
     for slot in &layout.cubicles {
         build_cubicle_furniture(&mut mb, slot);
@@ -550,6 +587,134 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
     }
 
     mb
+}
+
+/// Build architectural details for one host's connecting corridor & private office entrance:
+/// color-coded corridor wall accent stripe, framed doorway jambs + overhead lintel, metallic
+/// threshold strip, and host-tinted interior back-wall stripe.
+fn build_host_corridor_and_doorway(mb: &mut MeshBuilder, pod: &HostPod, is_flagship: bool) {
+    let cb = pod.corridor.bounds;
+    let ob = pod.bounds;
+    let wall_t = 0.16;
+    let wall_h = pod.corridor.doorway_wall_height;
+    let accent = if mid_core::is_swarm_host_name(&pod.host_name) {
+        [0.64, 0.44, 0.96, 1.0]
+    } else if !pod.connected {
+        [0.62, 0.34, 0.34, 1.0]
+    } else {
+        pod.accent_color
+    };
+
+    // 1. Severance-style color-coded institutional stripe along the corridor's North wall (+Z interior face).
+    let corr_x0 = cb.min_x + 0.08;
+    let corr_x1 = ob.min_x - wall_t - 0.04;
+    if corr_x1 > corr_x0 + 0.1 {
+        mb.push_box(
+            Vec3::new(corr_x0, 1.18, cb.min_z),
+            Vec3::new(corr_x1, 1.27, cb.min_z + 0.018),
+            tiles::SOLID_WHITE,
+            accent,
+            0.12,
+        );
+        // Subtle dark anodized baseboard trim along corridor north wall
+        mb.push_box(
+            Vec3::new(cb.min_x, 0.0, cb.min_z),
+            Vec3::new(ob.min_x - wall_t, 0.10, cb.min_z + 0.015),
+            tiles::SOLID_WHITE,
+            [0.24, 0.27, 0.26, 1.0],
+            0.0,
+        );
+    }
+
+    // 2. Host Office Doorway Header Lintel (X = ob.min_x - wall_t .. ob.min_x, Z = cb.min_z .. cb.max_z, Y = 2.08..wall_h).
+    let door_x0 = ob.min_x - wall_t;
+    let door_x1 = ob.min_x;
+    mb.push_box(
+        Vec3::new(door_x0, 2.08, cb.min_z),
+        Vec3::new(door_x1, wall_h, cb.max_z),
+        tiles::WALL_PLASTER,
+        [0.96, 0.96, 0.93, 1.0],
+        0.0,
+    );
+    // Matching dark cutaway top cap over the doorway lintel
+    mb.push_box(
+        Vec3::new(door_x0, wall_h, cb.min_z),
+        Vec3::new(door_x1, wall_h + 0.045, cb.max_z),
+        tiles::SOLID_WHITE,
+        [0.25, 0.28, 0.27, 1.0],
+        0.0,
+    );
+
+    // 3. Dark anodized corporate doorway frame jamb posts + overhead transom bar.
+    let frame_col = [0.24, 0.27, 0.29, 1.0];
+    mb.push_box(
+        Vec3::new(door_x0 - 0.012, 0.0, cb.min_z),
+        Vec3::new(door_x1 + 0.012, 2.08, cb.min_z + 0.075),
+        tiles::SOLID_WHITE,
+        frame_col,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(door_x0 - 0.012, 0.0, cb.max_z - 0.075),
+        Vec3::new(door_x1 + 0.012, 2.08, cb.max_z),
+        tiles::SOLID_WHITE,
+        frame_col,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(door_x0 - 0.012, 2.01, cb.min_z + 0.075),
+        Vec3::new(door_x1 + 0.012, 2.08, cb.max_z - 0.075),
+        tiles::SOLID_WHITE,
+        frame_col,
+        0.0,
+    );
+    // Host-colored transom header badge on BOTH sides of the doorway lintel (visible in Iso & Chase!).
+    mb.push_box(
+        Vec3::new(door_x0 - 0.018, 2.13, cb.min_z + 0.18),
+        Vec3::new(door_x0, 2.25, cb.max_z - 0.18),
+        tiles::SOLID_WHITE,
+        accent,
+        0.35,
+    );
+    mb.push_box(
+        Vec3::new(door_x1, 2.13, cb.min_z + 0.18),
+        Vec3::new(door_x1 + 0.018, 2.25, cb.max_z - 0.18),
+        tiles::SOLID_WHITE,
+        accent,
+        0.35,
+    );
+    // Flush metallic doorway threshold strip on the floor
+    mb.push_floor_quad(
+        door_x0,
+        door_x1,
+        cb.min_z + 0.075,
+        cb.max_z - 0.075,
+        0.002,
+        tiles::SOLID_WHITE,
+        [0.42, 0.45, 0.45, 1.0],
+        0.0,
+    );
+
+    // 4. Institutional color-coded accent band along the Host Office's North interior wall
+    //    (skip banner zone on flagship office 0 where "THE WORK IS IMPORTANT" hangs).
+    if !is_flagship {
+        mb.push_box(
+            Vec3::new(ob.min_x + 0.20, 2.04, ob.min_z),
+            Vec3::new(ob.max_x - 0.20, 2.14, ob.min_z + 0.018),
+            tiles::SOLID_WHITE,
+            accent,
+            0.16,
+        );
+    } else {
+        // Subtle lower accent wainscot stripe on flagship office 0 clear of the banner.
+        mb.push_box(
+            Vec3::new(ob.min_x + 0.20, 1.40, ob.min_z),
+            Vec3::new(ob.max_x - 0.20, 1.47, ob.min_z + 0.018),
+            tiles::SOLID_WHITE,
+            accent,
+            0.14,
+        );
+    }
 }
 
 /// Build the framed 3D wall-mounted Kanban board in the northwest alcove with zero z-fighting.
@@ -1875,8 +2040,13 @@ pub fn build_decal_mesh_full(
 }
 
 fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod, is_selected: bool, time: f32) {
+    let inset = 0.10;
     let b = pod.bounds;
-    let t = if is_selected { 0.115 } else { 0.085 };
+    let min_x = b.min_x + inset;
+    let max_x = b.max_x - inset;
+    let min_z = b.min_z + inset;
+    let max_z = b.max_z - inset;
+    let t = if is_selected { 0.115 } else { 0.080 };
     let y = 0.003;
     let pulse = if is_selected {
         0.78 + 0.22 * (time * 4.5).sin()
@@ -1886,7 +2056,7 @@ fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod, is_selected:
     let emissive = if is_selected { 0.65 } else { 0.0 };
     let col = if mid_core::is_swarm_host_name(&pod.host_name) {
         if pod.connected {
-            [0.64 * pulse, 0.44 * pulse, 0.96, if is_selected { 0.98 } else { 0.92 }]
+            [0.64 * pulse, 0.44 * pulse, 0.96, if is_selected { 0.98 } else { 0.88 }]
         } else {
             [0.64, 0.44, 0.96, if is_selected { 0.65 } else { 0.35 }]
         }
@@ -1898,7 +2068,7 @@ fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod, is_selected:
         } else if pod.is_local {
             0.52
         } else {
-            0.42
+            0.44
         };
         [
             (pod.accent_color[0] * pulse).min(1.0),
@@ -1907,45 +2077,26 @@ fn build_host_pod_floor_border(mb: &mut MeshBuilder, pod: &HostPod, is_selected:
             alpha,
         ]
     };
-    // Four strictly non-overlapping perimeter strips around the pod footprint.
+
+    // Four strictly non-overlapping perimeter strips framing the office interior floor.
+    mb.push_floor_quad(min_x, max_x, min_z, min_z + t, y, tiles::SOLID_WHITE, col, emissive);
+    mb.push_floor_quad(min_x, max_x, max_z - t, max_z, y, tiles::SOLID_WHITE, col, emissive);
+    mb.push_floor_quad(min_x, min_x + t, min_z + t, max_z - t, y, tiles::SOLID_WHITE, col, emissive);
+    mb.push_floor_quad(max_x - t, max_x, min_z + t, max_z - t, y, tiles::SOLID_WHITE, col, emissive);
+
+    // Color-coded Severance corridor floor runner leading from the central spine into this host's office!
+    let cb = pod.corridor.bounds;
+    let cz = (cb.min_z + cb.max_z) * 0.5;
+    let runner_half_w = if is_selected { 0.24 } else { 0.16 };
+    let runner_col = [col[0], col[1], col[2], (col[3] * 0.85).min(0.95)];
     mb.push_floor_quad(
-        b.min_x,
-        b.max_x,
-        b.min_z,
-        b.min_z + t,
+        cb.min_x - 0.30,
+        cb.max_x + 0.10,
+        cz - runner_half_w,
+        cz + runner_half_w,
         y,
         tiles::SOLID_WHITE,
-        col,
-        emissive,
-    );
-    mb.push_floor_quad(
-        b.min_x,
-        b.max_x,
-        b.max_z - t,
-        b.max_z,
-        y,
-        tiles::SOLID_WHITE,
-        col,
-        emissive,
-    );
-    mb.push_floor_quad(
-        b.min_x,
-        b.min_x + t,
-        b.min_z + t,
-        b.max_z - t,
-        y,
-        tiles::SOLID_WHITE,
-        col,
-        emissive,
-    );
-    mb.push_floor_quad(
-        b.max_x - t,
-        b.max_x,
-        b.min_z + t,
-        b.max_z - t,
-        y,
-        tiles::SOLID_WHITE,
-        col,
+        runner_col,
         emissive,
     );
 }

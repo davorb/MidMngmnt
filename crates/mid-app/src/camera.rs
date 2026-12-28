@@ -77,7 +77,7 @@ impl Default for OfficeCamera {
             ortho_half_height: 8.6,
             iso_azimuth: std::f32::consts::FRAC_PI_4,
             iso_elevation: 0.615, // ~35.26 deg classic true isometric!
-            chase_yaw: 2.15,
+            chase_yaw: 1.20,
             iso_dist: DEFAULT_ISO_DIST,
             chase_arm_fraction: 1.0,
             chase_vert_fraction: 1.0,
@@ -415,6 +415,23 @@ fn raycast_layout_walls(origin: Vec3, delta: Vec3, layout: &OfficeLayout, pad: f
         best_t = t;
     }
 
+    // Per-host office doorway lintels (matches `mesh.rs` build_host_corridor_and_doorway).
+    for pod in &layout.host_pods {
+        let cb = pod.corridor.bounds;
+        let ob = pod.bounds;
+        let lintel_min = Vec3::new(ob.min_x - 0.16 - pad, 2.08 - pad, cb.min_z - pad);
+        let lintel_max = Vec3::new(
+            ob.min_x + pad,
+            pod.corridor.doorway_wall_height + 0.045 + pad,
+            cb.max_z + pad,
+        );
+        if let Some(t) = segment_aabb_hit(origin, delta, lintel_min, lintel_max)
+            && t < best_t
+        {
+            best_t = t;
+        }
+    }
+
     best_t
 }
 
@@ -573,8 +590,13 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Player backed close to North outer wall (min_z = -7.5), facing +Z (camera looks toward -Z wall).
-        let north_player = Vec3::new(0.0, 0.0, layout.min_z + 0.55);
+        // 1. Player backed close to North outer wall (min_z = -7.5) inside flagship Office 0,
+        //    facing +Z (camera looks toward -Z wall).
+        let north_player = Vec3::new(
+            layout.host_pods[0].bounds.center().x,
+            0.0,
+            layout.min_z + 0.55,
+        );
         cam.update_with_layout(0.016, north_player, 0.0, &layout);
         let eye = cam.eye_position();
         assert!(
@@ -652,6 +674,40 @@ mod tests {
         assert!(
             clamped_horiz.x >= -5.79 + CHASE_COLLISION_PAD - 0.01,
             "clamp_chase_eye failed to stop before doorway lintel front face: clamped={clamped_horiz:?}"
+        );
+    }
+
+    #[test]
+    fn chase_camera_pulls_in_for_host_corridor_wall_and_office_doorway_lintel() {
+        let layout = OfficeLayout::build();
+        let pod = &layout.host_pods[1]; // macbookpro office
+        let cb = pod.corridor.bounds;
+        let ob = pod.bounds;
+
+        // Standing inside macbookpro's corridor close to its tall North corridor wall, facing +Z.
+        let mut cam = OfficeCamera {
+            mode: CameraMode::ChaseThirdPerson,
+            ..Default::default()
+        };
+        let corr_player = Vec3::new(cb.center().x, 0.0, cb.min_z + 0.55);
+        cam.update_with_layout(0.016, corr_player, 0.0, &layout);
+        let eye = cam.eye_position();
+        assert!(
+            eye.z >= cb.min_z + CHASE_COLLISION_PAD - 0.02,
+            "chase eye penetrated host corridor north wall: eye={eye:?}, min_z={}",
+            cb.min_z
+        );
+
+        // Horizontal ray at lintel height across macbookpro's office doorway stops before lintel face.
+        let door_z = cb.center().y;
+        let clamped = OfficeCamera::clamp_chase_eye(
+            Vec3::new(ob.min_x + 0.80, 2.20, door_z),
+            Vec3::new(ob.min_x - 1.00, 2.20, door_z),
+            &layout,
+        );
+        assert!(
+            clamped.x >= ob.min_x + CHASE_COLLISION_PAD - 0.01,
+            "clamp_chase_eye failed to stop before host office doorway lintel: clamped={clamped:?}"
         );
     }
 
