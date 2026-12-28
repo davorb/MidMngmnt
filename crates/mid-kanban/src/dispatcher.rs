@@ -1,7 +1,7 @@
 use crate::db::now_epoch_secs;
 use crate::harness::{
     ConfigurableHarness, DispatchCommand, HarnessAdapter, render_card_prompt,
-    render_pre_review_prompt,
+    render_pre_review_prompt, render_status_check_prompt,
 };
 use crate::model::{
     ActorKind, Card, CardStatus, GuardrailKind, GuardrailPolicy, GuardrailTrip, KanbanError,
@@ -22,8 +22,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Default grace window before an `IN_PROGRESS` agent sitting `Idle` (with `turn >= 1`)
-/// is automatically flagged as blocked waiting for user input.
+/// is checked for status and flagged as blocked waiting for user input.
 pub const DEFAULT_IDLE_BLOCK_GRACE: Duration = Duration::from_secs(3);
+
+/// Minimum cooldown between automatic one-shot status check-ins on the same card, preventing
+/// any possibility of repeated status-check loops burning tokens.
+pub const DEFAULT_STATUS_CHECK_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// `herdr-core` label key that opts a terminal into the official `herdr-app` window.
 pub const HERDR_SPACE_LABEL: &str = "herdr.space";
@@ -1219,6 +1223,9 @@ pub struct ReconcileOutcome {
     pub leases_recovered: Vec<String>,
     /// Cards newly marked blocked from live session telemetry (`Blocked` or post-turn `Idle`).
     pub blocked: Vec<String>,
+    /// Cards where a one-shot status check-in was sent because the agent stopped working while `IN_PROGRESS`.
+    #[serde(default)]
+    pub status_checked: Vec<String>,
     /// Cards auto-unblocked after their live session resumed `Running`.
     pub unblocked: Vec<String>,
     /// Cards recorded as failed because their session exited or vanished while still `IN_PROGRESS`.
@@ -1233,6 +1240,7 @@ impl ReconcileOutcome {
         self.heartbeated.is_empty()
             && self.leases_recovered.is_empty()
             && self.blocked.is_empty()
+            && self.status_checked.is_empty()
             && self.unblocked.is_empty()
             && self.failed.is_empty()
             && self.guardrail_tripped.is_empty()
@@ -1399,13 +1407,20 @@ impl Drop for MonitorHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StatusCheckRecord {
+    asked_at_turn: u64,
+    asked_at: Instant,
+}
+
 /// Coordinates atomic claiming, worktree preparation, prompt generation, harness dispatch,
-/// context-preserving rejection/resume, lease heartbeats, and crash reconciliation.
+/// context-preserving rejection/resume, zero-token session liveness, and crash reconciliation.
 pub struct FactoryDispatcher {
     service: Arc<BoardService>,
     launcher: Arc<dyn SessionLauncher>,
     idle_since: Mutex<HashMap<String, Instant>>,
     auto_blocked: Mutex<HashSet<String>>,
+    status_checks: Mutex<HashMap<String, StatusCheckRecord>>,
 }
 
 impl FactoryDispatcher {
@@ -1415,7 +1430,62 @@ impl FactoryDispatcher {
             launcher,
             idle_since: Mutex::new(HashMap::new()),
             auto_blocked: Mutex::new(HashSet::new()),
+            status_checks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Clear the automatic status-check suppression state for `card_id` (e.g. after a human
+    /// explicitly unblocks or resumes a card so a future unexpected stop can check once again).
+    pub fn reset_status_check(&self, card_id: &str) {
+        if let Ok(mut checks) = self.status_checks.lock() {
+            checks.remove(card_id);
+        }
+        if let Ok(mut idle) = self.idle_since.lock() {
+            idle.remove(card_id);
+        }
+    }
+
+    /// Send a one-shot status check-in prompt to a live `IN_PROGRESS` card's interactive session
+    /// (for example, when an operator clicks `[ASK STATUS]` or runs `mid-factory board ask-status`).
+    /// Returns `Ok(true)` if delivered, or `Ok(false)` if no live interactive session is attached.
+    pub fn ask_status(&self, card_id: &str, actor: &ActorKind) -> Result<bool, KanbanError> {
+        let card = self.service.get_card(card_id)?;
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "ask-status only applies to IN_PROGRESS cards".into(),
+            });
+        }
+        let Some(sid) = card
+            .herdr_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(false);
+        };
+        let owner = card
+            .lease_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("factory-worker");
+        let prompt = render_status_check_prompt(&card, &self.service.config().state_dir, owner);
+        let sent = self.launcher.send_followup(sid, &prompt)?;
+        if sent {
+            let _ = self.service.append_event(
+                &card.id,
+                actor,
+                "status_check_sent",
+                &json!({
+                    "auto": false,
+                    "herdr_session_id": sid,
+                }),
+            );
+        }
+        Ok(sent)
     }
 
     pub fn service(&self) -> &Arc<BoardService> {
@@ -1693,6 +1763,7 @@ impl FactoryDispatcher {
         err_context: &str,
     ) -> Result<DispatchOutcome, KanbanError> {
         let sys = ActorKind::system("dispatcher");
+        self.reset_status_check(&card.id);
         let workdir = match self.service.prepare_workdir(&card.id, &sys) {
             Ok(w) => w,
             Err(e) => {
@@ -2019,6 +2090,9 @@ impl FactoryDispatcher {
         if let Ok(mut auto) = self.auto_blocked.lock() {
             auto.remove(&deleted.id);
         }
+        if let Ok(mut checks) = self.status_checks.lock() {
+            checks.remove(&deleted.id);
+        }
 
         // Stop active agent sessions (primary + optional pre-human QA reviewer) before removing worktree.
         let mut session_ids: Vec<String> = Vec::new();
@@ -2301,6 +2375,9 @@ impl FactoryDispatcher {
         if let Ok(mut auto) = self.auto_blocked.lock() {
             auto.retain(|id| active_ids.contains(id.as_str()));
         }
+        if let Ok(mut checks) = self.status_checks.lock() {
+            checks.retain(|id, _| active_ids.contains(id.as_str()));
+        }
 
         // For cards actively in automated pre-review (`AutoReviewing`), monitor the reviewer's
         // session instead of the primary agent's session so we keep the lease alive during QA
@@ -2540,11 +2617,69 @@ impl FactoryDispatcher {
                                 })
                                 .unwrap_or(Duration::ZERO);
                             if elapsed >= idle_block_grace {
-                                let msg = reason.unwrap_or_else(|| {
+                                let mut asked_now = false;
+                                if !is_reviewer && !card.is_blocked {
+                                    let should_ask = self
+                                        .status_checks
+                                        .lock()
+                                        .ok()
+                                        .is_some_and(|map| match map.get(&card.id) {
+                                            None => true,
+                                            Some(prev) => {
+                                                turn > prev.asked_at_turn.saturating_add(1)
+                                                    && prev.asked_at.elapsed()
+                                                        >= DEFAULT_STATUS_CHECK_COOLDOWN
+                                            }
+                                        });
+                                    if should_ask {
+                                        let owner = card
+                                            .lease_owner
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("factory-worker");
+                                        let prompt = render_status_check_prompt(
+                                            &card,
+                                            &self.service.config().state_dir,
+                                            owner,
+                                        );
+                                        if matches!(self.launcher.send_followup(sid, &prompt), Ok(true))
+                                        {
+                                            if let Ok(mut map) = self.status_checks.lock() {
+                                                map.insert(
+                                                    card.id.clone(),
+                                                    StatusCheckRecord {
+                                                        asked_at_turn: turn,
+                                                        asked_at: Instant::now(),
+                                                    },
+                                                );
+                                            }
+                                            let _ = self.service.append_event(
+                                                &card.id,
+                                                &sys,
+                                                "status_check_sent",
+                                                &json!({
+                                                    "auto": true,
+                                                    "turn": turn,
+                                                    "herdr_session_id": sid,
+                                                }),
+                                            );
+                                            outcome.status_checked.push(card.id.clone());
+                                            asked_now = true;
+                                        }
+                                    }
+                                }
+                                let msg = if asked_now {
                                     format!(
-                                        "Waiting for user input (agent idle after turn {turn})"
+                                        "Status check sent — waiting for agent response or user input (idle after turn {turn})"
                                     )
-                                });
+                                } else {
+                                    reason.unwrap_or_else(|| {
+                                        format!(
+                                            "Waiting for user input (agent idle after turn {turn})"
+                                        )
+                                    })
+                                };
                                 if let Ok(updated) = self.service.block_card_at(
                                     &card.id,
                                     &sys,
@@ -2850,6 +2985,7 @@ fn monitor_loop(
     let mut last_hb = Instant::now();
     let mut idle_since: Option<Instant> = None;
     let mut auto_blocked = false;
+    let mut last_status_check: Option<StatusCheckRecord> = None;
     let sys = ActorKind::system("dispatcher");
 
     while !stop.load(Ordering::Relaxed) {
@@ -2955,9 +3091,50 @@ fn monitor_loop(
 
                 let started = *idle_since.get_or_insert_with(Instant::now);
                 if started.elapsed() >= idle_block_grace {
-                    let msg = reason.unwrap_or_else(|| {
-                        format!("Waiting for user input (agent idle after turn {turn})")
-                    });
+                    let mut asked_now = false;
+                    if !card.is_blocked {
+                        let should_ask = match last_status_check {
+                            None => true,
+                            Some(prev) => {
+                                turn > prev.asked_at_turn.saturating_add(1)
+                                    && prev.asked_at.elapsed() >= DEFAULT_STATUS_CHECK_COOLDOWN
+                            }
+                        };
+                        if should_ask {
+                            let prompt = render_status_check_prompt(
+                                &card,
+                                &service.config().state_dir,
+                                owner,
+                            );
+                            if matches!(launcher.send_followup(console_session_id, &prompt), Ok(true))
+                            {
+                                last_status_check = Some(StatusCheckRecord {
+                                    asked_at_turn: turn,
+                                    asked_at: Instant::now(),
+                                });
+                                let _ = service.append_event(
+                                    card_id,
+                                    &sys,
+                                    "status_check_sent",
+                                    &json!({
+                                        "auto": true,
+                                        "turn": turn,
+                                        "herdr_session_id": console_session_id,
+                                    }),
+                                );
+                                asked_now = true;
+                            }
+                        }
+                    }
+                    let msg = if asked_now {
+                        format!(
+                            "Status check sent — waiting for agent response or user input (idle after turn {turn})"
+                        )
+                    } else {
+                        reason.unwrap_or_else(|| {
+                            format!("Waiting for user input (agent idle after turn {turn})")
+                        })
+                    };
                     let _ = service.block_card(card_id, &sys, &msg, Some("waiting_input"));
                     auto_blocked = true;
                 }

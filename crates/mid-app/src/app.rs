@@ -1820,6 +1820,9 @@ impl MidMngmntCore {
                 HudAction::KanbanUnblockCard(card_id) => {
                     self.kanban_unblock_card(&card_id);
                 }
+                HudAction::KanbanAskStatus(card_id) => {
+                    self.kanban_ask_status(&card_id);
+                }
                 HudAction::KanbanCleanupWorktree(card_id) => {
                     self.kanban_cleanup_worktree(&card_id);
                 }
@@ -2352,10 +2355,34 @@ impl MidMngmntCore {
             Ok(card) => {
                 self.kanban_auto_blocked_cards.remove(card_id);
                 self.kanban_idle_timers.remove(card_id);
+                if let Some(disp) = &self.kanban_dispatcher {
+                    disp.reset_status_check(card_id);
+                }
                 self.refresh_kanban_now();
                 self.kanban_status_feedback(format!("UNBLOCKED {}", card.id), false);
             }
             Err(e) => self.kanban_status_feedback(format!("Unblock failed: {e}"), true),
+        }
+    }
+
+    fn kanban_ask_status(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match disp.ask_status(card_id, &actor) {
+            Ok(true) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("SENT STATUS CHECK -> {card_id}"), false);
+            }
+            Ok(false) => {
+                self.kanban_status_feedback(
+                    format!("No live interactive session for {card_id}"),
+                    true,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Ask status failed: {e}"), true),
         }
     }
 
@@ -2415,31 +2442,38 @@ impl MidMngmntCore {
                     }
                 }
                 AgentState::Idle => {
-                    let raw_idle = sess
-                        .raw_status
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase());
-                    let post_turn_idle = sess.turn >= 1
-                        && matches!(raw_idle.as_deref(), Some("idle" | "done"));
-                    if post_turn_idle {
-                        let elapsed = self
-                            .kanban_idle_timers
-                            .entry(card.id.clone())
-                            .or_insert(0.0);
-                        *elapsed += dt;
-                        if *elapsed >= idle_grace_secs && !card.is_blocked {
-                            let reason = format!(
-                                "Waiting for user input (agent idle after turn {})",
-                                sess.turn
-                            );
-                            to_block.push((
-                                card.id.clone(),
-                                reason,
-                                Some("waiting_input".to_string()),
-                            ));
-                        }
-                    } else {
+                    // When a dispatcher is active, let `reconcile_active_sessions` own post-turn
+                    // Idle handling so it can perform the one-shot "ask status" check before
+                    // marking the card blocked (without racing with frame-level sync).
+                    if self.kanban_dispatcher.is_some() {
                         self.kanban_idle_timers.remove(&card.id);
+                    } else {
+                        let raw_idle = sess
+                            .raw_status
+                            .as_deref()
+                            .map(|s| s.trim().to_ascii_lowercase());
+                        let post_turn_idle = sess.turn >= 1
+                            && matches!(raw_idle.as_deref(), Some("idle" | "done"));
+                        if post_turn_idle {
+                            let elapsed = self
+                                .kanban_idle_timers
+                                .entry(card.id.clone())
+                                .or_insert(0.0);
+                            *elapsed += dt;
+                            if *elapsed >= idle_grace_secs && !card.is_blocked {
+                                let reason = format!(
+                                    "Waiting for user input (agent idle after turn {})",
+                                    sess.turn
+                                );
+                                to_block.push((
+                                    card.id.clone(),
+                                    reason,
+                                    Some("waiting_input".to_string()),
+                                ));
+                            }
+                        } else {
+                            self.kanban_idle_timers.remove(&card.id);
+                        }
                     }
                 }
                 AgentState::Working => {

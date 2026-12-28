@@ -14,16 +14,17 @@ pub use config::{FactoryConfig, sanitize_host_id};
 pub use db::{KanbanStore, now_epoch_secs};
 pub use dispatcher::{
     ApproveOutcome, AutoSessionLauncher, DEFAULT_HERDR_SPACE_ID, DEFAULT_IDLE_BLOCK_GRACE,
-    DeleteOutcome, DirectProcessLauncher, DispatchOutcome, FactoryDispatcher, HERDR_SPACE_LABEL,
-    HerdrLauncherConfig, HerdrSessionLauncher, LaunchedSession, MID_HERDR_ENROLLED_LABEL,
-    MonitorHandle, PreReviewBounceOutcome, PreReviewDispatchOutcome, ReconcileOutcome,
-    SessionLauncher, SessionState, SubmitReviewOutcome, classify_herdr_terminal_get,
-    classify_herdr_terminal_get_for_card, evaluate_guardrails, format_blocked_reason,
-    resolve_herdr_space_id_from_snapshot,
+    DEFAULT_STATUS_CHECK_COOLDOWN, DeleteOutcome, DirectProcessLauncher, DispatchOutcome,
+    FactoryDispatcher, HERDR_SPACE_LABEL, HerdrLauncherConfig, HerdrSessionLauncher,
+    LaunchedSession, MID_HERDR_ENROLLED_LABEL, MonitorHandle, PreReviewBounceOutcome,
+    PreReviewDispatchOutcome, ReconcileOutcome, SessionLauncher, SessionState, SubmitReviewOutcome,
+    classify_herdr_terminal_get, classify_herdr_terminal_get_for_card, evaluate_guardrails,
+    format_blocked_reason, resolve_herdr_space_id_from_snapshot,
 };
 pub use harness::{
     ConfigurableHarness, DispatchCommand, HarnessAdapter, HarnessConfig, PromptDelivery,
     agy_trust_settings_json, default_harnesses, render_card_prompt, render_pre_review_prompt,
+    render_status_check_prompt,
 };
 pub use model::{
     ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, CardTelemetry, DEFAULT_MAX_RUNTIME_SECS,

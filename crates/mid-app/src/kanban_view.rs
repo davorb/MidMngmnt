@@ -1353,17 +1353,16 @@ fn draw_kanban_column(
                                         }
                                         _ => {}
                                     }
-                                    if card.status == CardStatus::InProgress
-                                        && let Some(rem) = card.lease_remaining_secs(now_epoch)
-                                    {
-                                        let (l_txt, l_col) = if rem <= 0 {
-                                            ("LEASE EXPIRED".to_string(), COL_RED)
-                                        } else if rem < 20 {
-                                            (format!("LEASE {rem}s"), COL_PROG)
-                                        } else {
-                                            (format!("LEASE {rem}s"), COL_PHOSPHOR)
-                                        };
-                                        mini_tag(ui, &l_txt, l_col);
+                                    if card.status == CardStatus::InProgress {
+                                        if card.herdr_session_id.is_some() {
+                                            if !card.is_blocked {
+                                                mini_tag(ui, "LIVE", COL_PHOSPHOR);
+                                            }
+                                        } else if let Some(rem) = card.lease_remaining_secs(now_epoch)
+                                            && rem <= 0
+                                        {
+                                            mini_tag(ui, "STALE", COL_RED);
+                                        }
                                     }
                                     let eff = board_guardrails.resolve_for_overrides(&card.guardrails);
                                     if card.status == CardStatus::InProgress {
@@ -2010,17 +2009,19 @@ fn draw_card_inspector(
                         card.harness_session_id.as_deref().unwrap_or("—"),
                     );
                     if let Some(owner) = &card.lease_owner {
-                        let rem = card
-                            .lease_remaining_secs(now_epoch)
-                            .map(|s| {
-                                if s <= 0 {
-                                    "EXPIRED".to_string()
-                                } else {
-                                    format!("{s}s left")
-                                }
+                        let sess_state = match_live_terminal_session(card, sessions)
+                            .and_then(|sid| sessions.iter().find(|s| s.id == sid))
+                            .map(|s| match s.state {
+                                mid_core::AgentState::Working => "working",
+                                mid_core::AgentState::Blocked => "blocked",
+                                mid_core::AgentState::Idle => "idle",
                             })
-                            .unwrap_or_else(|| "—".to_string());
-                        kv_row(ui, "LEASE", &format!("{owner} ({rem})"));
+                            .unwrap_or(if card.herdr_session_id.is_some() {
+                                "session tracked"
+                            } else {
+                                "no session"
+                            });
+                        kv_row(ui, "OWNER / LIVENESS", &format!("{owner} ({sess_state})"));
                     }
                     kv_row(
                         ui,
@@ -2163,7 +2164,7 @@ fn draw_card_inspector(
                         ui.add_space(5.0);
                     }
 
-                    // Attach Live Terminal button when `herdr_session_id` matches a live session.
+                    // Attach Live Terminal & manual Ask Status buttons when a live session matches.
                     if let Some(live_sid) = match_live_terminal_session(card, sessions) {
                         let attach_lbl = if card.is_blocked {
                             format!("[ATTACH LIVE TERMINAL TO UNBLOCK: {live_sid}]")
@@ -2177,6 +2178,14 @@ fn draw_card_inspector(
                         };
                         if action_btn(ui, &attach_lbl, attach_col) {
                             actions.push(HudAction::KanbanAttachTerminal(live_sid.to_string()));
+                        }
+                        if card.status == CardStatus::InProgress
+                            && !card.review_stage.is_auto_review_active()
+                        {
+                            ui.add_space(4.0);
+                            if action_btn(ui, "[ASK STATUS]", COL_PROG) {
+                                actions.push(HudAction::KanbanAskStatus(card.id.clone()));
+                            }
                         }
                         ui.add_space(4.0);
                     }
@@ -2343,19 +2352,23 @@ fn draw_card_inspector(
                         ui.add_space(6.0);
                     }
 
-                    // Append-only `card_events` Audit Timeline
+                    // Append-only `card_events` Audit Timeline (filter out legacy `heartbeat` spam rows)
+                    let visible_events: Vec<&CardEvent> = card_events
+                        .iter()
+                        .filter(|ev| ev.event_type != "heartbeat")
+                        .collect();
                     ui.separator();
                     ui.add_space(6.0);
-                    section_label(ui, &format!("AUDIT LOG ({} EVENTS)", card_events.len()));
+                    section_label(ui, &format!("AUDIT LOG ({} EVENTS)", visible_events.len()));
 
-                    if card_events.is_empty() {
+                    if visible_events.is_empty() {
                         ui.label(
                             RichText::new("No recorded events.")
                                 .font(FontId::monospace(10.0))
                                 .color(TEXT_MUTED),
                         );
                     } else {
-                        for ev in card_events.iter().rev() {
+                        for ev in visible_events.into_iter().rev() {
                             let ev_col = match ev.event_type.as_str() {
                                 "approved"
                                 | "branch_merged"
@@ -2386,7 +2399,8 @@ fn draw_card_inspector(
                                 | "card_claimed"
                                 | "dispatched"
                                 | "session_resumed"
-                                | "resume_fallback" => COL_PROG,
+                                | "resume_fallback"
+                                | "status_check_sent" => COL_PROG,
                                 _ => COL_TODO,
                             };
                             Frame::new()
