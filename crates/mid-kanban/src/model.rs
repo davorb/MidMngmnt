@@ -224,6 +224,18 @@ pub struct Card {
     pub retry_count: u32,
     pub max_retries: u32,
     pub needs_human_attention: bool,
+    /// True when the active agent on this card is blocked (e.g. waiting for user input/permission).
+    #[serde(default)]
+    pub is_blocked: bool,
+    /// Human-readable reason describing why the card is currently blocked.
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    /// Machine-readable blocked category (e.g. `permission`, `question`, `waiting_input`, `auth`, `manual`).
+    #[serde(default)]
+    pub blocked_kind: Option<String>,
+    /// Epoch seconds when the card entered the blocked state.
+    #[serde(default)]
+    pub blocked_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -307,6 +319,8 @@ pub struct KanbanSummary {
     pub in_progress: usize,
     pub in_review: usize,
     pub done: usize,
+    #[serde(default)]
+    pub blocked: usize,
     pub needs_attention: usize,
     pub active_wip_weight: u32,
     pub total: usize,

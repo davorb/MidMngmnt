@@ -69,6 +69,11 @@ pub enum HudAction {
         note: String,
     },
     KanbanClearAttention(String),
+    KanbanBlockCard {
+        card_id: String,
+        reason: String,
+    },
+    KanbanUnblockCard(String),
     KanbanCleanupWorktree(String),
     KanbanSweep,
     KanbanAttachTerminal(String),
@@ -413,16 +418,18 @@ fn draw_kanban_world_label(ctx: &Context, state: &HudState<'_>, actions: &mut Ve
     let prog = summary.map(|s| s.in_progress).unwrap_or(0);
     let rev = summary.map(|s| s.in_review).unwrap_or(0);
     let done = summary.map(|s| s.done).unwrap_or(0);
+    let blocked = summary.map(|s| s.blocked).unwrap_or(0);
     let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
+    let alert = attn > 0 || blocked > 0;
 
-    let border_col = if attn > 0 {
+    let border_col = if alert {
         COL_BLOCKED
     } else if state.selected_kanban_board {
         COL_PHOSPHOR
     } else {
         Color32::from_rgb(96, 165, 250)
     };
-    let stroke_w = if state.selected_kanban_board || attn > 0 {
+    let stroke_w = if state.selected_kanban_board || alert {
         2.0
     } else {
         1.4
@@ -491,6 +498,14 @@ fn draw_kanban_world_label(ctx: &Context, state: &HudState<'_>, actions: &mut Ve
                                     .font(FontId::monospace(9.5))
                                     .color(COL_IDLE),
                             );
+                            if blocked > 0 {
+                                ui.label(
+                                    RichText::new(format!("BLK:{blocked}"))
+                                        .font(FontId::monospace(9.5))
+                                        .strong()
+                                        .color(COL_BLOCKED),
+                                );
+                            }
                             if attn > 0 {
                                 ui.label(
                                     RichText::new(format!("!{attn}"))
@@ -1067,8 +1082,13 @@ fn draw_top_right_action_menu(
         let prog = summary.map(|s| s.in_progress).unwrap_or(0);
         let rev = summary.map(|s| s.in_review).unwrap_or(0);
         let done = summary.map(|s| s.done).unwrap_or(0);
+        let blocked = summary.map(|s| s.blocked).unwrap_or(0);
         let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
-        let border_col = if attn > 0 { COL_BLOCKED } else { COL_PHOSPHOR };
+        let border_col = if attn > 0 || blocked > 0 {
+            COL_BLOCKED
+        } else {
+            COL_PHOSPHOR
+        };
 
         egui::Area::new(egui::Id::unique("context_action_menu"))
             .fade_in(false)
@@ -1122,6 +1142,14 @@ fn draw_top_right_action_menu(
                             .font(FontId::monospace(9.5))
                             .color(TEXT_MUTED),
                         );
+                        if blocked > 0 {
+                            ui.label(
+                                RichText::new(format!("! BLOCKED: {blocked} CARD(S)"))
+                                    .font(FontId::monospace(9.5))
+                                    .strong()
+                                    .color(COL_BLOCKED),
+                            );
+                        }
                         if attn > 0 {
                             ui.label(
                                 RichText::new(format!("! HUMAN ATTENTION: {attn} CARD(S)"))
@@ -1650,16 +1678,25 @@ fn draw_bottom_right_minimap(
                             .kanban_snapshot
                             .map(|s| s.summary.needs_attention)
                             .unwrap_or(0);
-                        let kb_lbl = if kb_attn > 0 {
-                            format!("[B] BOARD !{kb_attn}")
+                        let kb_blocked = state
+                            .kanban_snapshot
+                            .map(|s| s.summary.blocked)
+                            .unwrap_or(0);
+                        let kb_alerts = kb_attn + kb_blocked;
+                        let kb_lbl = if kb_alerts > 0 {
+                            format!("[B] BOARD !{kb_alerts}")
                         } else {
                             "[B] BOARD".to_string()
                         };
-                        let kb_accent = if kb_attn > 0 { COL_BLOCKED } else { COL_PHOSPHOR };
+                        let kb_accent = if kb_alerts > 0 {
+                            COL_BLOCKED
+                        } else {
+                            COL_PHOSPHOR
+                        };
                         if small_btn_accent(
                             ui,
                             &kb_lbl,
-                            state.selected_kanban_board || kb_attn > 0,
+                            state.selected_kanban_board || kb_alerts > 0,
                             kb_accent,
                         ) {
                             if state.selected_kanban_board {
