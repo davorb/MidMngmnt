@@ -1077,3 +1077,563 @@ fn reject_and_resume_records_failure_and_frees_wip_on_launch_error() {
         .unwrap();
     assert!(svc.claim_card(&card2.id, "w3", &ActorKind::agent("w3")).is_ok());
 }
+
+#[test]
+fn approve_closes_active_session_and_records_audit_event() {
+    let tmp = TempDir::new("approve-close-mock");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new("Close On Done", "Verify session closure", repo.to_string_lossy());
+    req.harness = Some("mock".into());
+    req.use_worktree = Some(false);
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+
+    let dispatched = dispatcher.dispatch_card(&card.id, "worker-1").unwrap();
+    let sid = dispatched.session.herdr_session_id.clone().unwrap();
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    // Moving IN_PROGRESS -> IN_REVIEW must keep the session open for potential reject_and_resume.
+    svc.submit_review(&card.id, &ActorKind::agent("worker-1"), "Ready for review", None)
+        .unwrap();
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    // Rejected non-human approval must NOT close the session.
+    let err = dispatcher
+        .approve(&card.id, &ActorKind::agent("worker-1"), None)
+        .unwrap_err();
+    assert!(matches!(err, KanbanError::HumanApprovalRequired { .. }));
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    // Human approval moves card to DONE and closes the session.
+    let outcome = dispatcher
+        .approve(&card.id, &ActorKind::human("davor"), Some("Ship it"))
+        .unwrap();
+    assert_eq!(outcome.card.status, CardStatus::Done);
+    assert_eq!(outcome.closed_session_id.as_deref(), Some(sid.as_str()));
+    assert!(outcome.session_close_error.is_none());
+    assert!(outcome.card.herdr_session_id.is_none());
+    assert!(matches!(
+        launcher.session_state(&sid).unwrap(),
+        SessionState::Exited { .. }
+    ));
+
+    let events = svc.list_card_events(&card.id).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "approved"));
+    assert!(events.iter().any(|e| {
+        e.event_type == "session_closed"
+            && e.payload_json.contains(&sid)
+            && e.payload_json.contains("approved_done")
+    }));
+}
+
+#[test]
+fn approve_closes_real_direct_child_process() {
+    let tmp = TempDir::new("approve-close-direct");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.harnesses.insert(
+        "long-lived".to_string(),
+        HarnessConfig {
+            name: "long-lived".to_string(),
+            executable: "sh".to_string(),
+            args_template: vec!["-c".into(), "sleep 30".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        },
+    );
+
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(DirectProcessLauncher::new());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new("Direct Sleep", "Kill on DONE", repo.to_string_lossy());
+    req.harness = Some("long-lived".into());
+    req.use_worktree = Some(false);
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+
+    let out = dispatcher.dispatch_card(&card.id, "w-direct").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    svc.submit_review(&card.id, &ActorKind::agent("w-direct"), "Done", None)
+        .unwrap();
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    let outcome = dispatcher
+        .approve(&card.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(outcome.card.status, CardStatus::Done);
+    assert_eq!(outcome.closed_session_id.as_deref(), Some(sid.as_str()));
+    assert!(outcome.session_close_error.is_none());
+    assert!(outcome.card.herdr_session_id.is_none());
+    assert!(matches!(
+        launcher.session_state(&sid).unwrap(),
+        SessionState::Exited { .. }
+    ));
+}
+
+struct TerminateErrorLauncher;
+
+impl SessionLauncher for TerminateErrorLauncher {
+    fn launch(
+        &self,
+        _session_name: &str,
+        _card_id: &str,
+        _cmd: &DispatchCommand,
+        _log_path: &Path,
+    ) -> Result<LaunchedSession, KanbanError> {
+        Ok(LaunchedSession {
+            herdr_session_id: Some("t-offline".into()),
+            harness_session_id: None,
+            log_path: None,
+        })
+    }
+
+    fn session_state(&self, _console_session_id: &str) -> Result<SessionState, KanbanError> {
+        Ok(SessionState::Running)
+    }
+
+    fn send_followup(&self, _console_session_id: &str, _message: &str) -> Result<bool, KanbanError> {
+        Ok(false)
+    }
+
+    fn terminate(&self, _console_session_id: &str) -> Result<(), KanbanError> {
+        Err(KanbanError::Harness("herdr-core daemon offline".into()))
+    }
+}
+
+#[test]
+fn approve_persists_done_and_records_warning_when_session_close_fails() {
+    let tmp = TempDir::new("approve-close-err");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), Arc::new(TerminateErrorLauncher));
+
+    let mut req = NewCardRequest::new("Offline Close", "Still marks DONE", repo.to_string_lossy());
+    req.harness = Some("mock".into());
+    req.use_worktree = Some(false);
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+
+    let _ = dispatcher.dispatch_card(&card.id, "w-off").unwrap();
+    svc.submit_review(&card.id, &ActorKind::agent("w-off"), "Done", None)
+        .unwrap();
+
+    let outcome = dispatcher
+        .approve(&card.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(outcome.card.status, CardStatus::Done);
+    assert!(outcome.closed_session_id.is_none());
+    assert!(
+        outcome
+            .session_close_error
+            .as_deref()
+            .is_some_and(|e| e.contains("daemon offline"))
+    );
+
+    let events = svc.list_card_events(&card.id).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "approved"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "session_close_failed" && e.payload_json.contains("daemon offline"))
+    );
+}
+
+#[test]
+fn sweep_reconciles_lingering_sessions_on_done_cards() {
+    let tmp = TempDir::new("reconcile-done");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new("External Approve", "Approved via service", repo.to_string_lossy());
+    req.harness = Some("mock".into());
+    req.use_worktree = Some(false);
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+
+    let out = dispatcher.dispatch_card(&card.id, "w-ext").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+    svc.submit_review(&card.id, &ActorKind::agent("w-ext"), "Ready", None)
+        .unwrap();
+    // Simulate approval bypassing dispatcher.approve
+    svc.approve(&card.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    let _ = dispatcher.sweep_and_reconcile().unwrap();
+    assert!(matches!(
+        launcher.session_state(&sid).unwrap(),
+        SessionState::Exited { .. }
+    ));
+    assert!(svc.get_card(&card.id).unwrap().herdr_session_id.is_none());
+    let events = svc.list_card_events(&card.id).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "session_closed" && e.payload_json.contains("reconciled_done"))
+    );
+}
+
+#[test]
+fn live_herdr_approve_closes_and_removes_terminal_and_protects_unlabeled_on_reconcile() {
+    let probe_cfg = HerdrLauncherConfig::default();
+    let Ok(bin) = probe_cfg.resolve_binary() else {
+        return; // Skip gracefully when herdr-core is not installed.
+    };
+
+    let tmp = TempDir::new("live-approve");
+    let repo = init_temp_git_repo(tmp.path());
+    let base = std::env::temp_dir().join(format!("mk-hcd-{}", std::process::id()));
+    for sub in ["s", "c", "d", "r"] {
+        std::fs::create_dir_all(base.join(sub)).unwrap();
+    }
+    let session_name = format!("mkd-{}", std::process::id());
+    let env_overrides = vec![
+        ("XDG_STATE_HOME".into(), base.join("s").display().to_string()),
+        ("XDG_CONFIG_HOME".into(), base.join("c").display().to_string()),
+        ("XDG_DATA_HOME".into(), base.join("d").display().to_string()),
+        ("XDG_RUNTIME_DIR".into(), base.join("r").display().to_string()),
+        ("HC_SESSION".into(), session_name.clone()),
+    ];
+
+    let launcher = Arc::new(HerdrSessionLauncher::new(HerdrLauncherConfig {
+        binary_path: Some(bin.clone()),
+        session: Some(session_name),
+        env_overrides: env_overrides.clone(),
+    }));
+
+    let mut cfg = test_config(tmp.path());
+    cfg.harnesses.insert(
+        "live-sleep".to_string(),
+        HarnessConfig {
+            name: "live-sleep".to_string(),
+            executable: "sh".to_string(),
+            args_template: vec!["-c".into(), "sleep 30".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        },
+    );
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    // 1. Dispatch a factory card -> approve -> terminal is killed AND removed from herdr-core.
+    let mut req = NewCardRequest::new("Live Close Card", "Close on DONE", repo.to_string_lossy());
+    req.harness = Some("live-sleep".into());
+    req.use_worktree = Some(false);
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "w-live").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    svc.submit_review(&card.id, &ActorKind::agent("w-live"), "Ready", None)
+        .unwrap();
+    let approved = dispatcher
+        .approve(&card.id, &ActorKind::human("davor"), Some("LGTM"))
+        .unwrap();
+    assert_eq!(approved.card.status, CardStatus::Done);
+    assert_eq!(approved.closed_session_id.as_deref(), Some(sid.as_str()));
+    assert!(approved.card.herdr_session_id.is_none());
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::NotFound);
+
+    // 2. Reconcile protection: if a DONE card points to a terminal owned by a DIFFERENT card,
+    //    reconcile_done_sessions must NOT terminate that other card's live terminal.
+    let mut req2 = NewCardRequest::new("Other Live Card", "Must survive", repo.to_string_lossy());
+    req2.harness = Some("live-sleep".into());
+    req2.use_worktree = Some(false);
+    let card2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
+    let out2 = dispatcher.dispatch_card(&card2.id, "w-other").unwrap();
+    let sid2 = out2.session.herdr_session_id.clone().unwrap();
+
+    // Point already-DONE `card` at `sid2` (owned by `card2`).
+    svc.set_session_ids(&card.id, Some(Some(sid2.clone())), None, &ActorKind::system("test"))
+        .unwrap();
+    let closed = dispatcher.reconcile_done_sessions().unwrap();
+    assert!(closed.is_empty());
+    assert_eq!(
+        launcher.session_state(&sid2).unwrap(),
+        SessionState::Running,
+        "reconcile must never kill a terminal labeled for a different card"
+    );
+    assert!(
+        svc.get_card(&card.id).unwrap().herdr_session_id.is_none(),
+        "stale pointer on DONE card should be cleared"
+    );
+
+    // Clean up test terminal & isolated herdr-core server.
+    launcher.terminate(&sid2).unwrap();
+    let mut stop_cmd = Command::new(&bin);
+    stop_cmd.args(["server", "stop"]);
+    for (k, v) in &env_overrides {
+        stop_cmd.env(k, v);
+    }
+    let _ = stop_cmd.output();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn approve_merges_committed_and_uncommitted_worktree_changes_into_main_before_closing_session() {
+    let tmp = TempDir::new("approve-merge-main");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new(
+        "Ship Feature",
+        "Merge committed + uncommitted files into main",
+        repo.to_string_lossy(),
+    );
+    req.harness = Some("mock".into());
+    req.use_worktree = Some(true);
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+
+    let out = dispatcher.dispatch_card(&card.id, "w-merge").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    // 1. Agent commits one file in the worktree...
+    std::fs::write(out.workdir.join("committed.txt"), "committed work\n").unwrap();
+    let git_wt = |args: &[&str]| {
+        let res = Command::new("git")
+            .arg("-C")
+            .arg(&out.workdir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(res.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&res.stderr));
+    };
+    git_wt(&["add", "committed.txt"]);
+    git_wt(&["commit", "-m", "Add committed.txt"]);
+
+    // 2. ...and leaves an uncommitted + untracked file in the worktree too.
+    std::fs::write(out.workdir.join("uncommitted.txt"), "uncommitted work\n").unwrap();
+
+    svc.submit_review(&card.id, &ActorKind::agent("w-merge"), "Ready", None)
+        .unwrap();
+
+    // Main does NOT have the files yet before approval.
+    assert!(!repo.join("committed.txt").exists());
+    assert!(!repo.join("uncommitted.txt").exists());
+
+    // Approve -> auto-commits uncommitted.txt, merges branch into main, marks DONE, closes session.
+    let approved = dispatcher
+        .approve(&card.id, &ActorKind::human("davor"), Some("Ship it"))
+        .unwrap();
+    assert_eq!(approved.card.status, CardStatus::Done);
+    assert_eq!(approved.closed_session_id.as_deref(), Some(sid.as_str()));
+    assert!(approved.card.herdr_session_id.is_none());
+    assert!(matches!(
+        launcher.session_state(&sid).unwrap(),
+        SessionState::Exited { .. }
+    ));
+
+    let merge = approved.merge.expect("merge outcome returned");
+    assert_eq!(merge.base_branch, "main");
+    assert!(merge.auto_committed);
+    assert!(merge.merged);
+    assert!(merge.fast_forward);
+    assert!(merge.merged_sha.is_some());
+
+    // Both files are now present on `main`!
+    assert_eq!(
+        std::fs::read_to_string(repo.join("committed.txt")).unwrap(),
+        "committed work\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("uncommitted.txt")).unwrap(),
+        "uncommitted work\n"
+    );
+
+    let events = svc.list_card_events(&card.id).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "branch_merged"));
+    assert!(events.iter().any(|e| e.event_type == "session_closed"));
+}
+
+#[test]
+fn approve_merges_diverged_worktree_branch_with_merge_commit_and_handles_conflict_safely() {
+    let tmp = TempDir::new("approve-merge-conflict");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let git_in = |dir: &Path, args: &[&str]| {
+        let res = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(res.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&res.stderr));
+    };
+
+    // Case A: Non-conflicting diverged branches -> clean 3-way merge commit into main.
+    let mut req1 = NewCardRequest::new("Diverged OK", "Merge without conflict", repo.to_string_lossy());
+    req1.harness = Some("mock".into());
+    let card1 = svc.create_card(req1, &ActorKind::human("davor")).unwrap();
+    let out1 = dispatcher.dispatch_card(&card1.id, "w-div1").unwrap();
+    let sid1 = out1.session.herdr_session_id.clone().unwrap();
+
+    // Advance main with a different file.
+    std::fs::write(repo.join("main_only.txt"), "from main\n").unwrap();
+    git_in(&repo, &["add", "main_only.txt"]);
+    git_in(&repo, &["commit", "-m", "Advance main"]);
+
+    // Advance worktree with its own file.
+    std::fs::write(out1.workdir.join("agent_only.txt"), "from agent\n").unwrap();
+    git_in(&out1.workdir, &["add", "agent_only.txt"]);
+    git_in(&out1.workdir, &["commit", "-m", "Agent work"]);
+
+    svc.submit_review(&card1.id, &ActorKind::agent("w-div1"), "Done", None)
+        .unwrap();
+    let approved1 = dispatcher
+        .approve(&card1.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(approved1.card.status, CardStatus::Done);
+    let m1 = approved1.merge.unwrap();
+    assert!(m1.merged);
+    assert!(!m1.fast_forward);
+    assert!(repo.join("main_only.txt").exists());
+    assert!(repo.join("agent_only.txt").exists());
+    assert!(matches!(
+        launcher.session_state(&sid1).unwrap(),
+        SessionState::Exited { .. }
+    ));
+
+    // Case B: Conflicting edit on README.md -> merge aborts cleanly, card stays IN_REVIEW,
+    //         and agent session stays RUNNING so human can reject & resume!
+    let mut req2 = NewCardRequest::new("Conflict Card", "Edits README", repo.to_string_lossy());
+    req2.harness = Some("mock".into());
+    let card2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
+    let out2 = dispatcher.dispatch_card(&card2.id, "w-conf").unwrap();
+    let sid2 = out2.session.herdr_session_id.clone().unwrap();
+
+    std::fs::write(repo.join("README.md"), "# Main Version\n").unwrap();
+    git_in(&repo, &["add", "README.md"]);
+    git_in(&repo, &["commit", "-m", "Main edits README"]);
+
+    std::fs::write(out2.workdir.join("README.md"), "# Agent Version\n").unwrap();
+    git_in(&out2.workdir, &["add", "README.md"]);
+    git_in(&out2.workdir, &["commit", "-m", "Agent edits README"]);
+
+    svc.submit_review(&card2.id, &ActorKind::agent("w-conf"), "Updated README", None)
+        .unwrap();
+
+    let err = dispatcher
+        .approve(&card2.id, &ActorKind::human("davor"), None)
+        .unwrap_err();
+    assert!(matches!(err, KanbanError::Worktree(_)));
+
+    // Card MUST remain IN_REVIEW and session MUST stay Running!
+    assert_eq!(svc.get_card(&card2.id).unwrap().status, CardStatus::InReview);
+    assert_eq!(launcher.session_state(&sid2).unwrap(), SessionState::Running);
+
+    // Main repo MUST be clean (no left-over conflict markers / MERGE_HEAD).
+    let main_status = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&main_status.stdout).trim().is_empty(),
+        "main worktree must remain clean after aborted merge conflict"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# Main Version\n"
+    );
+
+    let events = svc.list_card_events(&card2.id).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "merge_failed"));
+}
+
+#[test]
+fn approve_merges_into_main_even_when_repo_is_checked_out_on_another_branch() {
+    let tmp = TempDir::new("approve-other-branch");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let git_in = |dir: &Path, args: &[&str]| {
+        let res = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(res.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&res.stderr));
+    };
+
+    // Switch main repo away from `main` onto a separate branch.
+    git_in(&repo, &["checkout", "-b", "wip-other"]);
+
+    let mut req = NewCardRequest::new("Other Branch Merge", "FF main without checkout", repo.to_string_lossy());
+    req.harness = Some("mock".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "w-ob").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+
+    std::fs::write(out.workdir.join("new_feature.rs"), "// hello\n").unwrap();
+    svc.submit_review(&card.id, &ActorKind::agent("w-ob"), "Done", None)
+        .unwrap();
+
+    let approved = dispatcher
+        .approve(&card.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(approved.card.status, CardStatus::Done);
+    assert!(approved.merge.as_ref().is_some_and(|m| m.merged && m.fast_forward));
+    assert!(matches!(
+        launcher.session_state(&sid).unwrap(),
+        SessionState::Exited { .. }
+    ));
+
+    // Main repo stayed on `wip-other`, while `refs/heads/main` now contains `new_feature.rs`!
+    let cur_branch = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&cur_branch.stdout).trim(), "wip-other");
+
+    let show_file = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["show", "main:new_feature.rs"])
+        .output()
+        .unwrap();
+    assert!(show_file.status.success());
+    assert_eq!(String::from_utf8_lossy(&show_file.stdout), "// hello\n");
+}

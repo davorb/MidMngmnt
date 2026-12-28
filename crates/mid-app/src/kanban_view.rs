@@ -907,13 +907,18 @@ fn draw_card_inspector(
                     } else {
                         for ev in card_events.iter().rev() {
                             let ev_col = match ev.event_type.as_str() {
-                                "approved" | "worktree_cleaned" => COL_DONE,
+                                "approved"
+                                | "worktree_cleaned"
+                                | "session_closed"
+                                | "branch_merged" => COL_DONE,
                                 "rejected"
                                 | "failed"
                                 | "execution_failed"
                                 | "lease_expired"
                                 | "needs_human_attention"
-                                | "resume_attempt_failed" => COL_RED,
+                                | "resume_attempt_failed"
+                                | "session_close_failed"
+                                | "merge_failed" => COL_RED,
                                 "submitted_for_review" | "review_submitted" => COL_REV,
                                 "claimed"
                                 | "card_claimed"

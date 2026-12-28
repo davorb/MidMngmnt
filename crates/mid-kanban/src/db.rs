@@ -633,6 +633,45 @@ impl KanbanStore {
         Ok(updated)
     }
 
+    /// Clear `herdr_session_id` after closing/reconciling a card's console session and
+    /// record an append-only `session_closed` audit event.
+    pub fn clear_herdr_session_id(
+        &self,
+        card_id: &str,
+        closed_session_id: &str,
+        reason: &str,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = get_card_in_tx(&tx, card_id)?;
+
+        tx.execute(
+            "UPDATE cards SET
+                herdr_session_id = NULL,
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "session_closed",
+            &json!({
+                "herdr_session_id": closed_session_id,
+                "reason": reason,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Transition `IN_PROGRESS -> IN_REVIEW` with summary and optional diff/PR pointer.
     pub fn submit_review(
         &self,

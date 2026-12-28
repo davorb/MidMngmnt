@@ -412,11 +412,40 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             json,
         } => {
             let actor = parse_or_default_human(actor.as_deref())?;
-            let card = service.approve(&card_id, &actor, note.as_deref())?;
+            let outcome = dispatcher.approve(&card_id, &actor, note.as_deref())?;
             if json {
-                Ok(serde_json::to_string_pretty(&card)?)
+                Ok(serde_json::to_string_pretty(&outcome.card)?)
             } else {
-                Ok(format!("Approved {} -> [{}] by {}", card.id, card.status, actor))
+                let mut details = Vec::new();
+                if let Some(m) = &outcome.merge
+                    && m.merged
+                {
+                    let sha = m
+                        .merged_sha
+                        .as_deref()
+                        .map(|s| &s[..s.len().min(7)])
+                        .unwrap_or("HEAD");
+                    details.push(format!("merged {} -> {} @ {sha}", m.branch_name, m.base_branch));
+                }
+                if let Some(err) = &outcome.session_close_error {
+                    details.push(format!("warning: failed closing session: {err}"));
+                } else if let Some(sid) = &outcome.closed_session_id {
+                    details.push(format!("closed session {sid}"));
+                }
+                if details.is_empty() {
+                    Ok(format!(
+                        "Approved {} -> [{}] by {}",
+                        outcome.card.id, outcome.card.status, actor
+                    ))
+                } else {
+                    Ok(format!(
+                        "Approved {} -> [{}] by {} ({})",
+                        outcome.card.id,
+                        outcome.card.status,
+                        actor,
+                        details.join(", ")
+                    ))
+                }
             }
         }
 

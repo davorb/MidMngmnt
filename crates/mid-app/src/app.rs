@@ -1345,21 +1345,60 @@ impl MidMngmntCore {
         }
     }
 
+    fn clear_closed_session_selection(&mut self, closed_sid: &str) {
+        let suffix = format!("/{closed_sid}");
+        let matches_selected = self
+            .selected_agent_id
+            .as_deref()
+            .is_some_and(|id| id == closed_sid || id.ends_with(&suffix));
+        if matches_selected {
+            self.selected_agent_id = None;
+            if self.inspect_open {
+                self.close_inspect();
+            }
+        }
+    }
+
     fn kanban_approve_card(&mut self, card_id: &str, note: Option<&str>) {
-        let Some(svc) = self.kanban_service.clone() else {
-            self.kanban_status_feedback("Kanban DB unavailable", true);
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
             return;
         };
         let actor = Self::default_human_actor();
-        match svc.approve(card_id, &actor, note) {
-            Ok(card) => {
+        match disp.approve(card_id, &actor, note) {
+            Ok(outcome) => {
+                self.kanban_monitors.remove(&outcome.card.id);
+                if let Some(closed_sid) = outcome.closed_session_id.as_deref() {
+                    self.clear_closed_session_selection(closed_sid);
+                }
                 self.refresh_kanban_now();
-                self.kanban_status_feedback(
-                    format!("APPROVED {} -> DONE (by {})", card.id, actor),
-                    false,
-                );
+                let mut details = Vec::new();
+                if let Some(m) = &outcome.merge
+                    && m.merged
+                {
+                    details.push(format!("merged into {}", m.base_branch));
+                }
+                if let Some(err) = &outcome.session_close_error {
+                    details.push(format!("session close warning: {err}"));
+                } else if let Some(sid) = &outcome.closed_session_id {
+                    details.push(format!("closed session {sid}"));
+                }
+                let banner = if details.is_empty() {
+                    format!("APPROVED {} -> DONE (by {})", outcome.card.id, actor)
+                } else {
+                    format!(
+                        "APPROVED {} -> DONE (by {}) — {}",
+                        outcome.card.id,
+                        actor,
+                        details.join(", ")
+                    )
+                };
+                self.kanban_status_feedback(banner, outcome.session_close_error.is_some());
             }
-            Err(e) => self.kanban_status_feedback(format!("Approve failed: {e}"), true),
+            Err(e) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("Approve failed: {e}"), true);
+            }
         }
     }
 
@@ -3754,5 +3793,86 @@ mod tests {
             "dispatching a card from UI must spawn and track a MonitorHandle"
         );
         core.kanban_monitors.clear();
+    }
+
+    #[test]
+    fn kanban_ui_approve_closes_dispatched_session_and_clears_monitor() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        let mut fcfg = FactoryConfig::for_dir(
+            core.cfg.kanban_state_dir.clone().unwrap(),
+            "ui-approve-host",
+        );
+        fcfg.harnesses.insert(
+            "ui-sleep".to_string(),
+            mid_kanban::HarnessConfig {
+                name: "ui-sleep".to_string(),
+                executable: "sh".to_string(),
+                args_template: vec!["-c".into(), "sleep 30".into()],
+                prompt_delivery: mid_kanban::PromptDelivery::StdinFile,
+                resume_flag: None,
+                cooldown_secs: 0,
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let svc = Arc::new(
+            BoardService::with_probe(fcfg, Arc::new(mid_kanban::StaticResourceProbe::healthy()))
+                .unwrap(),
+        );
+        let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
+        let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
+        core.kanban_service = Some(Arc::clone(&svc));
+        core.kanban_dispatcher = Some(disp);
+        core.refresh_kanban_now();
+
+        let mut req = NewCardRequest::new("UI Close Session", "Sleep then approve", "/tmp");
+        req.use_worktree = Some(false);
+        req.harness = Some("ui-sleep".to_string());
+        core.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
+        let cid = core
+            .kanban_snapshot
+            .as_ref()
+            .unwrap()
+            .cards
+            .first()
+            .unwrap()
+            .id
+            .clone();
+
+        core.handle_hud_actions(vec![HudAction::KanbanDispatchCard(cid.clone())]);
+        let sid = svc.get_card(&cid).unwrap().herdr_session_id.unwrap();
+        assert_eq!(
+            launcher.session_state(&sid).unwrap(),
+            mid_kanban::SessionState::Running
+        );
+        assert!(core.kanban_monitors.contains_key(&cid));
+
+        // Agent submits for review -> session stays live while awaiting human decision.
+        svc.submit_review(&cid, &ActorKind::agent("midmngmnt-ui"), "Ready", None)
+            .unwrap();
+        core.refresh_kanban_now();
+        assert_eq!(
+            launcher.session_state(&sid).unwrap(),
+            mid_kanban::SessionState::Running
+        );
+
+        // Human approves via UI -> card moves to DONE, session is closed, monitor is removed.
+        core.handle_hud_actions(vec![HudAction::KanbanApproveCard {
+            card_id: cid.clone(),
+            note: Some("Looks good".to_string()),
+        }]);
+        let done_card = svc.get_card(&cid).unwrap();
+        assert_eq!(done_card.status, mid_kanban::CardStatus::Done);
+        assert!(done_card.herdr_session_id.is_none());
+        assert!(!core.kanban_monitors.contains_key(&cid));
+        assert!(matches!(
+            launcher.session_state(&sid).unwrap(),
+            mid_kanban::SessionState::Exited { .. }
+        ));
+        assert!(
+            core.kanban_ui
+                .last_status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("closed session") && b.contains(&sid))
+        );
     }
 }

@@ -1,6 +1,7 @@
 use crate::harness::{ConfigurableHarness, DispatchCommand, HarnessAdapter, render_card_prompt};
 use crate::model::{ActorKind, Card, CardStatus, KanbanError, SweepOutcome};
 use crate::service::BoardService;
+use crate::worktree::MergeOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -49,6 +50,22 @@ pub trait SessionLauncher: Send + Sync {
     fn send_followup(&self, console_session_id: &str, message: &str) -> Result<bool, KanbanError>;
 
     fn terminate(&self, console_session_id: &str) -> Result<(), KanbanError>;
+
+    /// Terminate a console session associated with `card_id`.
+    /// When `require_card_label` is `true`, transports that support terminal labels only terminate
+    /// if the live terminal's `mid_card_id` label matches `card_id` (avoiding killing a reused
+    /// terminal address during background reconciliation).
+    /// Returns `Ok(true)` if the session was closed or already gone, or `Ok(false)` if the
+    /// address belonged to a different terminal and was left untouched.
+    fn terminate_for_card(
+        &self,
+        console_session_id: &str,
+        _card_id: &str,
+        _require_card_label: bool,
+    ) -> Result<bool, KanbanError> {
+        self.terminate(console_session_id)?;
+        Ok(true)
+    }
 }
 
 /// Configuration for `HerdrSessionLauncher`.
@@ -252,12 +269,56 @@ impl SessionLauncher for HerdrSessionLauncher {
     }
 
     fn terminate(&self, console_session_id: &str) -> Result<(), KanbanError> {
-        match self.call_rpc(
+        let mut conn = HerdrRpcClient::connect(&self.config)?;
+        match conn.call(
             "terminal.kill",
             json!({ "terminal": console_session_id }),
         ) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                // Remove the finished terminal record so closed factory sessions do not linger.
+                let _ = conn.call("terminal.rm", json!({ "terminal": console_session_id }));
+                Ok(())
+            }
             Err(KanbanError::Harness(msg)) if msg.contains("not_found") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn terminate_for_card(
+        &self,
+        console_session_id: &str,
+        card_id: &str,
+        require_card_label: bool,
+    ) -> Result<bool, KanbanError> {
+        let mut conn = HerdrRpcClient::connect(&self.config)?;
+        match conn.call(
+            "terminal.get",
+            json!({ "terminal": console_session_id }),
+        ) {
+            Ok(val) => {
+                let label_card_id = val
+                    .get("labels")
+                    .and_then(|l| l.get("mid_card_id"))
+                    .and_then(|v| v.as_str());
+                match label_card_id {
+                    Some(owner) if owner != card_id => return Ok(false),
+                    None if require_card_label => return Ok(false),
+                    _ => {}
+                }
+            }
+            Err(KanbanError::Harness(msg)) if msg.contains("not_found") => return Ok(true),
+            Err(e) => return Err(e),
+        }
+
+        match conn.call(
+            "terminal.kill",
+            json!({ "terminal": console_session_id }),
+        ) {
+            Ok(_) => {
+                let _ = conn.call("terminal.rm", json!({ "terminal": console_session_id }));
+                Ok(true)
+            }
+            Err(KanbanError::Harness(msg)) if msg.contains("not_found") => Ok(true),
             Err(e) => Err(e),
         }
     }
@@ -549,6 +610,30 @@ impl SessionLauncher for AutoSessionLauncher {
             self.herdr.terminate(console_session_id)
         }
     }
+
+    fn terminate_for_card(
+        &self,
+        console_session_id: &str,
+        card_id: &str,
+        require_card_label: bool,
+    ) -> Result<bool, KanbanError> {
+        if console_session_id.starts_with("direct:") {
+            self.direct
+                .terminate_for_card(console_session_id, card_id, require_card_label)
+        } else {
+            self.herdr
+                .terminate_for_card(console_session_id, card_id, require_card_label)
+        }
+    }
+}
+
+/// Outcome of human approval (`IN_REVIEW -> DONE`) including merge and session closure status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApproveOutcome {
+    pub card: Card,
+    pub merge: Option<MergeOutcome>,
+    pub closed_session_id: Option<String>,
+    pub session_close_error: Option<String>,
 }
 
 /// Outcome of dispatching or context-preservingly resuming a card.
@@ -928,7 +1013,147 @@ impl FactoryDispatcher {
         }
     }
 
-    /// Sweep expired leases and terminate any orphaned live sessions belonging to swept cards.
+    /// **Mandatory human-only** approval (`IN_REVIEW -> DONE`):
+    /// 1. Merges the card's worktree branch into `base_branch` (committing any uncommitted
+    ///    worktree changes first). If merging fails (e.g. conflict), the card remains in
+    ///    `IN_REVIEW` and the agent session stays open so the issue can be resolved.
+    /// 2. Transitions the card to `DONE`.
+    /// 3. Closes the card's associated agent session.
+    ///
+    /// Session termination errors do not roll back an already-persisted approval; instead they
+    /// are logged, recorded as `session_close_failed` in `card_events`, and surfaced via
+    /// `ApproveOutcome::session_close_error`.
+    pub fn approve(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+    ) -> Result<ApproveOutcome, KanbanError> {
+        let (card, merge) = self
+            .service
+            .approve_with_merge_outcome(card_id, actor, note)?;
+        let Some(sid) = card
+            .herdr_session_id
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(ApproveOutcome {
+                card,
+                merge,
+                closed_session_id: None,
+                session_close_error: None,
+            });
+        };
+
+        let sys = ActorKind::system("dispatcher");
+        match self.launcher.terminate_for_card(&sid, &card.id, false) {
+            Ok(true) => {
+                let updated = self
+                    .service
+                    .clear_herdr_session_id(&card.id, &sid, "approved_done", &sys)?;
+                Ok(ApproveOutcome {
+                    card: updated,
+                    merge,
+                    closed_session_id: Some(sid),
+                    session_close_error: None,
+                })
+            }
+            Ok(false) => {
+                let updated = self.service.clear_herdr_session_id(
+                    &card.id,
+                    &sid,
+                    "session_reassigned_skipped",
+                    &sys,
+                )?;
+                Ok(ApproveOutcome {
+                    card: updated,
+                    merge,
+                    closed_session_id: None,
+                    session_close_error: None,
+                })
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                tracing::warn!(
+                    "card {} approved to DONE, but failed closing session '{}': {}",
+                    card.id,
+                    sid,
+                    err_str
+                );
+                let _ = self.service.append_event(
+                    &card.id,
+                    &sys,
+                    "session_close_failed",
+                    &json!({
+                        "herdr_session_id": sid,
+                        "reason": "approved_done",
+                        "error": err_str,
+                    }),
+                );
+                Ok(ApproveOutcome {
+                    card,
+                    merge,
+                    closed_session_id: None,
+                    session_close_error: Some(err_str),
+                })
+            }
+        }
+    }
+
+    /// Close any lingering console sessions still attached to `DONE` cards (for example, cards
+    /// approved via `BoardService::approve` directly or from another process).
+    /// Returns `(card_id, closed_session_id)` pairs for sessions that were closed.
+    pub fn reconcile_done_sessions(&self) -> Result<Vec<(String, String)>, KanbanError> {
+        let done_cards = self.service.list_cards(Some(CardStatus::Done))?;
+        let sys = ActorKind::system("dispatcher");
+        let mut closed = Vec::new();
+
+        for card in done_cards {
+            let Some(sid) = card
+                .herdr_session_id
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+
+            match self.launcher.terminate_for_card(&sid, &card.id, true) {
+                Ok(true) => {
+                    let _ = self.service.clear_herdr_session_id(
+                        &card.id,
+                        &sid,
+                        "reconciled_done",
+                        &sys,
+                    );
+                    closed.push((card.id, sid));
+                }
+                Ok(false) => {
+                    // Terminal address no longer belongs to this DONE card; clear stale pointer.
+                    let _ = self.service.clear_herdr_session_id(
+                        &card.id,
+                        &sid,
+                        "session_reassigned_skipped",
+                        &sys,
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "reconcile_done_sessions failed closing session '{}' for DONE card {}: {}",
+                        sid,
+                        card.id,
+                        e
+                    );
+                }
+            }
+        }
+
+        Ok(closed)
+    }
+
+    /// Sweep expired leases, terminate any orphaned live sessions belonging to swept cards,
+    /// and close any lingering sessions still attached to `DONE` cards.
     pub fn sweep_and_reconcile(&self) -> Result<Vec<SweepOutcome>, KanbanError> {
         let outcomes = self.service.sweep_expired_leases()?;
         for outcome in &outcomes {
@@ -938,6 +1163,7 @@ impl FactoryDispatcher {
                 let _ = self.launcher.terminate(sid);
             }
         }
+        let _ = self.reconcile_done_sessions();
         Ok(outcomes)
     }
 
