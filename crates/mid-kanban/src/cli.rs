@@ -268,6 +268,18 @@ pub enum BoardCommand {
         #[arg(long)]
         json: bool,
     },
+
+    /// Reorder a card vertically within its current column (0 = top / highest priority).
+    Reorder {
+        card_id: String,
+        /// 0-based target position within the card's status column (0 = top / highest priority).
+        #[arg(long)]
+        index: usize,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Parse an iterator of CLI args (like `["mid-factory", "board", "status", "--json"]`) and execute.
@@ -823,6 +835,26 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             } else {
                 Ok(format!(
                     "WIP limit: {max_wip} (host CPU/RAM/VRAM resource gates still apply)"
+                ))
+            }
+        }
+
+        BoardCommand::Reorder {
+            card_id,
+            index,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let card = service.reorder_card(&card_id, index, &actor)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Reordered {} [{}] -> #{}",
+                    card.id,
+                    card.status,
+                    card.sort_order + 1
                 ))
             }
         }

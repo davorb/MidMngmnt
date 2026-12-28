@@ -179,6 +179,17 @@ impl BoardService {
             .update_card(card_id, req, actor, now_epoch_secs())
     }
 
+    /// Reorder a card vertically within its current status column (`0` = top / highest priority).
+    pub fn reorder_card(
+        &self,
+        card_id: &str,
+        target_index: usize,
+        actor: &ActorKind,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .reorder_card(card_id, target_index, actor, now_epoch_secs())
+    }
+
     /// Atomically claim the next eligible `TODO` card under WIP and live resource gating.
     pub fn claim_next(&self, owner: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
         let snap = self.probe.sample();

@@ -63,6 +63,10 @@ pub enum HudAction {
     KanbanDispatchCard(String),
     KanbanSetAutoDispatch(bool),
     KanbanSetMaxWip(usize),
+    KanbanReorderCard {
+        card_id: String,
+        target_index: usize,
+    },
     KanbanClaimCard(String),
     KanbanApproveCard {
         card_id: String,

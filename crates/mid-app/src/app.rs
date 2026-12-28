@@ -249,6 +249,7 @@ impl ActiveTerminalView {
 }
 
 struct KanbanBgMessage {
+    epoch: u64,
     snapshot: Option<BoardSnapshot>,
     selected_card_id: Option<String>,
     selected_events: Vec<CardEvent>,
@@ -292,6 +293,7 @@ pub struct MidMngmntCore {
     pub kanban_snapshot: Option<BoardSnapshot>,
     pub kanban_selected_events: Vec<CardEvent>,
     pub kanban_ui: KanbanUiState,
+    kanban_snapshot_epoch: u64,
     kanban_refresh_timer: f32,
     kanban_sweep_timer: f32,
     pub allow_kanban_auto_dispatch: bool,
@@ -419,6 +421,7 @@ impl MidMngmntCore {
             kanban_snapshot: None,
             kanban_selected_events: Vec::new(),
             kanban_ui: KanbanUiState::default(),
+            kanban_snapshot_epoch: 0,
             kanban_refresh_timer: 0.0,
             kanban_sweep_timer: 0.0,
             allow_kanban_auto_dispatch: true,
@@ -640,6 +643,7 @@ impl MidMngmntCore {
 
     /// Synchronously refresh the Kanban board snapshot and selected card's audit trail.
     pub fn refresh_kanban_now(&mut self) {
+        self.kanban_snapshot_epoch = self.kanban_snapshot_epoch.wrapping_add(1);
         let Some(svc) = &self.kanban_service else {
             return;
         };
@@ -695,6 +699,7 @@ impl MidMngmntCore {
         let tx = self.kanban_bg_tx.clone();
         let flag = Arc::clone(&self.kanban_bg_in_flight);
         let sel_id = self.kanban_ui.selected_card_id.clone();
+        let epoch = self.kanban_snapshot_epoch;
 
         std::thread::spawn(move || {
             let mut swept_count = 0usize;
@@ -751,6 +756,7 @@ impl MidMngmntCore {
                 .and_then(|cid| svc.list_card_events(cid).ok())
                 .unwrap_or_default();
             let _ = tx.send(KanbanBgMessage {
+                epoch,
                 snapshot,
                 selected_card_id: sel_id,
                 selected_events,
@@ -815,6 +821,7 @@ impl MidMngmntCore {
         self.kanban_ui.create_modal_open = false;
         self.kanban_ui.wip_edit_active = false;
         self.kanban_ui.wip_edit_just_opened = false;
+        self.kanban_ui.active_drag = None;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, secs: f32) {
@@ -1076,11 +1083,13 @@ impl MidMngmntCore {
                 self.kanban_last_auto_defer_reason = None;
                 self.kanban_status_feedback(format!("Auto-dispatch failed: {err}"), true);
             }
-            if let Some(snap) = msg.snapshot {
-                self.kanban_snapshot = Some(snap);
-            }
-            if msg.selected_card_id == self.kanban_ui.selected_card_id {
-                self.kanban_selected_events = msg.selected_events;
+            if msg.epoch == self.kanban_snapshot_epoch {
+                if let Some(snap) = msg.snapshot {
+                    self.kanban_snapshot = Some(snap);
+                }
+                if msg.selected_card_id == self.kanban_ui.selected_card_id {
+                    self.kanban_selected_events = msg.selected_events;
+                }
             }
             if msg.swept_count > 0 {
                 let text = if msg.attention_flagged > 0 {
@@ -1133,7 +1142,9 @@ impl MidMngmntCore {
                     (self.kanban_auto_dispatch_cooldown - dt).max(0.0);
             }
             let due_sweep = self.kanban_sweep_timer >= 10.0;
-            if due_sweep || self.kanban_refresh_timer >= 2.5 {
+            if (due_sweep || self.kanban_refresh_timer >= 2.5)
+                && self.kanban_ui.active_drag.is_none()
+            {
                 let try_auto_dispatch =
                     self.allow_kanban_auto_dispatch && self.kanban_auto_dispatch_cooldown <= 0.0;
                 if self.spawn_kanban_bg_refresh(due_sweep, try_auto_dispatch) {
@@ -1557,6 +1568,12 @@ impl MidMngmntCore {
                 HudAction::KanbanSetMaxWip(limit) => {
                     self.kanban_set_max_wip(limit);
                 }
+                HudAction::KanbanReorderCard {
+                    card_id,
+                    target_index,
+                } => {
+                    self.kanban_reorder_card(&card_id, target_index);
+                }
                 HudAction::KanbanClaimCard(card_id) => {
                     self.kanban_claim_card(&card_id);
                 }
@@ -1693,6 +1710,32 @@ impl MidMngmntCore {
             }
             Err(e) => {
                 self.kanban_status_feedback(format!("WIP limit update failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_reorder_card(&mut self, card_id: &str, target_index: usize) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.reorder_card(card_id, target_index, &actor) {
+            Ok(card) => {
+                self.kanban_ui.selected_card_id = Some(card.id.clone());
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "PRIORITY #{}: \"{}\" IN {}",
+                        card.sort_order + 1,
+                        card.title,
+                        card.status.display_label()
+                    ),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.kanban_status_feedback(format!("Reorder failed: {e}"), true);
             }
         }
     }
@@ -2957,7 +3000,9 @@ impl MidMngmntCore {
         }
         if self.kanban_open {
             if code == KeyCode::Escape {
-                if self.kanban_ui.create_modal_open {
+                if self.kanban_ui.active_drag.is_some() {
+                    self.kanban_ui.active_drag = None;
+                } else if self.kanban_ui.create_modal_open {
                     self.kanban_ui.create_modal_open = false;
                 } else if self.kanban_ui.wip_edit_active {
                     self.kanban_ui.wip_edit_active = false;
@@ -5091,5 +5136,262 @@ mod tests {
             "restarted UI must detect when a recovered session exits and requeue the card"
         );
         assert_eq!(svc2.get_card(&cid).unwrap().retry_count, 1);
+    }
+
+    #[test]
+    fn kanban_drag_and_drop_reorders_todo_priority_and_supports_escape_cancel() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        core.open_kanban_board(false);
+
+        for title in ["Low First", "Mid Second", "Urgent Third"] {
+            let mut req = NewCardRequest::new(title, "priority test", "/tmp");
+            req.use_worktree = Some(false);
+            req.harness = Some("mock".to_string());
+            core.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
+        }
+
+        let svc = core.kanban_service.clone().unwrap();
+        let initial_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(initial_ids.len(), 3);
+
+        let run_frame = |core: &mut MidMngmntCore| {
+            let (mut delta, _) = core.run_egui_frame(1280, 720, 1.0);
+            delta.clear();
+        };
+
+        // Warm up layout for 2 frames so egui has settled card rects.
+        for _ in 0..2 {
+            run_frame(&mut core);
+        }
+
+        let r0 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[0])
+            .expect("card 0 rect");
+        let r1 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[1])
+            .expect("card 1 rect");
+        let r2 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[2])
+            .expect("card 2 rect");
+        assert!(r0.center().y < r1.center().y && r1.center().y < r2.center().y);
+
+        // 0. Simple click (< drag threshold) selects card 1 without activating drag or reordering.
+        let click_pos = r1.center();
+        core.pending_egui_events
+            .push(Event::PointerMoved(click_pos));
+        run_frame(&mut core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: click_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        assert!(
+            core.kanban_ui.active_drag.is_none(),
+            "pressing without moving past threshold must not start drag"
+        );
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: Pos2::new(click_pos.x + 1.0, click_pos.y + 1.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        assert_eq!(
+            core.kanban_ui.selected_card_id.as_deref(),
+            Some(initial_ids[1].as_str())
+        );
+
+        // 1. Drag "Urgent Third" from index 2 up above card 0 ("Low First"), then release.
+        let start_pos = r2.center();
+        let top_drop = Pos2::new(r0.center().x, r0.top() + 4.0);
+        core.pending_egui_events
+            .push(Event::PointerMoved(start_pos));
+        run_frame(&mut core);
+
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: start_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+
+        // Move past drag threshold up to the top of the TODO column.
+        core.pending_egui_events
+            .push(Event::PointerMoved(top_drop));
+        run_frame(&mut core);
+
+        let active = core
+            .kanban_ui
+            .active_drag
+            .as_ref()
+            .expect("dragging third TODO card past threshold must activate drag state");
+        assert_eq!(active.card_id, initial_ids[2]);
+        assert_eq!(active.origin_index, 2);
+        assert_eq!(active.target_index, 0);
+
+        // Release primary mouse button -> commits reorder to index 0!
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: top_drop,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        assert!(core.kanban_ui.active_drag.is_none());
+
+        let reordered_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            reordered_ids,
+            vec![
+                initial_ids[2].clone(),
+                initial_ids[0].clone(),
+                initial_ids[1].clone(),
+            ]
+        );
+
+        // 1b. Drag top card ("Urgent Third") down below bottom card ("Mid Second") -> index 2.
+        run_frame(&mut core);
+        let new_r0 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[2])
+            .expect("new top rect");
+        let new_r2 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[1])
+            .expect("new bottom rect");
+        let bot_drop = Pos2::new(new_r2.center().x, new_r2.bottom() + 4.0);
+        core.pending_egui_events
+            .push(Event::PointerMoved(new_r0.center()));
+        run_frame(&mut core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: new_r0.center(),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        core.pending_egui_events
+            .push(Event::PointerMoved(bot_drop));
+        run_frame(&mut core);
+        let active_down = core
+            .kanban_ui
+            .active_drag
+            .as_ref()
+            .expect("dragging top card down must activate drag state");
+        assert_eq!(active_down.card_id, initial_ids[2]);
+        assert_eq!(active_down.origin_index, 0);
+        assert_eq!(active_down.target_index, 2);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: bot_drop,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        let after_down_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(after_down_ids, initial_ids);
+
+        // Move "Urgent Third" back to index 0 via HudAction (as inspector [TOP] button does).
+        core.handle_hud_actions(vec![HudAction::KanbanReorderCard {
+            card_id: initial_ids[2].clone(),
+            target_index: 0,
+        }]);
+        run_frame(&mut core);
+        let reordered_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            reordered_ids,
+            vec![
+                initial_ids[2].clone(),
+                initial_ids[0].clone(),
+                initial_ids[1].clone(),
+            ]
+        );
+
+        // 2. Starting a drag and pressing Escape cancels the drag without closing the board or reordering.
+        let cur_r2 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[1])
+            .expect("bottom card rect");
+        let cur_r0 = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&initial_ids[2])
+            .expect("top card rect");
+        let cancel_drop = Pos2::new(cur_r0.center().x, cur_r0.top() + 4.0);
+        core.pending_egui_events
+            .push(Event::PointerMoved(cur_r2.center()));
+        run_frame(&mut core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: cur_r2.center(),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        core.pending_egui_events
+            .push(Event::PointerMoved(cancel_drop));
+        run_frame(&mut core);
+        assert!(core.kanban_ui.active_drag.is_some());
+
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(core.kanban_ui.active_drag.is_none());
+        assert!(
+            core.kanban_open,
+            "Escape during drag must cancel drag, not close Kanban board"
+        );
+
+        // Release mouse after cancel -> must not reorder.
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: cancel_drop,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(&mut core);
+        let after_cancel_ids: Vec<String> = svc
+            .list_cards(Some(CardStatus::Todo))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(after_cancel_ids, reordered_ids);
+
+        // 3. Verify claim_next picks the newly prioritized top card ("Urgent Third").
+        let claimed = svc
+            .claim_next("worker-prio", &ActorKind::agent("worker-prio"))
+            .unwrap();
+        assert_eq!(claimed.id, initial_ids[2]);
     }
 }

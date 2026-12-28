@@ -107,6 +107,7 @@ impl KanbanStore {
 
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sort_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
         tx.execute(
             "INSERT INTO cards (
                 id, host_id, title, spec, repo_path, base_branch, status, harness,
@@ -114,14 +115,14 @@ impl KanbanStore {
                 herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
                 heartbeat_at, retry_count, max_retries, needs_human_attention,
                 is_blocked, blocked_reason, blocked_kind, blocked_at,
-                created_at, updated_at
+                sort_order, created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, 'TODO', ?7,
                 ?8, NULL, NULL, ?9, ?10, ?11,
                 NULL, NULL, NULL, NULL,
                 NULL, 0, ?12, 0,
                 0, NULL, NULL, NULL,
-                ?13, ?13
+                ?13, ?14, ?14
             )",
             params![
                 card_id,
@@ -136,6 +137,7 @@ impl KanbanStore {
                 est_ram_gb,
                 est_vram_gb,
                 max_retries as i64,
+                sort_order,
                 now,
             ],
         )?;
@@ -268,7 +270,7 @@ impl KanbanStore {
         let conn = self.lock_conn()?;
         if let Some(st) = status {
             let mut stmt = conn.prepare(&format!(
-                "{SELECT_CARD_COLS} FROM cards WHERE status = ?1 ORDER BY created_at ASC, id ASC"
+                "{SELECT_CARD_COLS} FROM cards WHERE status = ?1 ORDER BY sort_order ASC, created_at ASC, id ASC"
             ))?;
             let rows = stmt.query_map(params![st.as_str()], row_to_card)?;
             let mut out = Vec::new();
@@ -278,7 +280,7 @@ impl KanbanStore {
             Ok(out)
         } else {
             let mut stmt = conn.prepare(&format!(
-                "{SELECT_CARD_COLS} FROM cards ORDER BY created_at ASC, id ASC"
+                "{SELECT_CARD_COLS} FROM cards ORDER BY sort_order ASC, created_at ASC, id ASC"
             ))?;
             let rows = stmt.query_map([], row_to_card)?;
             let mut out = Vec::new();
@@ -287,6 +289,77 @@ impl KanbanStore {
             }
             Ok(out)
         }
+    }
+
+    /// Reorder a card vertically within its current status column (`0` = top / highest priority).
+    /// Densifies `sort_order` across all cards in that column and appends a `card_reordered` audit event
+    /// when the card's position actually changes.
+    pub fn reorder_card(
+        &self,
+        card_id: &str,
+        target_index: usize,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        let mut ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM cards
+                 WHERE status = ?1
+                 ORDER BY sort_order ASC, created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![card.status.as_str()], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let Some(old_index) = ids.iter().position(|id| id == card_id) else {
+            return Err(KanbanError::NotFound(card_id.to_string()));
+        };
+        let new_index = target_index.min(ids.len().saturating_sub(1));
+        if old_index == new_index {
+            return Ok(card);
+        }
+
+        let moved = ids.remove(old_index);
+        ids.insert(new_index, moved);
+
+        for (idx, id) in ids.iter().enumerate() {
+            if id == card_id {
+                tx.execute(
+                    "UPDATE cards SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![idx as i64, now, id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE cards SET sort_order = ?1 WHERE id = ?2",
+                    params![idx as i64, id],
+                )?;
+            }
+        }
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "card_reordered",
+            &json!({
+                "status": card.status.as_str(),
+                "from_index": old_index,
+                "to_index": new_index,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Chronological (oldest-first) append-only audit trail for a single card.
@@ -420,7 +493,7 @@ impl KanbanStore {
                 let mut stmt = tx.prepare(&format!(
                     "{SELECT_CARD_COLS} FROM cards
                      WHERE status = 'TODO' AND needs_human_attention = 0
-                     ORDER BY created_at ASC, id ASC"
+                     ORDER BY sort_order ASC, created_at ASC, id ASC"
                 ))?;
                 let rows = stmt.query_map([], row_to_card)?;
                 let mut vec = Vec::new();
@@ -461,6 +534,7 @@ impl KanbanStore {
         };
 
         let lease_expires_at = now.saturating_add(cfg.lease_secs as i64);
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InProgress)?;
         tx.execute(
             "UPDATE cards SET
                 status = 'IN_PROGRESS',
@@ -471,9 +545,10 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
+                sort_order = ?4,
                 updated_at = ?3
-             WHERE id = ?4 AND status = 'TODO'",
-            params![owner, lease_expires_at, now, chosen.id],
+             WHERE id = ?5 AND status = 'TODO'",
+            params![owner, lease_expires_at, now, next_order, chosen.id],
         )?;
 
         insert_event(
@@ -726,6 +801,7 @@ impl KanbanStore {
             });
         }
 
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InReview)?;
         tx.execute(
             "UPDATE cards SET
                 status = 'IN_REVIEW',
@@ -735,9 +811,10 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
-                updated_at = ?1
-             WHERE id = ?2",
-            params![now, card_id],
+                sort_order = ?1,
+                updated_at = ?2
+             WHERE id = ?3",
+            params![next_order, now, card_id],
         )?;
 
         insert_event(
@@ -788,6 +865,7 @@ impl KanbanStore {
 
         let new_retry_count = card.retry_count.saturating_add(1);
         let needs_attention = new_retry_count > card.max_retries;
+        let next_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
 
         tx.execute(
             "UPDATE cards SET
@@ -800,11 +878,13 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
-                updated_at = ?3
-             WHERE id = ?4",
+                sort_order = ?3,
+                updated_at = ?4
+             WHERE id = ?5",
             params![
                 new_retry_count as i64,
                 bool_to_int(needs_attention),
+                next_order,
                 now,
                 card_id
             ],
@@ -974,6 +1054,7 @@ impl KanbanStore {
             });
         }
 
+        let next_order = next_sort_order_in_status(&tx, CardStatus::Done)?;
         tx.execute(
             "UPDATE cards SET
                 status = 'DONE',
@@ -984,9 +1065,10 @@ impl KanbanStore {
                 blocked_reason = NULL,
                 blocked_kind = NULL,
                 blocked_at = NULL,
-                updated_at = ?1
-             WHERE id = ?2",
-            params![now, card_id],
+                sort_order = ?1,
+                updated_at = ?2
+             WHERE id = ?3",
+            params![next_order, now, card_id],
         )?;
 
         insert_event(
@@ -1044,6 +1126,7 @@ impl KanbanStore {
         let owner_opt = new_owner.map(str::trim).filter(|s| !s.is_empty());
         let lease_expires_at = owner_opt.map(|_| now.saturating_add(lease_secs as i64));
         let heartbeat_at = owner_opt.map(|_| now);
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InProgress)?;
 
         tx.execute(
             "UPDATE cards SET
@@ -1056,9 +1139,10 @@ impl KanbanStore {
                 lease_owner = ?1,
                 lease_expires_at = ?2,
                 heartbeat_at = ?3,
-                updated_at = ?4
-             WHERE id = ?5",
-            params![owner_opt, lease_expires_at, heartbeat_at, now, card_id],
+                sort_order = ?4,
+                updated_at = ?5
+             WHERE id = ?6",
+            params![owner_opt, lease_expires_at, heartbeat_at, next_order, now, card_id],
         )?;
 
         insert_event(
@@ -1108,6 +1192,11 @@ impl KanbanStore {
             });
         }
 
+        let next_order = if card.status == CardStatus::Todo {
+            card.sort_order
+        } else {
+            next_sort_order_in_status(&tx, CardStatus::Todo)?
+        };
         tx.execute(
             "UPDATE cards SET
                 status = 'TODO',
@@ -1119,9 +1208,10 @@ impl KanbanStore {
                 retry_count = 0,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
-                updated_at = ?1
-             WHERE id = ?2",
-            params![now, card_id],
+                sort_order = ?1,
+                updated_at = ?2
+             WHERE id = ?3",
+            params![next_order, now, card_id],
         )?;
 
         insert_event(
@@ -1173,6 +1263,7 @@ impl KanbanStore {
                 "requeued_todo"
             };
 
+            let next_order = next_sort_order_in_status(&tx, CardStatus::Todo)?;
             tx.execute(
                 "UPDATE cards SET
                     status = 'TODO',
@@ -1184,11 +1275,13 @@ impl KanbanStore {
                     blocked_reason = NULL,
                     blocked_kind = NULL,
                     blocked_at = NULL,
-                    updated_at = ?3
-                 WHERE id = ?4",
+                    sort_order = ?3,
+                    updated_at = ?4
+                 WHERE id = ?5",
                 params![
                     new_retry_count as i64,
                     bool_to_int(needs_attention),
+                    next_order,
                     now,
                     card.id
                 ],
@@ -1332,7 +1425,19 @@ const SELECT_CARD_COLS: &str = "SELECT
     herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
     heartbeat_at, retry_count, max_retries, needs_human_attention,
     is_blocked, blocked_reason, blocked_kind, blocked_at,
-    created_at, updated_at";
+    sort_order, created_at, updated_at";
+
+fn next_sort_order_in_status(
+    tx: &rusqlite::Transaction<'_>,
+    status: CardStatus,
+) -> Result<i64, KanbanError> {
+    let max_order: Option<i64> = tx.query_row(
+        "SELECT MAX(sort_order) FROM cards WHERE status = ?1",
+        params![status.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(max_order.map_or(0, |v| v.saturating_add(1)))
+}
 
 fn get_card_in_tx(tx: &rusqlite::Transaction<'_>, card_id: &str) -> Result<Card, KanbanError> {
     let mut stmt = tx.prepare(&format!("{SELECT_CARD_COLS} FROM cards WHERE id = ?1"))?;
@@ -1400,8 +1505,9 @@ fn row_to_card(row: &Row<'_>) -> rusqlite::Result<Card> {
         blocked_reason: row.get(23)?,
         blocked_kind: row.get(24)?,
         blocked_at: row.get(25)?,
-        created_at: row.get(26)?,
-        updated_at: row.get(27)?,
+        sort_order: row.get(26)?,
+        created_at: row.get(27)?,
+        updated_at: row.get(28)?,
     })
 }
 
@@ -1508,6 +1614,39 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
+    if current < 4 {
+        tx.execute_batch(
+            "ALTER TABLE cards ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX IF NOT EXISTS idx_cards_status_sort
+                ON cards(status, sort_order, created_at, id);",
+        )?;
+        for status in CardStatus::ALL {
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM cards
+                     WHERE status = ?1
+                     ORDER BY created_at ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![status.as_str()], |r| r.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for (idx, id) in ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE cards SET sort_order = ?1 WHERE id = ?2",
+                    params![idx as i64, id],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
             params![now_epoch_secs()],
         )?;
     }

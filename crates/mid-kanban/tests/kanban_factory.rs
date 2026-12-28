@@ -725,6 +725,7 @@ fn harness_presets_and_herdr_structured_params() {
         blocked_reason: None,
         blocked_kind: None,
         blocked_at: None,
+        sort_order: 0,
         created_at: 0,
         updated_at: 0,
     };
@@ -3013,4 +3014,250 @@ fn cli_board_watch_once_reports_reconcile_and_sweep_json() {
     assert!(val["reconciled"]["heartbeated"].is_array());
     assert!(val["reconciled"]["leases_recovered"].is_array());
     assert!(val["swept"].is_array());
+}
+
+#[test]
+fn reorder_card_changes_priority_order_and_claim_next_picks_top() {
+    let tmp = TempDir::new("reorder-priority");
+    let mut cfg = test_config(tmp.path());
+    cfg.max_wip = 2;
+    let svc =
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let human = ActorKind::human("davor");
+
+    let c1 = svc
+        .create_card(NewCardRequest::new("First", "spec 1", "/tmp"), &human)
+        .unwrap();
+    let c2 = svc
+        .create_card(NewCardRequest::new("Second", "spec 2", "/tmp"), &human)
+        .unwrap();
+    let c3 = svc
+        .create_card(NewCardRequest::new("Third", "spec 3", "/tmp"), &human)
+        .unwrap();
+
+    // Initial order is creation order (0, 1, 2).
+    let initial: Vec<String> = svc
+        .list_cards(Some(CardStatus::Todo))
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(initial, vec![c1.id.clone(), c2.id.clone(), c3.id.clone()]);
+
+    // Drag c3 to top (index 0) -> [c3, c1, c2].
+    let moved = svc.reorder_card(&c3.id, 0, &human).unwrap();
+    assert_eq!(moved.sort_order, 0);
+    let after_top: Vec<String> = svc
+        .list_cards(Some(CardStatus::Todo))
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(after_top, vec![c3.id.clone(), c1.id.clone(), c2.id.clone()]);
+
+    // Verify audit event was recorded.
+    let evs = svc.list_card_events(&c3.id).unwrap();
+    let reorder_ev = evs
+        .iter()
+        .find(|e| e.event_type == "card_reordered")
+        .expect("card_reordered event must be logged");
+    let payload: serde_json::Value = serde_json::from_str(&reorder_ev.payload_json).unwrap();
+    assert_eq!(payload["status"], "TODO");
+    assert_eq!(payload["from_index"], 2);
+    assert_eq!(payload["to_index"], 0);
+
+    // Reordering to same position is an idempotent no-op (does not add another event).
+    let ev_count_before = evs.len();
+    let noop = svc.reorder_card(&c3.id, 0, &human).unwrap();
+    assert_eq!(noop.sort_order, 0);
+    assert_eq!(svc.list_card_events(&c3.id).unwrap().len(), ev_count_before);
+
+    // Drag c3 down to bottom (clamped out-of-bounds index 99 -> index 2) -> [c1, c2, c3].
+    let moved_bot = svc.reorder_card(&c3.id, 99, &human).unwrap();
+    assert_eq!(moved_bot.sort_order, 2);
+    let after_bot: Vec<String> = svc
+        .list_cards(Some(CardStatus::Todo))
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(after_bot, vec![c1.id.clone(), c2.id.clone(), c3.id.clone()]);
+
+    // Move c2 to top (index 0) -> [c2, c1, c3], and verify claim_next picks c2 first!
+    svc.reorder_card(&c2.id, 0, &human).unwrap();
+    let claimed = svc
+        .claim_next("worker-1", &ActorKind::agent("worker-1"))
+        .unwrap();
+    assert_eq!(
+        claimed.id, c2.id,
+        "claim_next must pick the highest-priority (top) TODO card"
+    );
+
+    // Next claim_next picks c1 (the next top TODO card).
+    let claimed2 = svc
+        .claim_next("worker-2", &ActorKind::agent("worker-2"))
+        .unwrap();
+    assert_eq!(claimed2.id, c1.id);
+
+    // Reordering within IN_PROGRESS works independently without affecting TODO.
+    let prog_before: Vec<String> = svc
+        .list_cards(Some(CardStatus::InProgress))
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(prog_before, vec![c2.id.clone(), c1.id.clone()]);
+    svc.reorder_card(&c1.id, 0, &human).unwrap();
+    let prog_after: Vec<String> = svc
+        .list_cards(Some(CardStatus::InProgress))
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(prog_after, vec![c1.id.clone(), c2.id.clone()]);
+    assert_eq!(svc.list_cards(Some(CardStatus::Todo)).unwrap()[0].id, c3.id);
+}
+
+#[test]
+fn migration_v4_backfills_sort_order_for_existing_v3_database() {
+    let tmp = TempDir::new("migration-v4");
+    let cfg = test_config(tmp.path());
+    std::fs::create_dir_all(cfg.db_path().parent().unwrap()).unwrap();
+
+    // Manually construct a pre-v4 (schema version 3) SQLite database without `sort_order`.
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, 100), (2, 100), (3, 100);
+             CREATE TABLE cards (
+                id TEXT PRIMARY KEY,
+                host_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                base_branch TEXT NOT NULL,
+                status TEXT NOT NULL,
+                harness TEXT NOT NULL DEFAULT 'agy',
+                use_worktree INTEGER NOT NULL DEFAULT 1,
+                worktree_path TEXT,
+                branch_name TEXT,
+                weight INTEGER NOT NULL DEFAULT 1,
+                est_ram_gb REAL,
+                est_vram_gb REAL,
+                herdr_session_id TEXT,
+                harness_session_id TEXT,
+                lease_owner TEXT,
+                lease_expires_at INTEGER,
+                heartbeat_at INTEGER,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 2,
+                needs_human_attention INTEGER NOT NULL DEFAULT 0,
+                is_blocked INTEGER NOT NULL DEFAULT 0,
+                blocked_reason TEXT,
+                blocked_kind TEXT,
+                blocked_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE card_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                actor TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE board_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             INSERT INTO cards (id, host_id, title, spec, repo_path, base_branch, status, created_at, updated_at)
+             VALUES
+                ('card-b', 'test-host-01', 'Later', '', '/tmp', 'main', 'TODO', 200, 200),
+                ('card-a', 'test-host-01', 'Earlier', '', '/tmp', 'main', 'TODO', 100, 100),
+                ('card-c', 'test-host-01', 'Done One', '', '/tmp', 'main', 'DONE', 150, 150);",
+        )
+        .unwrap();
+    }
+
+    let svc =
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let todos = svc.list_cards(Some(CardStatus::Todo)).unwrap();
+    assert_eq!(todos.len(), 2);
+    assert_eq!(todos[0].id, "card-a");
+    assert_eq!(todos[0].sort_order, 0);
+    assert_eq!(todos[1].id, "card-b");
+    assert_eq!(todos[1].sort_order, 1);
+
+    let dones = svc.list_cards(Some(CardStatus::Done)).unwrap();
+    assert_eq!(dones.len(), 1);
+    assert_eq!(dones[0].id, "card-c");
+    assert_eq!(dones[0].sort_order, 0);
+}
+
+#[test]
+fn cli_board_reorder_updates_card_priority() {
+    let tmp = TempDir::new("cli-reorder");
+    let state_str = tmp.path().join("state").to_string_lossy().to_string();
+
+    let create = |title: &str| -> String {
+        let out = run_from_args([
+            "mid-factory",
+            "--state-dir",
+            &state_str,
+            "--host-id",
+            "reorder-host",
+            "board",
+            "create",
+            "--title",
+            title,
+            "--repo",
+            "/tmp",
+            "--json",
+        ])
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        val["id"].as_str().unwrap().to_string()
+    };
+
+    let id1 = create("Alpha");
+    let id2 = create("Beta");
+    let id3 = create("Gamma");
+
+    let out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "reorder-host",
+        "board",
+        "reorder",
+        &id3,
+        "--index",
+        "0",
+        "--json",
+    ])
+    .unwrap();
+    let moved: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(moved["id"], id3);
+    assert_eq!(moved["sort_order"], 0);
+
+    let listed = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "reorder-host",
+        "board",
+        "list",
+        "--status",
+        "TODO",
+        "--json",
+    ])
+    .unwrap();
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+    let ids: Vec<&str> = arr.iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![id3.as_str(), id1.as_str(), id2.as_str()]);
 }

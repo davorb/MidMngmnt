@@ -1093,6 +1093,7 @@ mod tests {
             blocked_reason: None,
             blocked_kind: None,
             blocked_at: None,
+            sort_order: 0,
             created_at,
             updated_at,
         }

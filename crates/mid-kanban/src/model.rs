@@ -236,6 +236,9 @@ pub struct Card {
     /// Epoch seconds when the card entered the blocked state.
     #[serde(default)]
     pub blocked_at: Option<i64>,
+    /// Explicit vertical display & priority order within the card's status column (smaller = higher priority / top).
+    #[serde(default)]
+    pub sort_order: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }

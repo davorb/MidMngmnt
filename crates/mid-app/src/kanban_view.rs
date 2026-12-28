@@ -33,6 +33,8 @@ const COL_PHOSPHOR: Color32 = Color32::from_rgb(126, 246, 168);
 
 const HARNESS_PRESETS: [&str; 4] = ["agy", "claude", "codex", "mock"];
 pub const MAX_UI_WIP_LIMIT: usize = 99;
+const DRAG_START_THRESHOLD: f32 = 5.0;
+const CARD_GAP: f32 = 6.0;
 
 /// Parse and validate a user-entered WIP limit string (`1..=MAX_UI_WIP_LIMIT`).
 pub fn parse_wip_limit_input(raw: &str) -> Result<usize, String> {
@@ -162,6 +164,67 @@ impl CreateCardForm {
     }
 }
 
+/// Active drag-and-drop state while reordering a card vertically within its column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KanbanCardDrag {
+    pub card_id: String,
+    pub status: CardStatus,
+    pub origin_index: usize,
+    pub target_index: usize,
+    pub insertion_slot: usize,
+    /// Offset from the dragged card's top-left corner to the initial press position.
+    pub grab_offset: Vec2,
+    /// Size of the dragged card used to render the floating drag ghost.
+    pub card_size: Vec2,
+}
+
+/// Compute the insertion gap index in `0..=card_rects.len()` for a vertical drag at `pointer_y`.
+/// Gap `0` is above the first card, gap `k` is between card `k-1` and card `k`, and
+/// gap `card_rects.len()` is below the last card.
+pub fn compute_insertion_slot(pointer_y: f32, card_rects: &[Rect]) -> usize {
+    for (idx, rect) in card_rects.iter().enumerate() {
+        if pointer_y <= rect.center().y {
+            return idx;
+        }
+    }
+    card_rects.len()
+}
+
+/// Convert `(origin_index, insertion_slot)` into the final 0-based `target_index`
+/// after removing the card from `origin_index` and re-inserting it at `insertion_slot`.
+pub fn target_index_from_insertion_slot(
+    origin_index: usize,
+    insertion_slot: usize,
+    len: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let slot = insertion_slot.min(len);
+    let raw = if slot > origin_index { slot - 1 } else { slot };
+    raw.min(len - 1)
+}
+
+/// Compute the screen-space Y coordinate at which to draw the horizontal drop indicator bar.
+pub fn insertion_indicator_y(
+    insertion_slot: usize,
+    card_rects: &[Rect],
+    card_gap: f32,
+) -> Option<f32> {
+    if card_rects.is_empty() {
+        return None;
+    }
+    let slot = insertion_slot.min(card_rects.len());
+    let y = if slot == 0 {
+        card_rects[0].top() - card_gap * 0.45
+    } else if slot >= card_rects.len() {
+        card_rects[card_rects.len() - 1].bottom() + card_gap * 0.45
+    } else {
+        (card_rects[slot - 1].bottom() + card_rects[slot].top()) * 0.5
+    };
+    Some(y)
+}
+
 /// Persistent UI state for the full-screen inspected Wall Kanban Board overlay.
 #[derive(Debug, Clone, Default)]
 pub struct KanbanUiState {
@@ -175,6 +238,9 @@ pub struct KanbanUiState {
     pub reject_note: String,
     pub reject_validation_error: Option<String>,
     pub last_status_banner: Option<String>,
+    pub active_drag: Option<KanbanCardDrag>,
+    #[cfg(test)]
+    pub last_card_rects: std::collections::HashMap<String, Rect>,
 }
 
 /// Find a live `AgentSession` in `sessions` matching a card's `herdr_session_id`.
@@ -215,6 +281,8 @@ pub fn draw_fullscreen_kanban_workspace(
 ) {
     let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(viewport_w, viewport_h));
     let now_epoch = now_epoch_secs();
+    #[cfg(test)]
+    ui_state.last_card_rects.clear();
 
     egui::Area::new(egui::Id::unique("fullscreen_kanban_workspace"))
         .fade_in(false)
@@ -244,6 +312,7 @@ pub fn draw_fullscreen_kanban_workspace(
             draw_kanban_header(&mut hdr_ui, header_rect, snapshot, ui_state, actions);
 
             let Some(snap) = snapshot else {
+                ui_state.active_drag = None;
                 let mut empty_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(body_rect)
@@ -256,6 +325,30 @@ pub fn draw_fullscreen_kanban_workspace(
                 );
                 return;
             };
+
+            // Validate any active drag against the current board snapshot and Escape/modal state.
+            if ui_state.create_modal_open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ui_state.active_drag = None;
+            } else if let Some(drag) = ui_state.active_drag.as_mut() {
+                let col_pos = snap
+                    .cards
+                    .iter()
+                    .filter(|c| c.status == drag.status)
+                    .position(|c| c.id == drag.card_id);
+                let col_len = snap
+                    .cards
+                    .iter()
+                    .filter(|c| c.status == drag.status)
+                    .count();
+                match col_pos {
+                    Some(idx) if col_len >= 2 => {
+                        drag.origin_index = idx;
+                    }
+                    _ => {
+                        ui_state.active_drag = None;
+                    }
+                }
+            }
 
             // Auto-select first available card if nothing is selected or selection vanished.
             if ui_state
@@ -323,6 +416,18 @@ pub fn draw_fullscreen_kanban_workspace(
                 .selected_card_id
                 .as_deref()
                 .and_then(|id| snap.cards.iter().find(|c| c.id == id));
+            let selected_column_order = selected_card.and_then(|sel| {
+                let col_ids: Vec<&str> = snap
+                    .cards
+                    .iter()
+                    .filter(|c| c.status == sel.status)
+                    .map(|c| c.id.as_str())
+                    .collect();
+                col_ids
+                    .iter()
+                    .position(|&id| id == sel.id.as_str())
+                    .map(|idx| (idx, col_ids.len()))
+            });
             let mut insp_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(inspector_rect)
@@ -333,12 +438,30 @@ pub fn draw_fullscreen_kanban_workspace(
                 &mut insp_ui,
                 inspector_rect,
                 selected_card,
+                selected_column_order,
                 selected_card_events,
                 sessions,
                 now_epoch,
                 ui_state,
                 actions,
             );
+
+            // Finalize drop when the primary button is released, or draw floating drag ghost.
+            if ui_state.active_drag.is_some() {
+                if !ctx.input(|i| i.pointer.primary_down()) {
+                    if let Some(drag) = ui_state.active_drag.take()
+                        && drag.target_index != drag.origin_index
+                    {
+                        actions.push(HudAction::KanbanReorderCard {
+                            card_id: drag.card_id,
+                            target_index: drag.target_index,
+                        });
+                    }
+                } else if let Some(drag) = ui_state.active_drag.as_ref() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    draw_drag_ghost(ctx, snap, drag);
+                }
+            }
         });
 
     if ui_state.create_modal_open {
@@ -527,23 +650,45 @@ fn draw_kanban_column(
             ui.add_space(5.0);
 
             ui.horizontal(|ui| {
-                ui.label(
+                let col_title = ui.label(
                     RichText::new(status.display_label())
                         .font(FontId::monospace(12.0))
                         .strong()
                         .color(accent),
                 );
+                if status == CardStatus::Todo {
+                    col_title.on_hover_text(
+                        "Drag cards up/down to set priority (top card is dispatched first)",
+                    );
+                } else if col_cards.len() >= 2 {
+                    col_title.on_hover_text("Drag cards up/down to reorder this column");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     badge_pill(ui, &col_cards.len().to_string(), accent);
+                    if status == CardStatus::Todo && col_cards.len() >= 2 {
+                        ui.label(
+                            RichText::new("DRAG ↕")
+                                .font(FontId::monospace(9.0))
+                                .color(TEXT_MUTED),
+                        )
+                        .on_hover_text(
+                            "Drag cards up/down to change priority — top items are picked first",
+                        );
+                    }
                 });
             });
             ui.add_space(4.0);
             ui.separator();
             ui.add_space(4.0);
 
+            let can_reorder = col_cards.len() >= 2;
             ScrollArea::vertical()
                 .id_salt(("kanban_col_scroll", status.as_str()))
                 .auto_shrink([false, false])
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    drag: egui::scroll_area::DragScroll::Never,
+                    ..egui::scroll_area::ScrollSource::default()
+                })
                 .show(ui, |ui| {
                     if col_cards.is_empty() {
                         ui.add_space(12.0);
@@ -555,23 +700,38 @@ fn draw_kanban_column(
                         return;
                     }
 
-                    for card in col_cards {
+                    let scroll_viewport = ui.clip_rect();
+                    let mut card_rects: Vec<Rect> = Vec::with_capacity(col_cards.len());
+
+                    for (card_idx, card) in col_cards.iter().enumerate() {
                         let is_selected =
                             ui_state.selected_card_id.as_deref() == Some(card.id.as_str());
-                        let fill_col = match (card.is_blocked, is_selected) {
-                            (true, true) => CARD_BG_BLOCKED_SELECTED,
-                            (true, false) => CARD_BG_BLOCKED,
-                            (false, true) => CARD_BG_SELECTED,
-                            (false, false) => CARD_BG,
+                        let is_being_dragged = ui_state
+                            .active_drag
+                            .as_ref()
+                            .is_some_and(|d| d.card_id == card.id);
+                        let fill_col = if is_being_dragged {
+                            Color32::from_rgb(13, 18, 24)
+                        } else {
+                            match (card.is_blocked, is_selected) {
+                                (true, true) => CARD_BG_BLOCKED_SELECTED,
+                                (true, false) => CARD_BG_BLOCKED,
+                                (false, true) => CARD_BG_SELECTED,
+                                (false, false) => CARD_BG,
+                            }
                         };
-                        let stroke_col = if card.is_blocked || card.needs_human_attention {
+                        let stroke_col = if is_being_dragged {
+                            BORDER_SLATE
+                        } else if card.is_blocked || card.needs_human_attention {
                             COL_RED
                         } else if is_selected {
                             accent
                         } else {
                             BORDER_SUBTLE
                         };
-                        let stroke_w = if card.is_blocked {
+                        let stroke_w = if is_being_dragged {
+                            1.2
+                        } else if card.is_blocked {
                             if is_selected { 2.2 } else { 1.6 }
                         } else if is_selected {
                             1.8
@@ -579,7 +739,7 @@ fn draw_kanban_column(
                             1.0
                         };
 
-                        let resp = Frame::new()
+                        let frame_resp = Frame::new()
                             .fill(fill_col)
                             .stroke(Stroke::new(stroke_w, stroke_col))
                             .corner_radius(CornerRadius::same(3))
@@ -587,10 +747,39 @@ fn draw_kanban_column(
                             .show(ui, |ui| {
                                 ui.set_width((ui.available_width() - 2.0).max(80.0));
                                 ui.horizontal(|ui| {
+                                    if can_reorder {
+                                        ui.label(
+                                            RichText::new("::")
+                                                .font(FontId::monospace(10.0))
+                                                .strong()
+                                                .color(if is_selected {
+                                                    accent
+                                                } else {
+                                                    BORDER_SLATE
+                                                }),
+                                        );
+                                    }
+                                    if status == CardStatus::Todo {
+                                        let rank_col = if is_being_dragged {
+                                            TEXT_MUTED
+                                        } else if card_idx == 0 && !card.needs_human_attention {
+                                            COL_PHOSPHOR
+                                        } else {
+                                            COL_TODO
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("#{}", card_idx + 1))
+                                                .font(FontId::monospace(9.5))
+                                                .strong()
+                                                .color(rank_col),
+                                        );
+                                    }
                                     ui.label(
                                         RichText::new(short_card_id(&card.id))
                                             .font(FontId::monospace(9.5))
-                                            .color(if card.is_blocked {
+                                            .color(if is_being_dragged {
+                                                BORDER_SLATE
+                                            } else if card.is_blocked {
                                                 COL_RED_SOFT
                                             } else {
                                                 TEXT_MUTED
@@ -632,7 +821,11 @@ fn draw_kanban_column(
                                     RichText::new(&card.title)
                                         .font(FontId::proportional(12.5))
                                         .strong()
-                                        .color(TEXT_BRIGHT),
+                                        .color(if is_being_dragged {
+                                            TEXT_MUTED
+                                        } else {
+                                            TEXT_BRIGHT
+                                        }),
                                 );
                                 if card.is_blocked
                                     && let Some(reason) = card
@@ -669,17 +862,193 @@ fn draw_kanban_column(
                                     }
                                 });
                             })
-                            .response
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            .response;
 
-                        if resp.clicked() {
+                        let card_rect = frame_resp.rect;
+                        card_rects.push(card_rect);
+                        #[cfg(test)]
+                        ui_state.last_card_rects.insert(card.id.clone(), card_rect);
+
+                        let drag_id = ui.make_persistent_id(("kanban_card_dnd", &card.id));
+                        let sense = if can_reorder {
+                            egui::Sense::click_and_drag()
+                        } else {
+                            egui::Sense::click()
+                        };
+                        let resp = ui.interact(card_rect, drag_id, sense).on_hover_cursor(
+                            if ui_state.active_drag.is_some() {
+                                egui::CursorIcon::Grabbing
+                            } else if can_reorder {
+                                egui::CursorIcon::Grab
+                            } else {
+                                egui::CursorIcon::PointingHand
+                            },
+                        );
+
+                        if can_reorder
+                            && ui_state.active_drag.is_none()
+                            && resp.dragged_by(egui::PointerButton::Primary)
+                        {
+                            let (press_origin, interact_pos) = ui.input(|i| {
+                                (
+                                    i.pointer.press_origin(),
+                                    i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                                )
+                            });
+                            if let (Some(origin), Some(pos)) = (press_origin, interact_pos)
+                                && origin.distance(pos) >= DRAG_START_THRESHOLD
+                            {
+                                ui_state.active_drag = Some(KanbanCardDrag {
+                                    card_id: card.id.clone(),
+                                    status,
+                                    origin_index: card_idx,
+                                    target_index: card_idx,
+                                    insertion_slot: card_idx,
+                                    grab_offset: origin - card_rect.min,
+                                    card_size: card_rect.size(),
+                                });
+                                ui_state.selected_card_id = Some(card.id.clone());
+                                ui_state.reject_validation_error = None;
+                                actions.push(HudAction::KanbanSelectCard(card.id.clone()));
+                            }
+                        }
+
+                        if resp.clicked() && ui_state.active_drag.is_none() {
                             ui_state.selected_card_id = Some(card.id.clone());
                             ui_state.reject_validation_error = None;
                             actions.push(HudAction::KanbanSelectCard(card.id.clone()));
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(CARD_GAP);
                     }
+
+                    // While dragging a card in this column, compute target slot, auto-scroll near edges,
+                    // and paint the horizontal insertion indicator bar.
+                    if let Some(drag) = ui_state.active_drag.as_mut()
+                        && drag.status == status
+                        && !card_rects.is_empty()
+                    {
+                        if let Some(pointer_pos) = ui.input(|i| i.pointer.latest_pos()) {
+                            let slot = compute_insertion_slot(pointer_pos.y, &card_rects);
+                            let target = target_index_from_insertion_slot(
+                                drag.origin_index,
+                                slot,
+                                card_rects.len(),
+                            );
+                            drag.insertion_slot = slot;
+                            drag.target_index = target;
+
+                            let edge_margin = 28.0;
+                            if ui.input(|i| i.pointer.primary_down()) {
+                                if pointer_pos.y < scroll_viewport.top() + edge_margin {
+                                    let frac = ((scroll_viewport.top() + edge_margin
+                                        - pointer_pos.y)
+                                        / edge_margin)
+                                        .clamp(0.0, 1.0);
+                                    ui.scroll_with_delta(Vec2::new(0.0, 8.0 * frac + 2.0));
+                                    ui.ctx().request_repaint();
+                                } else if pointer_pos.y > scroll_viewport.bottom() - edge_margin {
+                                    let frac = ((pointer_pos.y
+                                        - (scroll_viewport.bottom() - edge_margin))
+                                        / edge_margin)
+                                        .clamp(0.0, 1.0);
+                                    ui.scroll_with_delta(Vec2::new(0.0, -(8.0 * frac + 2.0)));
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        }
+
+                        if drag.target_index != drag.origin_index
+                            && let Some(line_y) =
+                                insertion_indicator_y(drag.insertion_slot, &card_rects, CARD_GAP)
+                        {
+                            let painter = ui.painter().with_clip_rect(scroll_viewport.expand(4.0));
+                            let x0 = card_rects[0].left() + 2.0;
+                            let x1 = card_rects[0].right() - 2.0;
+                            let glow = Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                84,
+                            );
+                            painter.line_segment(
+                                [Pos2::new(x0, line_y), Pos2::new(x1, line_y)],
+                                Stroke::new(6.0, glow),
+                            );
+                            painter.line_segment(
+                                [Pos2::new(x0, line_y), Pos2::new(x1, line_y)],
+                                Stroke::new(2.5, accent),
+                            );
+                            painter.circle_filled(Pos2::new(x0, line_y), 3.5, accent);
+                            painter.circle_filled(Pos2::new(x1, line_y), 3.5, accent);
+                        }
+                    }
+                });
+        });
+}
+
+fn draw_drag_ghost(ctx: &Context, snap: &BoardSnapshot, drag: &KanbanCardDrag) {
+    let Some(pointer_pos) = ctx.input(|i| i.pointer.latest_pos()) else {
+        return;
+    };
+    let Some(card) = snap.cards.iter().find(|c| c.id == drag.card_id) else {
+        return;
+    };
+    let accent = status_accent(drag.status);
+    let ghost_pos = pointer_pos - drag.grab_offset;
+    let ghost_w = drag.card_size.x.clamp(140.0, 320.0);
+
+    egui::Area::new(egui::Id::unique("kanban_card_drag_ghost"))
+        .fade_in(false)
+        .interactable(false)
+        .fixed_pos(ghost_pos)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(24, 38, 54, 240))
+                .stroke(Stroke::new(2.0, accent))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(8, 7))
+                .show(ui, |ui| {
+                    ui.set_width((ghost_w - 16.0).max(110.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("::")
+                                .font(FontId::monospace(10.0))
+                                .strong()
+                                .color(accent),
+                        );
+                        let move_txt = if drag.target_index != drag.origin_index {
+                            format!("#{} -> #{}", drag.origin_index + 1, drag.target_index + 1)
+                        } else {
+                            format!("#{}", drag.origin_index + 1)
+                        };
+                        let move_col = if drag.target_index == 0 && drag.status == CardStatus::Todo
+                        {
+                            COL_PHOSPHOR
+                        } else {
+                            accent
+                        };
+                        ui.label(
+                            RichText::new(move_txt)
+                                .font(FontId::monospace(9.5))
+                                .strong()
+                                .color(move_col),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(short_card_id(&card.id))
+                                    .font(FontId::monospace(9.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(&card.title)
+                            .font(FontId::proportional(12.5))
+                            .strong()
+                            .color(TEXT_BRIGHT),
+                    );
                 });
         });
 }
@@ -689,6 +1058,7 @@ fn draw_card_inspector(
     ui: &mut egui::Ui,
     rect: Rect,
     card: Option<&Card>,
+    column_order: Option<(usize, usize)>,
     card_events: &[CardEvent],
     sessions: &[AgentSession],
     now_epoch: i64,
@@ -896,6 +1266,55 @@ fn draw_card_inspector(
                     ui.separator();
                     ui.add_space(6.0);
                     section_label(ui, "ACTIONS");
+
+                    // Priority / Column Order quick controls (in addition to board drag-and-drop).
+                    if let Some((idx, total)) = column_order
+                        && total >= 2
+                    {
+                        ui.horizontal(|ui| {
+                            let rank_label = if card.status == CardStatus::Todo {
+                                format!("PRIORITY: #{} / {}", idx + 1, total)
+                            } else {
+                                format!("ORDER: #{} / {}", idx + 1, total)
+                            };
+                            ui.label(
+                                RichText::new(rank_label)
+                                    .font(FontId::monospace(10.0))
+                                    .strong()
+                                    .color(if idx == 0 && card.status == CardStatus::Todo {
+                                        COL_PHOSPHOR
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if small_order_btn(ui, "DOWN", idx + 1 < total, TEXT_BRIGHT) {
+                                        actions.push(HudAction::KanbanReorderCard {
+                                            card_id: card.id.clone(),
+                                            target_index: idx + 1,
+                                        });
+                                    }
+                                    if small_order_btn(ui, "UP", idx > 0, TEXT_BRIGHT) {
+                                        actions.push(HudAction::KanbanReorderCard {
+                                            card_id: card.id.clone(),
+                                            target_index: idx.saturating_sub(1),
+                                        });
+                                    }
+                                    if card.status == CardStatus::Todo
+                                        && small_order_btn(ui, "TOP", idx > 0, COL_PHOSPHOR)
+                                    {
+                                        actions.push(HudAction::KanbanReorderCard {
+                                            card_id: card.id.clone(),
+                                            target_index: 0,
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(5.0);
+                    }
 
                     // Attach Live Terminal button when `herdr_session_id` matches a live session.
                     if let Some(live_sid) = match_live_terminal_session(card, sessions) {
@@ -1630,6 +2049,24 @@ fn action_btn(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
     .clicked()
 }
 
+fn small_order_btn(ui: &mut egui::Ui, text: &str, enabled: bool, color: Color32) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            RichText::new(text)
+                .font(FontId::monospace(9.5))
+                .strong()
+                .color(if enabled { color } else { TEXT_MUTED }),
+        )
+        .fill(Color32::from_rgb(18, 26, 33))
+        .stroke(Stroke::new(
+            0.9,
+            if enabled { BORDER_SLATE } else { BORDER_SUBTLE },
+        )),
+    )
+    .clicked()
+}
+
 fn short_card_id(id: &str) -> &str {
     if id.len() > 14 { &id[..14] } else { id }
 }
@@ -1711,5 +2148,52 @@ mod tests {
         assert!(parse_wip_limit_input("100").is_err());
         assert!(parse_wip_limit_input("").is_err());
         assert!(parse_wip_limit_input("abc").is_err());
+    }
+
+    #[test]
+    fn drag_insertion_slot_and_target_index_math() {
+        let rects = vec![
+            Rect::from_min_size(Pos2::new(10.0, 100.0), Vec2::new(200.0, 60.0)), // center 130
+            Rect::from_min_size(Pos2::new(10.0, 166.0), Vec2::new(200.0, 60.0)), // center 196
+            Rect::from_min_size(Pos2::new(10.0, 232.0), Vec2::new(200.0, 60.0)), // center 262
+            Rect::from_min_size(Pos2::new(10.0, 298.0), Vec2::new(200.0, 60.0)), // center 328
+        ];
+
+        assert_eq!(compute_insertion_slot(90.0, &rects), 0);
+        assert_eq!(compute_insertion_slot(130.0, &rects), 0);
+        assert_eq!(compute_insertion_slot(131.0, &rects), 1);
+        assert_eq!(compute_insertion_slot(196.0, &rects), 1);
+        assert_eq!(compute_insertion_slot(210.0, &rects), 2);
+        assert_eq!(compute_insertion_slot(280.0, &rects), 3);
+        assert_eq!(compute_insertion_slot(350.0, &rects), 4);
+
+        // Dragging card 2 (C) across all 5 gaps:
+        assert_eq!(target_index_from_insertion_slot(2, 0, 4), 0); // above A
+        assert_eq!(target_index_from_insertion_slot(2, 1, 4), 1); // between A and B
+        assert_eq!(target_index_from_insertion_slot(2, 2, 4), 2); // no-op (top half of C)
+        assert_eq!(target_index_from_insertion_slot(2, 3, 4), 2); // no-op (bottom half of C)
+        assert_eq!(target_index_from_insertion_slot(2, 4, 4), 3); // below D
+
+        // Dragging card 0 (A) across all 5 gaps:
+        assert_eq!(target_index_from_insertion_slot(0, 0, 4), 0); // no-op
+        assert_eq!(target_index_from_insertion_slot(0, 1, 4), 0); // no-op
+        assert_eq!(target_index_from_insertion_slot(0, 2, 4), 1); // below B
+        assert_eq!(target_index_from_insertion_slot(0, 3, 4), 2); // below C
+        assert_eq!(target_index_from_insertion_slot(0, 4, 4), 3); // below D
+    }
+
+    #[test]
+    fn insertion_indicator_y_places_bar_at_expected_gaps() {
+        let rects = vec![
+            Rect::from_min_size(Pos2::new(10.0, 100.0), Vec2::new(200.0, 60.0)), // 100..160
+            Rect::from_min_size(Pos2::new(10.0, 166.0), Vec2::new(200.0, 60.0)), // 166..226
+        ];
+        assert_eq!(insertion_indicator_y(0, &[], 6.0), None);
+        let top_y = insertion_indicator_y(0, &rects, 6.0).unwrap();
+        assert!(top_y < 100.0);
+        let mid_y = insertion_indicator_y(1, &rects, 6.0).unwrap();
+        assert!((mid_y - 163.0).abs() < 0.01);
+        let bot_y = insertion_indicator_y(2, &rects, 6.0).unwrap();
+        assert!(bot_y > 226.0);
     }
 }
