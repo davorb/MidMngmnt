@@ -1,5 +1,6 @@
 use crate::model::{Card, CardEvent};
 use crate::verify::{VerificationReport, is_git_worktree};
+use crate::worktree::WorktreeManager;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -375,16 +376,7 @@ fn resolve_git_inspect_dir(card: &Card) -> String {
 }
 
 fn resolve_base_ref(dir: &Path, base_branch: &str) -> Option<String> {
-    if git_ref_exists(dir, &format!("refs/heads/{base_branch}")) {
-        return Some(base_branch.to_string());
-    }
-    if git_ref_exists(dir, &format!("refs/remotes/origin/{base_branch}")) {
-        return Some(format!("origin/{base_branch}"));
-    }
-    if git_ref_exists(dir, base_branch) {
-        return Some(base_branch.to_string());
-    }
-    None
+    WorktreeManager::resolve_base_ref(dir, base_branch)
 }
 
 fn compute_merge_readiness(
@@ -393,70 +385,7 @@ fn compute_merge_readiness(
     target_ref: &str,
     dirty_files: &[String],
 ) -> MergeReadiness {
-    if !dirty_files.is_empty() {
-        return MergeReadiness::DirtyWorktree {
-            files: dirty_files.to_vec(),
-        };
-    }
-
-    if target_ref == base_ref || git_ok(dir, &["merge-base", "--is-ancestor", target_ref, base_ref])
-    {
-        return MergeReadiness::AlreadyMerged;
-    }
-
-    if git_ok(dir, &["merge-base", "--is-ancestor", base_ref, target_ref]) {
-        return MergeReadiness::FastForward;
-    }
-
-    // Dry-run 3-way merge without touching index or working tree (`git merge-tree --write-tree`).
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["merge-tree", "--write-tree", "--name-only", base_ref, target_ref])
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => MergeReadiness::CleanMerge,
-        Ok(out) if out.status.code() == Some(1) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut conflict_files = Vec::new();
-            let mut detail_lines = Vec::new();
-            let mut lines = stdout.lines();
-            // First line is the tree OID; subsequent non-empty lines before blank line are conflicted paths.
-            let _tree_oid = lines.next();
-            let mut in_files = true;
-            for line in lines {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    in_files = false;
-                    continue;
-                }
-                if in_files {
-                    conflict_files.push(trimmed.to_string());
-                } else {
-                    detail_lines.push(trimmed.to_string());
-                }
-            }
-            let detail = if detail_lines.is_empty() {
-                format!(
-                    "Conflicting merge between '{}' and '{}'",
-                    target_ref, base_ref
-                )
-            } else {
-                detail_lines.join("; ")
-            };
-            MergeReadiness::Conflict {
-                files: conflict_files,
-                detail,
-            }
-        }
-        Ok(out) => MergeReadiness::Unknown {
-            reason: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        },
-        Err(e) => MergeReadiness::Unknown {
-            reason: format!("git merge-tree unavailable: {e}"),
-        },
-    }
+    WorktreeManager::check_merge_readiness(dir, base_ref, target_ref, dirty_files)
 }
 
 fn read_commits(dir: &Path, range: &str, max_count: usize) -> Vec<ReviewCommit> {

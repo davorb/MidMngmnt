@@ -182,8 +182,33 @@ pub enum BoardCommand {
         json: bool,
     },
 
-    /// Human-only approval gate: transition IN_REVIEW -> DONE.
+    /// Human-only approval gate: transition IN_REVIEW -> DONE (if merging hits git conflicts,
+    /// automatically resumes the agent to merge base_branch, resolve conflicts, and auto-merge
+    /// to DONE once verified).
     Approve {
+        card_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Human-only 1-click conflict resolution: send an IN_REVIEW card back to its agent to merge
+    /// base_branch, resolve conflicts, verify, and return to IN_REVIEW (without queuing auto-merge).
+    ResolveConflicts {
+        card_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long, default_value = "factory-worker")]
+        owner: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Human-only cancellation of a queued auto-merge (card returns to IN_REVIEW once conflicts are resolved).
+    CancelAutoMerge {
         card_id: String,
         #[arg(long)]
         actor: Option<String>,
@@ -636,6 +661,17 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                 dispatcher.submit_review(&card_id, &actor, &summary, diff_ref.as_deref())?;
             if json {
                 Ok(serde_json::to_string_pretty(&outcome.card)?)
+            } else if let Some(m) = &outcome.auto_merged {
+                let sha = &m.target_commit[..m.target_commit.len().min(7)];
+                Ok(format!(
+                    "Verification passed & auto-merged {} -> [{}] (merged {} -> {} @ {sha})",
+                    outcome.card.id, outcome.card.status, m.branch_name, m.base_branch
+                ))
+            } else if let Some(reason) = &outcome.auto_merge_deferred_reason {
+                Ok(format!(
+                    "Submitted {} for human review [{}] (auto-merge paused: {reason})",
+                    outcome.card.id, outcome.card.status
+                ))
             } else if outcome.pre_review_dispatched {
                 Ok(format!(
                     "Verification passed for {}; dispatched automated pre-human reviewer [stage={}] (session={:?})",
@@ -720,6 +756,20 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             let outcome = dispatcher.approve(&card_id, &actor, note.as_deref())?;
             if json {
                 Ok(serde_json::to_string_pretty(&outcome.card)?)
+            } else if let Some(disp) = &outcome.conflict_resolution {
+                let strat = disp
+                    .resume_strategy
+                    .as_deref()
+                    .unwrap_or(if disp.resumed { "resumed" } else { "fresh_with_history" });
+                let files_note = if outcome.conflict_files.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", outcome.conflict_files.join(", "))
+                };
+                Ok(format!(
+                    "Merge conflict on {}{files_note}; dispatched agent to merge '{}' & resolve conflicts [{}] (strategy={strat}, auto-merge queued -> DONE once verified)",
+                    outcome.card.id, outcome.card.base_branch, outcome.card.status
+                ))
             } else {
                 let mut details = Vec::new();
                 if let Some(m) = &outcome.merge
@@ -747,6 +797,46 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                         details.join(", ")
                     ))
                 }
+            }
+        }
+
+        BoardCommand::ResolveConflicts {
+            card_id,
+            actor,
+            owner,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let outcome = dispatcher.resolve_conflicts(&card_id, &actor, &owner)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&outcome)?)
+            } else {
+                let strat = outcome
+                    .resume_strategy
+                    .as_deref()
+                    .unwrap_or(if outcome.resumed { "resumed" } else { "fresh_with_history" });
+                Ok(format!(
+                    "Sent {} to agent to merge '{}' & resolve conflicts -> [{}] (strategy={strat})",
+                    outcome.card.id, outcome.card.base_branch, outcome.card.status
+                ))
+            }
+        }
+
+        BoardCommand::CancelAutoMerge {
+            card_id,
+            actor,
+            note,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let card = service.cancel_pending_approval(&card_id, &actor, note.as_deref())?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Cancelled pending auto-merge on {} [{}]",
+                    card.id, card.status
+                ))
             }
         }
 

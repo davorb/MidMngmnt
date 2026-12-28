@@ -649,6 +649,10 @@ impl KanbanStore {
                 sort_order = ?4,
                 review_stage = 'NONE',
                 reviewer_session_id = NULL,
+                pending_approval_actor = NULL,
+                pending_approval_note = NULL,
+                pending_approval_at = NULL,
+                conflict_resolution_rounds = 0,
                 updated_at = ?3
              WHERE id = ?5 AND status = 'TODO'",
             params![owner, lease_expires_at, now, next_order, chosen.id],
@@ -1444,6 +1448,9 @@ impl KanbanStore {
                 sort_order = ?8,
                 review_stage = 'NONE',
                 reviewer_session_id = NULL,
+                pending_approval_actor = NULL,
+                pending_approval_note = NULL,
+                pending_approval_at = NULL,
                 updated_at = ?9
              WHERE id = ?10",
             params![
@@ -1637,6 +1644,9 @@ impl KanbanStore {
                 blocked_at = NULL,
                 sort_order = ?1,
                 reviewer_session_id = NULL,
+                pending_approval_actor = NULL,
+                pending_approval_note = NULL,
+                pending_approval_at = NULL,
                 updated_at = ?2
              WHERE id = ?3",
             params![next_order, now, card_id],
@@ -1710,6 +1720,10 @@ impl KanbanStore {
                 review_stage = 'NONE',
                 reviewer_session_id = NULL,
                 pre_review_rounds = 0,
+                pending_approval_actor = NULL,
+                pending_approval_note = NULL,
+                pending_approval_at = NULL,
+                conflict_resolution_rounds = 0,
                 lease_owner = ?1,
                 lease_expires_at = ?2,
                 heartbeat_at = ?3,
@@ -1734,6 +1748,220 @@ impl KanbanStore {
                 "note": note,
                 "owner": owner_opt,
                 "lease_expires_at": lease_expires_at,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// **Mandatory human-only** transition `IN_REVIEW -> IN_PROGRESS` to ask the card's agent
+    /// to merge `base_branch` into the card's branch and resolve git merge conflicts.
+    ///
+    /// When `auto_merge` is `true` (triggered automatically by `approve` hitting a conflict),
+    /// persists `pending_approval_actor`, `pending_approval_note`, and `pending_approval_at`
+    /// so once the agent resolves conflicts and passes verification, the human approval
+    /// completes the merge to `DONE` automatically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_conflict_resolution(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        auto_merge: bool,
+        approval_note: Option<&str>,
+        conflicting_files: &[String],
+        conflict_detail: &str,
+        new_owner: Option<&str>,
+        lease_secs: u64,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "resolve_conflicts (IN_REVIEW -> IN_PROGRESS)".to_string(),
+            });
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InReview {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "only IN_REVIEW cards can be sent to resolve merge conflicts".into(),
+            });
+        }
+
+        let owner_opt = new_owner.map(str::trim).filter(|s| !s.is_empty());
+        let lease_expires_at = owner_opt.map(|_| now.saturating_add(lease_secs as i64));
+        let heartbeat_at = owner_opt.map(|_| now);
+        let next_order = next_sort_order_in_status(&tx, CardStatus::InProgress)?;
+        let new_round = card.conflict_resolution_rounds.saturating_add(1);
+
+        let (pending_actor, pending_note, pending_at) = if auto_merge {
+            (
+                Some(actor.as_db_string()),
+                approval_note
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                Some(now),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_PROGRESS',
+                needs_human_attention = 0,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                review_stage = 'RESOLVING_CONFLICTS',
+                reviewer_session_id = NULL,
+                lease_owner = ?1,
+                lease_expires_at = ?2,
+                heartbeat_at = ?3,
+                run_active_secs = 0,
+                run_idle_secs = 0,
+                telemetry_state = NULL,
+                telemetry_updated_at = ?5,
+                guardrail_kind = NULL,
+                guardrail_reason = NULL,
+                pending_approval_actor = ?6,
+                pending_approval_note = ?7,
+                pending_approval_at = ?8,
+                conflict_resolution_rounds = ?9,
+                sort_order = ?4,
+                updated_at = ?5
+             WHERE id = ?10",
+            params![
+                owner_opt,
+                lease_expires_at,
+                heartbeat_at,
+                next_order,
+                now,
+                pending_actor,
+                pending_note,
+                pending_at,
+                new_round as i64,
+                card_id
+            ],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "conflict_resolution_requested",
+            &json!({
+                "auto_merge": auto_merge,
+                "approval_note": pending_note,
+                "files": conflicting_files,
+                "detail": conflict_detail,
+                "round": new_round,
+                "owner": owner_opt,
+                "lease_expires_at": lease_expires_at,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// **Mandatory human-only** cancellation of a queued auto-merge (`pending_approval_*`).
+    /// The card continues in its current status (e.g. `IN_PROGRESS` resolving conflicts) and will
+    /// return to `IN_REVIEW` for human re-approval once submitted instead of auto-merging.
+    pub fn cancel_pending_approval(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "cancel_pending_approval".to_string(),
+            });
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+        if !card.has_pending_approval() {
+            return Ok(card);
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                pending_approval_actor = NULL,
+                pending_approval_note = NULL,
+                pending_approval_at = NULL,
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "pending_approval_cancelled",
+            &json!({
+                "previous_approval_actor": card.pending_approval_actor,
+                "note": note.map(str::trim).filter(|s| !s.is_empty()),
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Clear `pending_approval_*` and flag `needs_human_attention = true` when automatic merge
+    /// completion after conflict resolution cannot proceed (e.g. dirty main repo or conflict cap).
+    pub fn clear_pending_approval_and_flag_attention(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        tx.execute(
+            "UPDATE cards SET
+                pending_approval_actor = NULL,
+                pending_approval_note = NULL,
+                pending_approval_at = NULL,
+                needs_human_attention = 1,
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "auto_merge_failed",
+            &json!({
+                "previous_approval_actor": card.pending_approval_actor,
+                "reason": reason,
+                "conflict_resolution_rounds": card.conflict_resolution_rounds,
             }),
             now,
         )?;
@@ -1788,6 +2016,10 @@ impl KanbanStore {
                 review_stage = 'NONE',
                 reviewer_session_id = NULL,
                 pre_review_rounds = 0,
+                pending_approval_actor = NULL,
+                pending_approval_note = NULL,
+                pending_approval_at = NULL,
+                conflict_resolution_rounds = 0,
                 retry_count = 0,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
@@ -1873,6 +2105,11 @@ impl KanbanStore {
                     run_idle_secs = ?7,
                     telemetry_state = NULL,
                     telemetry_updated_at = NULL,
+                    review_stage = 'NONE',
+                    reviewer_session_id = NULL,
+                    pending_approval_actor = NULL,
+                    pending_approval_note = NULL,
+                    pending_approval_at = NULL,
                     sort_order = ?8,
                     updated_at = ?9
                  WHERE id = ?10",
@@ -2169,6 +2406,9 @@ impl KanbanStore {
                 sort_order = ?3,
                 review_stage = 'NONE',
                 reviewer_session_id = NULL,
+                pending_approval_actor = NULL,
+                pending_approval_note = NULL,
+                pending_approval_at = NULL,
                 updated_at = ?4
              WHERE id = ?5",
             params![trip.kind.as_str(), trip.reason, next_order, now, card_id],
@@ -2328,7 +2568,8 @@ const SELECT_CARD_COLS: &str = "SELECT
     max_runtime_secs, max_idle_secs, max_tokens, max_cost_usd,
     active_secs, idle_secs, blocked_secs, run_active_secs, run_idle_secs,
     telemetry_state, telemetry_updated_at, input_tokens, output_tokens, cost_usd,
-    guardrail_kind, guardrail_reason";
+    guardrail_kind, guardrail_reason,
+    pending_approval_actor, pending_approval_note, pending_approval_at, conflict_resolution_rounds";
 
 fn next_sort_order_in_status(
     tx: &rusqlite::Transaction<'_>,
@@ -2444,6 +2685,10 @@ fn row_to_card(row: &Row<'_>) -> rusqlite::Result<Card> {
         },
         guardrail_kind: row.get(50)?,
         guardrail_reason: row.get(51)?,
+        pending_approval_actor: row.get(52)?,
+        pending_approval_note: row.get(53)?,
+        pending_approval_at: row.get(54)?,
+        conflict_resolution_rounds: row.get::<_, i64>(55)?.max(0) as u32,
     })
 }
 
@@ -2624,6 +2869,19 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
+    if current < 7 {
+        tx.execute_batch(
+            "ALTER TABLE cards ADD COLUMN pending_approval_actor TEXT;
+             ALTER TABLE cards ADD COLUMN pending_approval_note TEXT;
+             ALTER TABLE cards ADD COLUMN pending_approval_at INTEGER;
+             ALTER TABLE cards ADD COLUMN conflict_resolution_rounds INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
             params![now_epoch_secs()],
         )?;
     }

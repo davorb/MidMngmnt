@@ -1808,6 +1808,12 @@ impl MidMngmntCore {
                 HudAction::KanbanApproveCard { card_id, note } => {
                     self.kanban_approve_card(&card_id, note.as_deref());
                 }
+                HudAction::KanbanResolveConflicts(card_id) => {
+                    self.kanban_resolve_conflicts(&card_id);
+                }
+                HudAction::KanbanCancelAutoMerge(card_id) => {
+                    self.kanban_cancel_auto_merge(&card_id);
+                }
                 HudAction::KanbanRejectAndResume { card_id, note } => {
                     self.kanban_reject_and_resume(&card_id, &note);
                 }
@@ -2147,12 +2153,40 @@ impl MidMngmntCore {
             return;
         };
         let actor = Self::default_human_actor();
-        match disp.approve(card_id, &actor, note) {
+        const OWNER: &str = "midmngmnt-ui";
+        match disp.approve_with_owner(card_id, &actor, note, OWNER) {
             Ok(outcome) => {
+                if let Some(disp_out) = &outcome.conflict_resolution {
+                    self.kanban_ui.review_surface_open = false;
+                    self.kanban_review_preview = None;
+                    self.refresh_kanban_now();
+                    let strat = disp_out.resume_strategy.as_deref().unwrap_or(
+                        if disp_out.resumed {
+                            "resumed"
+                        } else {
+                            "fresh_with_history"
+                        },
+                    );
+                    let files_note = if outcome.conflict_files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", outcome.conflict_files.join(", "))
+                    };
+                    self.kanban_status_feedback(
+                        format!(
+                            "CONFLICT ON {}{files_note} — SENT TO AGENT ({strat}), AUTO-MERGE QUEUED -> {}",
+                            outcome.card.id, outcome.card.base_branch
+                        ),
+                        false,
+                    );
+                    return;
+                }
+
                 if let Some(closed_sid) = outcome.closed_session_id.as_deref() {
                     self.clear_closed_session_selection(closed_sid);
                 }
                 self.kanban_ui.review_surface_open = false;
+                self.kanban_review_preview = None;
                 self.refresh_kanban_now();
                 let mut details = Vec::new();
                 if let Some(m) = &outcome.merge
@@ -2180,6 +2214,64 @@ impl MidMngmntCore {
             Err(e) => {
                 self.refresh_kanban_now();
                 self.kanban_status_feedback(format!("Approve failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_resolve_conflicts(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        const OWNER: &str = "midmngmnt-ui";
+        match disp.resolve_conflicts(card_id, &actor, OWNER) {
+            Ok(outcome) => {
+                self.kanban_ui.review_surface_open = false;
+                self.kanban_review_preview = None;
+                self.refresh_kanban_now();
+                let strat = outcome.resume_strategy.as_deref().unwrap_or(
+                    if outcome.resumed {
+                        "resumed"
+                    } else {
+                        "fresh_with_history"
+                    },
+                );
+                self.kanban_status_feedback(
+                    format!(
+                        "SENT {} TO AGENT TO MERGE '{}' & RESOLVE CONFLICTS ({strat})",
+                        outcome.card.id, outcome.card.base_branch
+                    ),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("Resolve conflicts failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_cancel_auto_merge(&mut self, card_id: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.cancel_pending_approval(card_id, &actor, None) {
+            Ok(card) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "CANCELLED AUTO-MERGE ON {} — WILL RETURN TO IN_REVIEW",
+                        card.id
+                    ),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("Cancel auto-merge failed: {e}"), true);
             }
         }
     }
@@ -7268,6 +7360,151 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("Delete failed")),
             "expected refusal banner, got {:?}",
+            core.kanban_ui.last_status_banner
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn kanban_ui_approve_on_conflict_queues_auto_merge_and_supports_cancel_and_resolve() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("mid-app-kanban-conflict-{nanos}"));
+        let tmp_state = tmp_root.join("state");
+        let tmp_repo = tmp_root.join("repo");
+        std::fs::create_dir_all(&tmp_repo).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&tmp_repo, &["init", "-b", "main"]);
+        git(&tmp_repo, &["config", "user.name", "Test"]);
+        git(&tmp_repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(tmp_repo.join("README.md"), "# Base\n").unwrap();
+        git(&tmp_repo, &["add", "README.md"]);
+        git(&tmp_repo, &["commit", "-m", "init"]);
+
+        let fcfg = FactoryConfig {
+            state_dir: tmp_state.clone(),
+            host_id: "ui-conflict-host".to_string(),
+            max_wip: 3,
+            ..FactoryConfig::default()
+        };
+        let svc = Arc::new(
+            BoardService::with_probe(fcfg, Arc::new(mid_kanban::StaticResourceProbe::healthy()))
+                .unwrap(),
+        );
+        let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
+        let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
+
+        let mut req1 = mid_kanban::NewCardRequest::new(
+            "UI Conflict A",
+            "Edit README",
+            tmp_repo.to_string_lossy(),
+        );
+        req1.harness = Some("mock".into());
+        let c1 = svc.create_card(req1, &ActorKind::human("davor")).unwrap();
+        let d1 = disp.dispatch_card(&c1.id, "midmngmnt-ui").unwrap();
+        std::fs::write(d1.workdir.join("README.md"), "# UI Card A\n").unwrap();
+        git(&d1.workdir, &["add", "README.md"]);
+        git(&d1.workdir, &["commit", "-m", "Card A README"]);
+        disp.submit_review(&c1.id, &ActorKind::agent("midmngmnt-ui"), "A ready", None)
+            .unwrap();
+
+        // Advance main with a conflicting edit.
+        std::fs::write(tmp_repo.join("README.md"), "# Main Changed\n").unwrap();
+        git(&tmp_repo, &["add", "README.md"]);
+        git(&tmp_repo, &["commit", "-m", "Main conflict"]);
+
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(tmp_state.clone());
+        let mut core = MidMngmntCore::new(cfg);
+        core.allow_kanban_auto_dispatch = false;
+        core.kanban_service = Some(Arc::clone(&svc));
+        core.kanban_dispatcher = Some(Arc::clone(&disp));
+        core.open_kanban_board(false);
+
+        // 1. Approving conflicting card from UI queues auto-merge and moves card to IN_PROGRESS.
+        core.handle_hud_actions(vec![HudAction::KanbanApproveCard {
+            card_id: c1.id.clone(),
+            note: Some("Auto merge me".to_string()),
+        }]);
+        let after_approve = svc.get_card(&c1.id).unwrap();
+        assert_eq!(after_approve.status, CardStatus::InProgress);
+        assert_eq!(
+            after_approve.review_stage,
+            mid_kanban::ReviewStage::ResolvingConflicts
+        );
+        assert!(after_approve.has_pending_approval());
+        assert!(
+            core.kanban_ui
+                .last_status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("CONFLICT ON") && s.contains("AUTO-MERGE QUEUED")),
+            "unexpected banner: {:?}",
+            core.kanban_ui.last_status_banner
+        );
+
+        // 2. Cancelling auto-merge clears pending approval without aborting conflict resolution.
+        core.handle_hud_actions(vec![HudAction::KanbanCancelAutoMerge(c1.id.clone())]);
+        let after_cancel = svc.get_card(&c1.id).unwrap();
+        assert!(!after_cancel.has_pending_approval());
+        assert_eq!(after_cancel.status, CardStatus::InProgress);
+        assert!(
+            core.kanban_ui
+                .last_status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("CANCELLED AUTO-MERGE")),
+            "unexpected cancel banner: {:?}",
+            core.kanban_ui.last_status_banner
+        );
+
+        // 3. Second conflicting card uses 1-click KanbanResolveConflicts (no auto-merge).
+        let mut req2 = mid_kanban::NewCardRequest::new(
+            "UI Conflict B",
+            "Edit README B",
+            tmp_repo.to_string_lossy(),
+        );
+        req2.harness = Some("mock".into());
+        let c2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
+        let d2 = disp.dispatch_card(&c2.id, "midmngmnt-ui").unwrap();
+        std::fs::write(d2.workdir.join("README.md"), "# UI Card B\n").unwrap();
+        git(&d2.workdir, &["add", "README.md"]);
+        git(&d2.workdir, &["commit", "-m", "Card B README"]);
+        disp.submit_review(&c2.id, &ActorKind::agent("midmngmnt-ui"), "B ready", None)
+            .unwrap();
+        std::fs::write(tmp_repo.join("README.md"), "# Main Changed Again\n").unwrap();
+        git(&tmp_repo, &["add", "README.md"]);
+        git(&tmp_repo, &["commit", "-m", "Main conflict 2"]);
+
+        core.handle_hud_actions(vec![HudAction::KanbanResolveConflicts(c2.id.clone())]);
+        let after_resolve = svc.get_card(&c2.id).unwrap();
+        assert_eq!(after_resolve.status, CardStatus::InProgress);
+        assert_eq!(
+            after_resolve.review_stage,
+            mid_kanban::ReviewStage::ResolvingConflicts
+        );
+        assert!(!after_resolve.has_pending_approval());
+        assert!(
+            core.kanban_ui
+                .last_status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("RESOLVE CONFLICTS")),
+            "unexpected resolve banner: {:?}",
             core.kanban_ui.last_status_banner
         );
 

@@ -1199,6 +1199,10 @@ mod tests {
             pending_review_summary: None,
             pending_review_diff_ref: None,
             verification_commands: None,
+            pending_approval_actor: None,
+            pending_approval_note: None,
+            pending_approval_at: None,
+            conflict_resolution_rounds: 0,
             created_at,
             updated_at,
         }

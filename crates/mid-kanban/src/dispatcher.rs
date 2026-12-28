@@ -5,9 +5,12 @@ use crate::harness::{
 };
 use crate::model::{
     ActorKind, Card, CardStatus, GuardrailKind, GuardrailPolicy, GuardrailTrip, KanbanError,
-    ReviewStage, SweepOutcome, TelemetryState, format_guardrail_duration,
+    MAX_CONFLICT_RESOLUTION_ROUNDS, ReviewStage, SweepOutcome, TelemetryState,
+    format_guardrail_duration,
 };
+use crate::review::MergeReadiness;
 use crate::service::BoardService;
+use crate::verify::{VerificationReport, VerificationStepResult};
 use crate::worktree::MergeResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1138,13 +1141,30 @@ impl SessionLauncher for AutoSessionLauncher {
     }
 }
 
-/// Outcome of human approval (`IN_REVIEW -> DONE`) including merge and session closure status.
+/// Outcome of human approval (`IN_REVIEW -> DONE`) including merge, session closure, and
+/// automatic conflict-resolution handoff status when merging encounters git conflicts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApproveOutcome {
     pub card: Card,
     pub merge: Option<MergeResult>,
     pub closed_session_id: Option<String>,
     pub session_close_error: Option<String>,
+    /// Populated when `approve` hit a git merge conflict and automatically resumed the card's
+    /// agent to merge `base_branch` into the card branch and resolve conflicts (with the human's
+    /// approval queued to auto-merge to `DONE` once resolved and verified).
+    #[serde(default)]
+    pub conflict_resolution: Option<DispatchOutcome>,
+    /// Conflicting file paths reported when conflict resolution was automatically triggered.
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
+}
+
+impl ApproveOutcome {
+    /// Returns `true` when approval hit a merge conflict and handed the card back to the agent
+    /// for conflict resolution with automatic merge completion queued.
+    pub fn is_resolving_conflicts(&self) -> bool {
+        self.conflict_resolution.is_some()
+    }
 }
 
 /// Outcome of permanently deleting a `TODO` or `IN_PROGRESS` card, including stopped agent
@@ -1182,12 +1202,21 @@ pub struct DispatchOutcome {
 }
 
 /// Outcome of `FactoryDispatcher::submit_review`, including whether the optional automated
-/// pre-human reviewer / QA / breaker stage was dispatched.
+/// pre-human reviewer / QA / breaker stage was dispatched or whether a previously approved card
+/// automatically completed merging to `DONE` after resolving conflicts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubmitReviewOutcome {
     pub card: Card,
     pub pre_review_dispatched: bool,
     pub reviewer_session: Option<LaunchedSession>,
+    /// Populated when a card with a queued human approval (`pending_approval_actor`) passed
+    /// verification and automatically merged to `DONE`.
+    #[serde(default)]
+    pub auto_merged: Option<MergeResult>,
+    /// Non-fatal explanation if queued auto-merge could not complete and the card was left in
+    /// `IN_REVIEW` with `needs_human_attention = true`.
+    #[serde(default)]
+    pub auto_merge_deferred_reason: Option<String>,
 }
 
 /// Outcome of launching the automated pre-human reviewer / QA / breaker agent on a card.
@@ -1471,12 +1500,13 @@ impl FactoryDispatcher {
     }
 
     /// Submit an `IN_PROGRESS` card for review through the full automated pipeline:
-    /// 1. Runs the verification gate (clean-worktree + configured build/test/lint commands).
+    /// 1. Runs the verification gate (clean-worktree + merge-conflict check + configured build/test/lint commands).
     ///    On failure, returns `KanbanError::VerificationFailed` with full stderr so failing
     ///    work bounces back to the agent before a human ever sees it.
-    /// 2. If verification passes and the optional pre-human reviewer stage is enabled,
-    ///    immediately launches the second-pass QA / breaker reviewer agent.
-    /// 3. Otherwise moves the card directly to `IN_REVIEW` (`READY_FOR_HUMAN`).
+    /// 2. If the card has a queued human approval (`pending_approval_actor` set from an earlier
+    ///    `approve` that encountered merge conflicts), automatically completes the merge to `DONE`.
+    /// 3. Otherwise, if the optional pre-human reviewer stage is enabled, launches the QA/breaker agent.
+    /// 4. Otherwise moves the card directly to `IN_REVIEW` (`READY_FOR_HUMAN`).
     pub fn submit_review(
         &self,
         card_id: &str,
@@ -1485,19 +1515,404 @@ impl FactoryDispatcher {
         diff_ref: Option<&str>,
     ) -> Result<SubmitReviewOutcome, KanbanError> {
         let card = self.service.submit_review(card_id, actor, summary, diff_ref)?;
+        if card.status == CardStatus::InReview && card.has_pending_approval() {
+            return self.complete_pending_approval(&card, actor, false);
+        }
         if card.review_stage == ReviewStage::PendingAutoReview {
             let pre = self.dispatch_pre_review(&card.id)?;
             return Ok(SubmitReviewOutcome {
                 card: pre.card,
                 pre_review_dispatched: true,
                 reviewer_session: Some(pre.session),
+                auto_merged: None,
+                auto_merge_deferred_reason: None,
             });
         }
         Ok(SubmitReviewOutcome {
             card,
             pre_review_dispatched: false,
             reviewer_session: None,
+            auto_merged: None,
+            auto_merge_deferred_reason: None,
         })
+    }
+
+    /// **Mandatory human-only** 1-click conflict resolution (`IN_REVIEW -> IN_PROGRESS`,
+    /// without queuing auto-merge): sends the card back to its agent (resuming the live console
+    /// session when available) with exact instructions to run `git merge <base_branch>`, resolve
+    /// conflicts, re-verify, commit, and re-submit to `IN_REVIEW`.
+    pub fn resolve_conflicts(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        owner: &str,
+    ) -> Result<DispatchOutcome, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "resolve_conflicts (IN_REVIEW -> IN_PROGRESS)".to_string(),
+            });
+        }
+
+        let card = self.service.get_card(card_id)?;
+        if card.status != CardStatus::InReview {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "only IN_REVIEW cards can be sent to resolve merge conflicts".into(),
+            });
+        }
+
+        let branch = card
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                KanbanError::Validation(format!(
+                    "card {} has no dedicated git branch to merge with '{}'",
+                    card.id, card.base_branch
+                ))
+            })?
+            .to_string();
+        let base = {
+            let b = card.base_branch.trim();
+            if b.is_empty() { "main" } else { b }.to_string()
+        };
+
+        let preview = self.service.review_preview(&card.id, None)?;
+        let (files, detail) = match preview.merge_readiness {
+            MergeReadiness::Conflict { files, detail } => (files, detail),
+            MergeReadiness::CleanMerge if preview.behind_count > 0 => (
+                Vec::new(),
+                format!(
+                    "Branch '{branch}' is {} commit(s) behind '{base}'",
+                    preview.behind_count
+                ),
+            ),
+            MergeReadiness::AlreadyMerged => {
+                return Err(KanbanError::Validation(format!(
+                    "branch '{branch}' is already merged into '{base}'"
+                )));
+            }
+            MergeReadiness::CleanMerge | MergeReadiness::FastForward => {
+                return Err(KanbanError::Validation(format!(
+                    "branch '{branch}' is already up to date with '{base}' (no merge conflicts)"
+                )));
+            }
+            MergeReadiness::DirtyWorktree { files } => (
+                files,
+                format!("Worktree has uncommitted changes before merging '{base}'"),
+            ),
+            MergeReadiness::Unknown { reason } => (Vec::new(), reason),
+        };
+
+        self.trigger_conflict_resolution(
+            &card.id,
+            actor,
+            false,
+            None,
+            &branch,
+            &base,
+            &files,
+            &detail,
+            owner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trigger_conflict_resolution(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        auto_merge: bool,
+        approval_note: Option<&str>,
+        branch_name: &str,
+        base_branch: &str,
+        conflicting_files: &[String],
+        conflict_detail: &str,
+        fallback_owner: &str,
+    ) -> Result<DispatchOutcome, KanbanError> {
+        let effective_owner = {
+            let o = fallback_owner.trim();
+            if o.is_empty() { "factory-worker" } else { o }
+        };
+        let updated = self.service.start_conflict_resolution(
+            card_id,
+            actor,
+            auto_merge,
+            approval_note,
+            conflicting_files,
+            conflict_detail,
+            Some(effective_owner),
+        )?;
+
+        let feedback = format_conflict_resolution_feedback(
+            &updated,
+            branch_name,
+            base_branch,
+            conflicting_files,
+            conflict_detail,
+            auto_merge,
+            effective_owner,
+            &self.service.config().state_dir,
+        );
+        let heading = if auto_merge {
+            "MERGE CONFLICT RESOLUTION REQUIRED (AUTO-MERGE QUEUED)"
+        } else {
+            "MERGE CONFLICT RESOLUTION REQUIRED"
+        };
+
+        self.resume_primary_agent_with_feedback(
+            &updated,
+            &feedback,
+            effective_owner,
+            heading,
+            "resolve_conflicts",
+        )
+    }
+
+    fn complete_pending_approval(
+        &self,
+        card: &Card,
+        trigger_actor: &ActorKind,
+        dispatch_agent_on_reconflict: bool,
+    ) -> Result<SubmitReviewOutcome, KanbanError> {
+        let sys = ActorKind::system("dispatcher");
+        let Some(raw_actor) = card
+            .pending_approval_actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(SubmitReviewOutcome {
+                card: card.clone(),
+                pre_review_dispatched: false,
+                reviewer_session: None,
+                auto_merged: None,
+                auto_merge_deferred_reason: None,
+            });
+        };
+
+        let human_actor = match ActorKind::parse_actor(raw_actor) {
+            Ok(a) if a.is_human() => a,
+            _ => {
+                let reason = format!(
+                    "Invalid pending_approval_actor '{raw_actor}'; cleared auto-merge and escalated to human review"
+                );
+                let flagged = self
+                    .service
+                    .clear_pending_approval_and_flag_attention(&card.id, &sys, &reason)?;
+                return Ok(SubmitReviewOutcome {
+                    card: flagged,
+                    pre_review_dispatched: false,
+                    reviewer_session: None,
+                    auto_merged: None,
+                    auto_merge_deferred_reason: Some(reason),
+                });
+            }
+        };
+
+        match self.service.approve_with_merge_outcome(
+            &card.id,
+            &human_actor,
+            card.pending_approval_note.as_deref(),
+        ) {
+            Ok((done_card, merge)) => {
+                let _ = self.service.append_event(
+                    &done_card.id,
+                    &human_actor,
+                    "auto_merge_completed",
+                    &json!({
+                        "approved_by": human_actor.as_db_string(),
+                        "triggered_by": trigger_actor.as_db_string(),
+                        "conflict_resolution_rounds": card.conflict_resolution_rounds,
+                        "branch_name": merge.as_ref().map(|m| m.branch_name.as_str()),
+                        "base_branch": merge.as_ref().map(|m| m.base_branch.as_str()),
+                        "target_commit": merge.as_ref().map(|m| m.target_commit.as_str()),
+                    }),
+                );
+
+                // Close the card's console session unless this process is running inside that
+                // very terminal (e.g. the agent invoking `mid-factory board review` directly);
+                // in that case `reconcile_done_sessions` reaps it after `mid-factory` exits.
+                let final_card = if let Some(sid) = done_card
+                    .herdr_session_id
+                    .clone()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    if is_current_process_inside_session(&sid) {
+                        done_card
+                    } else {
+                        match self.launcher.terminate_for_card(&sid, &done_card.id, false) {
+                            Ok(true) => self
+                                .service
+                                .clear_herdr_session_id(
+                                    &done_card.id,
+                                    &sid,
+                                    "auto_merged_done",
+                                    &sys,
+                                )
+                                .unwrap_or(done_card),
+                            Ok(false) => self
+                                .service
+                                .clear_herdr_session_id(
+                                    &done_card.id,
+                                    &sid,
+                                    "session_reassigned_skipped",
+                                    &sys,
+                                )
+                                .unwrap_or(done_card),
+                            Err(e) => {
+                                let _ = self.service.append_event(
+                                    &done_card.id,
+                                    &sys,
+                                    "session_close_failed",
+                                    &json!({
+                                        "herdr_session_id": sid,
+                                        "reason": "auto_merged_done",
+                                        "error": e.to_string(),
+                                    }),
+                                );
+                                done_card
+                            }
+                        }
+                    }
+                } else {
+                    done_card
+                };
+
+                Ok(SubmitReviewOutcome {
+                    card: final_card,
+                    pre_review_dispatched: false,
+                    reviewer_session: None,
+                    auto_merged: merge,
+                    auto_merge_deferred_reason: None,
+                })
+            }
+            Err(KanbanError::MergeConflict {
+                branch_name,
+                base_branch,
+                files,
+                detail,
+            }) => {
+                if card.conflict_resolution_rounds < MAX_CONFLICT_RESOLUTION_ROUNDS {
+                    let owner = if trigger_actor.name().trim().is_empty() {
+                        "factory-worker"
+                    } else {
+                        trigger_actor.name()
+                    };
+                    if dispatch_agent_on_reconflict {
+                        let _ = self.trigger_conflict_resolution(
+                            &card.id,
+                            &human_actor,
+                            true,
+                            card.pending_approval_note.as_deref(),
+                            &branch_name,
+                            &base_branch,
+                            &files,
+                            &detail,
+                            owner,
+                        )?;
+                        let refreshed = self.service.get_card(&card.id)?;
+                        return Ok(SubmitReviewOutcome {
+                            card: refreshed,
+                            pre_review_dispatched: false,
+                            reviewer_session: None,
+                            auto_merged: None,
+                            auto_merge_deferred_reason: Some(format!(
+                                "New merge conflict against '{base_branch}' after another merge; re-dispatched agent"
+                            )),
+                        });
+                    }
+
+                    let _ = self.service.start_conflict_resolution(
+                        &card.id,
+                        &human_actor,
+                        true,
+                        card.pending_approval_note.as_deref(),
+                        &files,
+                        &detail,
+                        Some(owner),
+                    )?;
+                    let file_list = if files.is_empty() {
+                        format!("  ({detail})")
+                    } else {
+                        files
+                            .iter()
+                            .map(|f| format!("  - {f}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let report = VerificationReport {
+                        passed: false,
+                        workdir: card.effective_workdir().to_string(),
+                        head_commit: None,
+                        checked_at: now_epoch_secs(),
+                        steps: vec![VerificationStepResult {
+                            name: "auto-merge".to_string(),
+                            command: format!("git merge --no-edit {branch_name}"),
+                            passed: false,
+                            exit_code: Some(1),
+                            timed_out: false,
+                            duration_ms: 0,
+                            stdout: files.join("\n"),
+                            stderr: format!(
+                                "'{base_branch}' advanced concurrently and now conflicts with '{branch_name}':\n{file_list}\n\
+                                 Run `git merge {base_branch}` in your worktree, resolve conflicts, re-verify, commit, and re-run `mid-factory board review`."
+                            ),
+                        }],
+                    };
+                    return Err(KanbanError::VerificationFailed {
+                        card_id: card.id.clone(),
+                        summary: format!(
+                            "Auto-merge hit new conflict with '{base_branch}' (round {}/{})",
+                            card.conflict_resolution_rounds + 1,
+                            MAX_CONFLICT_RESOLUTION_ROUNDS
+                        ),
+                        report: Box::new(report),
+                    });
+                }
+
+                let reason = format!(
+                    "Auto-merge hit repeated merge conflicts against '{base_branch}' ({}/{} rounds): {}",
+                    card.conflict_resolution_rounds,
+                    MAX_CONFLICT_RESOLUTION_ROUNDS,
+                    if files.is_empty() {
+                        detail
+                    } else {
+                        files.join(", ")
+                    }
+                );
+                let flagged = self
+                    .service
+                    .clear_pending_approval_and_flag_attention(&card.id, &sys, &reason)?;
+                Ok(SubmitReviewOutcome {
+                    card: flagged,
+                    pre_review_dispatched: false,
+                    reviewer_session: None,
+                    auto_merged: None,
+                    auto_merge_deferred_reason: Some(reason),
+                })
+            }
+            Err(other) => {
+                let reason = format!(
+                    "Auto-merge could not complete after conflict resolution: {other}"
+                );
+                let flagged = self
+                    .service
+                    .clear_pending_approval_and_flag_attention(&card.id, &sys, &reason)?;
+                Ok(SubmitReviewOutcome {
+                    card: flagged,
+                    pre_review_dispatched: false,
+                    reviewer_session: None,
+                    auto_merged: None,
+                    auto_merge_deferred_reason: Some(reason),
+                })
+            }
+        }
     }
 
     /// Dispatch the automated second-pass reviewer / QA / breaker agent for `card_id`.
@@ -2069,24 +2484,64 @@ impl FactoryDispatcher {
     }
 
     /// **Mandatory human-only** approval (`IN_REVIEW -> DONE`):
-    /// 1. Merges the card's worktree branch into `base_branch` (committing any uncommitted
-    ///    worktree changes first). If merging fails (e.g. conflict), the card remains in
-    ///    `IN_REVIEW` and the agent session stays open so the issue can be resolved.
-    /// 2. Transitions the card to `DONE`.
-    /// 3. Closes the card's associated agent session.
-    ///
-    /// Session termination errors do not roll back an already-persisted approval; instead they
-    /// are logged, recorded as `session_close_failed` in `card_events`, and surfaced via
-    /// `ApproveOutcome::session_close_error`.
+    /// 1. Attempts to merge the card's worktree branch into `base_branch`.
+    ///    - If merging hits a git merge conflict (`KanbanError::MergeConflict`), automatically
+    ///      queues the human's approval (`pending_approval_actor/note`), moves the card back to
+    ///      `IN_PROGRESS` (`ReviewStage::ResolvingConflicts`), and resumes the card's agent to
+    ///      merge `base_branch` into the worktree branch, resolve conflicts, verify, and submit
+    ///      (which then automatically completes the merge to `DONE`).
+    ///    - For non-conflict errors (e.g. dirty main repo or dirty worktree), fails cleanly and
+    ///      leaves the card in `IN_REVIEW`.
+    /// 2. When merging succeeds immediately, transitions the card to `DONE` and closes the agent session.
     pub fn approve(
         &self,
         card_id: &str,
         actor: &ActorKind,
         note: Option<&str>,
     ) -> Result<ApproveOutcome, KanbanError> {
-        let (card, merge) = self
-            .service
-            .approve_with_merge_outcome(card_id, actor, note)?;
+        self.approve_with_owner(card_id, actor, note, "factory-worker")
+    }
+
+    /// Variant of [`Self::approve`] allowing callers (e.g. `midmngmnt-ui`) to specify the lease
+    /// owner assigned if a merge conflict automatically triggers agent conflict resolution.
+    pub fn approve_with_owner(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+        conflict_owner: &str,
+    ) -> Result<ApproveOutcome, KanbanError> {
+        let (card, merge) = match self.service.approve_with_merge_outcome(card_id, actor, note) {
+            Ok(res) => res,
+            Err(KanbanError::MergeConflict {
+                branch_name,
+                base_branch,
+                files,
+                detail,
+            }) => {
+                let dispatch = self.trigger_conflict_resolution(
+                    card_id,
+                    actor,
+                    true,
+                    note,
+                    &branch_name,
+                    &base_branch,
+                    &files,
+                    &detail,
+                    conflict_owner,
+                )?;
+                return Ok(ApproveOutcome {
+                    card: dispatch.card.clone(),
+                    merge: None,
+                    closed_session_id: None,
+                    session_close_error: None,
+                    conflict_resolution: Some(dispatch),
+                    conflict_files: files,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+
         let Some(sid) = card
             .herdr_session_id
             .clone()
@@ -2098,6 +2553,8 @@ impl FactoryDispatcher {
                 merge,
                 closed_session_id: None,
                 session_close_error: None,
+                conflict_resolution: None,
+                conflict_files: Vec::new(),
             });
         };
 
@@ -2112,6 +2569,8 @@ impl FactoryDispatcher {
                     merge,
                     closed_session_id: Some(sid),
                     session_close_error: None,
+                    conflict_resolution: None,
+                    conflict_files: Vec::new(),
                 })
             }
             Ok(false) => {
@@ -2126,6 +2585,8 @@ impl FactoryDispatcher {
                     merge,
                     closed_session_id: None,
                     session_close_error: None,
+                    conflict_resolution: None,
+                    conflict_files: Vec::new(),
                 })
             }
             Err(e) => {
@@ -2151,6 +2612,8 @@ impl FactoryDispatcher {
                     merge,
                     closed_session_id: None,
                     session_close_error: Some(err_str),
+                    conflict_resolution: None,
+                    conflict_files: Vec::new(),
                 })
             }
         }
@@ -2276,6 +2739,23 @@ impl FactoryDispatcher {
     ) -> Result<ReconcileOutcome, KanbanError> {
         let mut in_progress = self.service.list_cards(Some(CardStatus::InProgress))?;
         let sys = ActorKind::system("dispatcher");
+
+        // Auto-complete any IN_REVIEW card with a pending human approval (safety net if
+        // `BoardService::submit_review` was called directly without `FactoryDispatcher`).
+        if let Ok(in_review_cards) = self.service.list_cards(Some(CardStatus::InReview)) {
+            for card in in_review_cards
+                .into_iter()
+                .filter(|c| c.has_pending_approval())
+            {
+                if let Err(e) = self.complete_pending_approval(&card, &sys, true) {
+                    tracing::warn!(
+                        "reconcile_active_sessions failed completing pending approval for {}: {}",
+                        card.id,
+                        e
+                    );
+                }
+            }
+        }
 
         // Auto-dispatch any cards queued in PendingAutoReview (e.g. submitted via BoardService directly).
         let pending_qa_ids: Vec<String> = in_progress
@@ -3192,6 +3672,59 @@ fn sanitize_herdr_name(raw: &str) -> String {
 
 fn strip_machine_prefix(id: &str) -> &str {
     id.trim().rsplit('/').next().unwrap_or(id.trim())
+}
+
+fn is_current_process_inside_session(console_session_id: &str) -> bool {
+    let Ok(self_tid) = std::env::var("HC_TERMINAL_ID") else {
+        return false;
+    };
+    let self_tid = self_tid.trim();
+    if self_tid.is_empty() {
+        return false;
+    }
+    strip_machine_prefix(self_tid) == strip_machine_prefix(console_session_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_conflict_resolution_feedback(
+    card: &Card,
+    branch_name: &str,
+    base_branch: &str,
+    conflicting_files: &[String],
+    conflict_detail: &str,
+    auto_merge: bool,
+    owner: &str,
+    state_dir: &Path,
+) -> String {
+    let files_section = if conflicting_files.is_empty() {
+        format!("Details: {conflict_detail}")
+    } else {
+        format!("Conflicting files: {}", conflicting_files.join(", "))
+    };
+    let post_submit_note = if auto_merge {
+        format!(
+            "Human approval is ALREADY queued — once your merge resolution passes verification, MidMngmnt will automatically merge `{branch_name}` into `{base_branch}` and mark this card DONE."
+        )
+    } else {
+        "Once your merge resolution passes verification, this card will return to IN_REVIEW for human approval.".to_string()
+    };
+    let state_arg = state_dir.to_string_lossy();
+    format!(
+        "Target base branch `{base_branch}` has advanced and now conflicts with `{branch_name}`.\n\
+         {files_section}\n\
+         {post_submit_note}\n\n\
+         Steps to resolve inside your worktree (`{}`):\n\
+         1. Stay on branch `{branch_name}` (do NOT check out `{base_branch}` in the main repo).\n\
+         2. Run `git merge {base_branch}`.\n\
+         3. Resolve all merge conflicts carefully, preserving BOTH the new changes on `{base_branch}` AND this ticket's changes.\n\
+         4. Run the project's build/test checks to verify everything compiles and passes.\n\
+         5. Commit the merge resolution (`git add ... && git commit --no-edit`).\n\
+         6. Re-submit via:\n\
+            `mid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board review {} --actor \"agent:{owner}\" --summary \"Merged {base_branch} into {branch_name} and resolved conflicts\"`",
+        card.effective_workdir(),
+        card.host_id,
+        card.id,
+    )
 }
 
 fn normalize_path_str(raw: &str) -> String {

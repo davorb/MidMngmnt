@@ -383,8 +383,8 @@ pub fn render_card_prompt(
     ));
     out.push_str("```\n\n");
     out.push_str(&format!(
-        "**IMPORTANT:** Commit all changes on `{branch_line}` before submitting for review — `board review` runs the automated verification gate (clean worktree + configured build/test/lint checks) and optional automated pre-human QA review before escalating to a human, and approving `IN_REVIEW -> DONE` automatically merges `{branch_line}` into `{}`. Only a human operator may approve `IN_REVIEW -> DONE`; do not attempt to approve your own card.\n",
-        card.base_branch
+        "**IMPORTANT:** Commit all changes on `{branch_line}` before submitting for review — `board review` runs the automated verification gate (clean worktree + merge-conflict check against `{}` + configured build/test/lint checks) and optional automated pre-human QA review before escalating to a human, and approving `IN_REVIEW -> DONE` automatically merges `{branch_line}` into `{}`. If `{}` has advanced and causes merge conflicts, run `git merge {}` inside this worktree, resolve conflicts carefully, re-run verification checks, commit, and re-submit. Only a human operator may approve `IN_REVIEW -> DONE`; do not attempt to approve your own card.\n",
+        card.base_branch, card.base_branch, card.base_branch, card.base_branch
     ));
 
     out

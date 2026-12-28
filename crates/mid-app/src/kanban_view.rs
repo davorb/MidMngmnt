@@ -1351,6 +1351,13 @@ fn draw_kanban_column(
                                         {
                                             mini_tag(ui, "QA PASS", COL_DONE);
                                         }
+                                        ReviewStage::ResolvingConflicts => {
+                                            if card.has_pending_approval() {
+                                                mini_tag(ui, "AUTO-MERGE: RESOLVING", COL_PROG);
+                                            } else {
+                                                mini_tag(ui, "RESOLVING CONFLICTS", COL_PROG);
+                                            }
+                                        }
                                         _ => {}
                                     }
                                     if card.status == CardStatus::InProgress
@@ -2032,9 +2039,20 @@ fn draw_card_inspector(
                             ui,
                             "REVIEW STAGE",
                             &format!(
-                                "{} (QA rounds={})",
+                                "{} (QA rounds={}, conflict rounds={})",
                                 card.review_stage.display_label(),
-                                card.pre_review_rounds
+                                card.pre_review_rounds,
+                                card.conflict_resolution_rounds
+                            ),
+                        );
+                    }
+                    if let Some(pending_actor) = &card.pending_approval_actor {
+                        kv_row(
+                            ui,
+                            "AUTO-MERGE",
+                            &format!(
+                                "QUEUED by {pending_actor} -> {}",
+                                card.base_branch
                             ),
                         );
                     }
@@ -2241,8 +2259,67 @@ fn draw_card_inspector(
                         ui.add_space(4.0);
                     }
 
+                    // Conflict-resolution status panel (with option to cancel queued auto-merge).
+                    if card.status == CardStatus::InProgress
+                        && (card.review_stage == ReviewStage::ResolvingConflicts
+                            || card.has_pending_approval())
+                    {
+                        Frame::new()
+                            .fill(Color32::from_rgb(30, 24, 14))
+                            .stroke(Stroke::new(1.1, COL_PROG))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                let heading = if card.has_pending_approval() {
+                                    format!(
+                                        "AUTO-MERGE QUEUED -> {} (RESOLVING CONFLICTS)",
+                                        card.base_branch
+                                    )
+                                } else {
+                                    format!(
+                                        "RESOLVING MERGE CONFLICTS WITH {}",
+                                        card.base_branch
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(heading)
+                                        .font(FontId::monospace(10.0))
+                                        .strong()
+                                        .color(COL_PROG),
+                                );
+                                let detail = if let Some(ref who) = card.pending_approval_actor {
+                                    format!(
+                                        "Approved by {who}. Once the agent merges {}, resolves conflicts, and passes verification, this card will auto-merge to DONE.",
+                                        card.base_branch
+                                    )
+                                } else {
+                                    format!(
+                                        "Agent is merging {} into the card branch and resolving conflicts. Card will return to IN_REVIEW once verified.",
+                                        card.base_branch
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(detail)
+                                        .font(FontId::monospace(9.5))
+                                        .color(TEXT_SECONDARY),
+                                );
+                                if card.has_pending_approval() {
+                                    ui.add_space(4.0);
+                                    if action_btn(ui, "[CANCEL AUTO-MERGE]", COL_RED) {
+                                        actions.push(HudAction::KanbanCancelAutoMerge(
+                                            card.id.clone(),
+                                        ));
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+
                     // Mandatory Human Review Gate (`IN_REVIEW` -> `DONE` or `IN_PROGRESS` with note).
                     if card.status == CardStatus::InReview {
+                        let has_merge_conflict = review_preview.is_some_and(|p| {
+                            matches!(p.merge_readiness, MergeReadiness::Conflict { .. })
+                        });
                         ui.horizontal(|ui| {
                             if action_btn(ui, "[OPEN DIFF & COMMIT REVIEW]", COL_REV) {
                                 actions.push(HudAction::KanbanOpenReviewSurface(card.id.clone()));
@@ -2266,6 +2343,18 @@ fn draw_card_inspector(
                                 );
                                 ui.add_space(4.0);
 
+                                if has_merge_conflict {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "! Merge conflict against `{}` detected — Approve will auto-dispatch the agent to resolve conflicts and finish merging to DONE, or resolve first for re-review.",
+                                            card.base_branch
+                                        ))
+                                        .font(FontId::monospace(9.5))
+                                        .color(COL_PROG),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+
                                 ui.label(
                                     RichText::new("Approval note (optional):")
                                         .font(FontId::monospace(9.5))
@@ -2279,7 +2368,11 @@ fn draw_card_inspector(
                                 );
                                 ui.add_space(4.0);
                                 let approve_label = if card.branch_name.is_some() {
-                                    format!("[APPROVE & MERGE -> {}]", card.base_branch)
+                                    if has_merge_conflict {
+                                        format!("[APPROVE, RESOLVE & AUTO-MERGE -> {}]", card.base_branch)
+                                    } else {
+                                        format!("[APPROVE & MERGE -> {}]", card.base_branch)
+                                    }
                                 } else {
                                     "[APPROVE -> DONE]".to_string()
                                 };
@@ -2290,6 +2383,18 @@ fn draw_card_inspector(
                                         note: (!note.is_empty()).then(|| note.to_string()),
                                     });
                                     ui_state.approve_note.clear();
+                                }
+                                if has_merge_conflict && card.branch_name.is_some() {
+                                    ui.add_space(4.0);
+                                    if action_btn(
+                                        ui,
+                                        "[RESOLVE CONFLICTS WITH AGENT]",
+                                        COL_PROG,
+                                    ) {
+                                        actions.push(HudAction::KanbanResolveConflicts(
+                                            card.id.clone(),
+                                        ));
+                                    }
                                 }
 
                                 ui.add_space(8.0);
@@ -2359,6 +2464,7 @@ fn draw_card_inspector(
                             let ev_col = match ev.event_type.as_str() {
                                 "approved"
                                 | "branch_merged"
+                                | "auto_merge_completed"
                                 | "worktree_cleaned"
                                 | "card_unblocked"
                                 | "session_closed"
@@ -2374,9 +2480,12 @@ fn draw_card_inspector(
                                 | "card_blocked"
                                 | "session_close_failed"
                                 | "merge_failed"
+                                | "auto_merge_failed"
                                 | "verification_failed"
                                 | "pre_review_rejected"
                                 | "pre_review_failed" => COL_RED,
+                                "conflict_resolution_requested"
+                                | "pending_approval_cancelled" => COL_PROG,
                                 "submitted_for_review"
                                 | "review_submitted"
                                 | "pre_review_queued"
@@ -3222,9 +3331,17 @@ fn draw_full_review_surface(
                     let st_col = match card.review_stage {
                         ReviewStage::ReadyForHuman => COL_DONE,
                         ReviewStage::AutoRejected => COL_RED,
+                        ReviewStage::ResolvingConflicts => COL_PROG,
                         _ => COL_REV,
                     };
-                    badge_pill(ui, card.review_stage.display_label(), st_col);
+                    let lbl = if card.review_stage == ReviewStage::ResolvingConflicts
+                        && card.has_pending_approval()
+                    {
+                        "AUTO-MERGE: RESOLVING"
+                    } else {
+                        card.review_stage.display_label()
+                    };
+                    badge_pill(ui, lbl, st_col);
                 }
 
                 if let Some(banner) = &ui_state.last_status_banner {
@@ -3510,6 +3627,9 @@ fn draw_full_review_surface(
             .inner_margin(Margin::symmetric(10, 7))
             .show(&mut dec_ui, |ui| {
                 ui.set_min_size(Vec2::new(dec_rect.width() - 20.0, dec_rect.height() - 14.0));
+                let has_merge_conflict = review_preview.is_some_and(|p| {
+                    matches!(p.merge_readiness, MergeReadiness::Conflict { .. })
+                });
                 let conflict_or_dirty = review_preview
                     .is_some_and(|p| p.merge_readiness.is_conflict_or_dirty());
 
@@ -3524,15 +3644,19 @@ fn draw_full_review_surface(
                         ui.add_space(8.0);
                         mini_tag(
                             ui,
-                            "WARNING: MERGE CONFLICT OR DIRTY WORKTREE DETECTED",
-                            COL_RED,
+                            if has_merge_conflict {
+                                "CONFLICT DETECTED — APPROVE WILL AUTO-RESOLVE & MERGE"
+                            } else {
+                                "WARNING: DIRTY WORKTREE DETECTED"
+                            },
+                            if has_merge_conflict { COL_PROG } else { COL_RED },
                         );
                     }
                 });
                 ui.add_space(4.0);
 
                 ui.columns(2, |cols| {
-                    // Left: Approve & Merge
+                    // Left: Approve & Merge (or Auto-Resolve & Merge + 1-click Resolve)
                     cols[0].label(
                         RichText::new("Approval note (optional):")
                             .font(FontId::monospace(9.5))
@@ -3546,18 +3670,30 @@ fn draw_full_review_surface(
                     );
                     cols[0].add_space(4.0);
                     let approve_lbl = if card.branch_name.is_some() {
-                        format!("[APPROVE & MERGE -> {}]", card.base_branch)
+                        if has_merge_conflict {
+                            format!("[APPROVE, RESOLVE & AUTO-MERGE -> {}]", card.base_branch)
+                        } else {
+                            format!("[APPROVE & MERGE -> {}]", card.base_branch)
+                        }
                     } else {
                         "[APPROVE -> DONE]".to_string()
                     };
-                    if action_btn(&mut cols[0], &approve_lbl, COL_DONE) {
-                        let note = ui_state.approve_note.trim();
-                        actions.push(HudAction::KanbanApproveCard {
-                            card_id: card.id.clone(),
-                            note: (!note.is_empty()).then(|| note.to_string()),
-                        });
-                        ui_state.approve_note.clear();
-                    }
+                    cols[0].horizontal(|ui| {
+                        if action_btn(ui, &approve_lbl, COL_DONE) {
+                            let note = ui_state.approve_note.trim();
+                            actions.push(HudAction::KanbanApproveCard {
+                                card_id: card.id.clone(),
+                                note: (!note.is_empty()).then(|| note.to_string()),
+                            });
+                            ui_state.approve_note.clear();
+                        }
+                        if has_merge_conflict && card.branch_name.is_some()
+                            && action_btn(ui, "[RESOLVE CONFLICTS]", COL_PROG)
+                        {
+                            actions.push(HudAction::KanbanResolveConflicts(card.id.clone()));
+                            ui_state.review_surface_open = false;
+                        }
+                    });
 
                     // Right: Reject & Resume
                     cols[1].label(

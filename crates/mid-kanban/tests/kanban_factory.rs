@@ -737,6 +737,10 @@ fn harness_presets_and_herdr_structured_params() {
         pending_review_summary: None,
         pending_review_diff_ref: None,
         verification_commands: None,
+        pending_approval_actor: None,
+        pending_approval_note: None,
+        pending_approval_at: None,
+        conflict_resolution_rounds: 0,
         created_at: 0,
         updated_at: 0,
     };
@@ -1635,16 +1639,13 @@ fn approve_merges_worktree_branch_into_main_before_closing_session_and_keeps_ope
     assert!(events1.iter().any(|e| e.event_type == "branch_merged"));
     assert!(events1.iter().any(|e| e.event_type == "session_closed"));
 
-    // 2. Merge conflict aborts cleanly, keeps card IN_REVIEW, and keeps the session RUNNING!
+    // 2. Merge conflict after main advances keeps the live session open, sends conflict-resolution
+    //    instructions via follow-up, queues pending human approval, and aborts the merge cleanly on main!
     let mut req2 = NewCardRequest::new("Conflict Card", "Edits README", repo.to_string_lossy());
     req2.harness = Some("mock".into());
     let card2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
     let out2 = dispatcher.dispatch_card(&card2.id, "w-conf").unwrap();
     let sid2 = out2.session.herdr_session_id.clone().unwrap();
-
-    std::fs::write(repo.join("README.md"), "# Main Version\n").unwrap();
-    run_git_ok(&repo, &["add", "README.md"]);
-    run_git_ok(&repo, &["commit", "-m", "Main edits README"]);
 
     std::fs::write(out2.workdir.join("README.md"), "# Agent Version\n").unwrap();
     run_git_ok(&out2.workdir, &["add", "README.md"]);
@@ -1652,17 +1653,27 @@ fn approve_merges_worktree_branch_into_main_before_closing_session_and_keeps_ope
 
     svc.submit_review(&card2.id, &ActorKind::agent("w-conf"), "Updated README", None)
         .unwrap();
-    let err = dispatcher
-        .approve(&card2.id, &ActorKind::human("davor"), None)
-        .unwrap_err();
-    assert!(matches!(err, KanbanError::Worktree(_)));
-    assert_eq!(svc.get_card(&card2.id).unwrap().status, CardStatus::InReview);
+
+    // Another ticket merges into main while card2 is already IN_REVIEW.
+    std::fs::write(repo.join("README.md"), "# Main Version\n").unwrap();
+    run_git_ok(&repo, &["add", "README.md"]);
+    run_git_ok(&repo, &["commit", "-m", "Main edits README"]);
+
+    let approved2 = dispatcher
+        .approve(&card2.id, &ActorKind::human("davor"), Some("Ship after merge"))
+        .unwrap();
+    assert!(approved2.is_resolving_conflicts());
+    assert!(approved2.merge.is_none());
+    assert!(approved2.closed_session_id.is_none());
+    assert!(approved2.conflict_files.iter().any(|f| f.contains("README.md")));
+    assert_eq!(approved2.card.status, CardStatus::InProgress);
+    assert_eq!(approved2.card.review_stage, mid_kanban::ReviewStage::ResolvingConflicts);
+    assert_eq!(approved2.card.pending_approval_actor.as_deref(), Some("human:davor"));
+    assert_eq!(approved2.card.pending_approval_note.as_deref(), Some("Ship after merge"));
     assert_eq!(launcher.session_state(&sid2).unwrap(), SessionState::Running);
-    assert!(svc
-        .list_card_events(&card2.id)
-        .unwrap()
-        .iter()
-        .any(|e| e.event_type == "merge_failed"));
+    let evs2 = svc.list_card_events(&card2.id).unwrap();
+    assert!(evs2.iter().any(|e| e.event_type == "merge_failed"));
+    assert!(evs2.iter().any(|e| e.event_type == "conflict_resolution_requested"));
 }
 
 #[test]
@@ -1819,7 +1830,7 @@ fn approve_merges_card_branch_into_base_branch_and_guards_dirty_and_conflicts() 
         "from main\n"
     );
 
-    // 3. Merge conflict keeps card in IN_REVIEW and aborts merge cleanly on main.
+    // 3. Merge conflict on BoardService::approve keeps card in IN_REVIEW and aborts merge cleanly on main.
     let c3 = svc
         .create_card(
             NewCardRequest::new("Conflicting Card", "Edit README.md", repo.to_string_lossy()),
@@ -1833,16 +1844,33 @@ fn approve_merges_card_branch_into_base_branch_and_guards_dirty_and_conflicts() 
     run_git_ok(&wt3, &["add", "README.md"]);
     run_git_ok(&wt3, &["commit", "-m", "Branch README edit"]);
 
+    svc.submit_review(&c3.id, &ActorKind::agent("w3"), "Updated README", None)
+        .unwrap();
+
+    // Advance main with a conflicting edit after c3 entered IN_REVIEW.
     std::fs::write(repo.join("README.md"), "# Main version\n").unwrap();
     run_git_ok(&repo, &["add", "README.md"]);
     run_git_ok(&repo, &["commit", "-m", "Main README edit"]);
 
-    svc.submit_review(&c3.id, &ActorKind::agent("w3"), "Updated README", None)
-        .unwrap();
     let conflict_err = svc
         .approve(&c3.id, &ActorKind::human("davor"), None)
         .unwrap_err();
-    assert!(matches!(conflict_err, KanbanError::Worktree(_)));
+    match conflict_err {
+        KanbanError::MergeConflict {
+            branch_name,
+            base_branch,
+            files,
+            ..
+        } => {
+            assert_eq!(branch_name, format!("factory/{}", c3.id));
+            assert_eq!(base_branch, "main");
+            assert!(
+                files.iter().any(|f| f.contains("README.md")),
+                "expected README.md in conflict files, got {files:?}"
+            );
+        }
+        other => panic!("expected KanbanError::MergeConflict, got {other:?}"),
+    }
     assert_eq!(svc.get_card(&c3.id).unwrap().status, CardStatus::InReview);
     assert!(
         run_git_ok(&repo, &["status", "--porcelain"]).is_empty(),
@@ -3619,12 +3647,14 @@ fn verification_gate_bounces_dirty_worktree_and_failing_commands_with_stderr_bef
     match fail_err {
         KanbanError::VerificationFailed { ref report, .. } => {
             assert!(!report.passed);
-            assert_eq!(report.steps.len(), 3);
+            assert_eq!(report.steps.len(), 4);
             assert!(report.steps[0].passed); // clean-worktree
-            assert!(report.steps[1].passed); // echo-ok
-            assert!(!report.steps[2].passed); // unit-check
-            assert_eq!(report.steps[2].exit_code, Some(1));
-            assert!(report.steps[2].stderr.contains("PASS_TOKEN missing"));
+            assert_eq!(report.steps[1].name, "merge-readiness");
+            assert!(report.steps[1].passed); // merge-readiness
+            assert!(report.steps[2].passed); // echo-ok
+            assert!(!report.steps[3].passed); // unit-check
+            assert_eq!(report.steps[3].exit_code, Some(1));
+            assert!(report.steps[3].stderr.contains("PASS_TOKEN missing"));
         }
         other => panic!("expected VerificationFailed on failing check, got {other}"),
     }
@@ -4709,5 +4739,405 @@ fn cli_board_delete_allows_todo_and_in_progress_and_rejects_in_review() {
         err.to_string()
             .contains("only TODO or IN_PROGRESS cards can be deleted"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn sequential_multi_ticket_merge_auto_resolves_conflicts_and_auto_merges_to_done() {
+    let tmp = TempDir::new("seq-multi-merge");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.max_wip = 3;
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    // Dispatch 2 parallel cards from the same base commit on `main`.
+    let mut req1 = NewCardRequest::new("Ticket A", "Add section A to README", repo.to_string_lossy());
+    req1.harness = Some("mock".into());
+    let c1 = svc.create_card(req1, &ActorKind::human("davor")).unwrap();
+    let d1 = dispatcher.dispatch_card(&c1.id, "worker-a").unwrap();
+
+    let mut req2 = NewCardRequest::new("Ticket B", "Add section B to README", repo.to_string_lossy());
+    req2.harness = Some("mock".into());
+    let c2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
+    let d2 = dispatcher.dispatch_card(&c2.id, "worker-b").unwrap();
+    let sid2 = d2.session.herdr_session_id.clone().unwrap();
+
+    // Both tickets modify the same line of README.md and submit cleanly to IN_REVIEW.
+    std::fs::write(d1.workdir.join("README.md"), "# Test Repo\nLine from Ticket A\n").unwrap();
+    run_git_ok(&d1.workdir, &["add", "README.md"]);
+    run_git_ok(&d1.workdir, &["commit", "-m", "Ticket A edits README"]);
+    let sub1 = dispatcher
+        .submit_review(&c1.id, &ActorKind::agent("worker-a"), "Ticket A ready", None)
+        .unwrap();
+    assert_eq!(sub1.card.status, CardStatus::InReview);
+
+    std::fs::write(d2.workdir.join("README.md"), "# Test Repo\nLine from Ticket B\n").unwrap();
+    run_git_ok(&d2.workdir, &["add", "README.md"]);
+    run_git_ok(&d2.workdir, &["commit", "-m", "Ticket B edits README"]);
+    let sub2 = dispatcher
+        .submit_review(&c2.id, &ActorKind::agent("worker-b"), "Ticket B ready", None)
+        .unwrap();
+    assert_eq!(sub2.card.status, CardStatus::InReview);
+
+    // 1. Human approves Ticket A -> merges cleanly to main and moves to DONE.
+    let app1 = dispatcher
+        .approve(&c1.id, &ActorKind::human("davor"), Some("Ship A"))
+        .unwrap();
+    assert_eq!(app1.card.status, CardStatus::Done);
+    assert!(!app1.is_resolving_conflicts());
+    assert!(app1.merge.is_some());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# Test Repo\nLine from Ticket A\n"
+    );
+
+    // 2. Human approves Ticket B -> hits merge conflict with main, automatically resumes live
+    //    session with conflict-resolution instructions, and queues pending human approval!
+    let app2 = dispatcher
+        .approve(&c2.id, &ActorKind::human("davor"), Some("Ship B"))
+        .unwrap();
+    assert!(app2.is_resolving_conflicts());
+    assert!(app2.merge.is_none());
+    assert!(app2.conflict_files.iter().any(|f| f.contains("README.md")));
+    assert_eq!(app2.card.status, CardStatus::InProgress);
+    assert_eq!(app2.card.review_stage, mid_kanban::ReviewStage::ResolvingConflicts);
+    assert_eq!(app2.card.pending_approval_actor.as_deref(), Some("human:davor"));
+    assert_eq!(app2.card.pending_approval_note.as_deref(), Some("Ship B"));
+    assert_eq!(app2.card.conflict_resolution_rounds, 1);
+    assert_eq!(launcher.session_state(&sid2).unwrap(), SessionState::Running);
+
+    let followups = launcher.followups();
+    assert!(
+        followups.iter().any(|(sid, msg)| {
+            sid == &sid2
+                && msg.contains("README.md")
+                && msg.contains("git merge main")
+                && msg.contains("AUTO-MERGE QUEUED")
+        }),
+        "expected conflict resolution follow-up to {sid2}, got {followups:?}"
+    );
+
+    // 3. If Ticket B's agent tries submitting review BEFORE merging main, the verification gate
+    //    catches the merge conflict immediately and keeps the card IN_PROGRESS!
+    let early_err = dispatcher
+        .submit_review(&c2.id, &ActorKind::agent("worker-b"), "Forgot to merge", None)
+        .unwrap_err();
+    match early_err {
+        KanbanError::VerificationFailed { ref report, .. } => {
+            assert!(!report.passed);
+            assert!(report.steps.iter().any(|s| s.name == "merge-readiness" && !s.passed));
+        }
+        other => panic!("expected VerificationFailed on unresolved merge conflict, got {other:?}"),
+    }
+    assert_eq!(svc.get_card(&c2.id).unwrap().status, CardStatus::InProgress);
+    assert!(svc.get_card(&c2.id).unwrap().has_pending_approval());
+
+    // 4. Ticket B's agent runs `git merge main`, resolves conflict preserving both A and B,
+    //    commits, and re-submits -> verification passes AND auto-merges straight to DONE!
+    let merge_out = Command::new("git")
+        .arg("-C")
+        .arg(&d2.workdir)
+        .args(["merge", "main"])
+        .output()
+        .unwrap();
+    assert!(!merge_out.status.success(), "expected git merge main to conflict");
+    std::fs::write(
+        d2.workdir.join("README.md"),
+        "# Test Repo\nLine from Ticket A\nLine from Ticket B\n",
+    )
+    .unwrap();
+    run_git_ok(&d2.workdir, &["add", "README.md"]);
+    run_git_ok(&d2.workdir, &["commit", "--no-edit"]);
+
+    let final_sub = dispatcher
+        .submit_review(
+            &c2.id,
+            &ActorKind::agent("worker-b"),
+            "Merged main and resolved README.md",
+            None,
+        )
+        .unwrap();
+    assert_eq!(final_sub.card.status, CardStatus::Done);
+    assert!(!final_sub.card.has_pending_approval());
+    assert!(final_sub.auto_merged.is_some());
+    assert!(final_sub.auto_merge_deferred_reason.is_none());
+    assert!(matches!(
+        launcher.session_state(&sid2).unwrap(),
+        SessionState::Exited { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# Test Repo\nLine from Ticket A\nLine from Ticket B\n"
+    );
+
+    let evs2 = svc.list_card_events(&c2.id).unwrap();
+    assert!(evs2.iter().any(|e| e.event_type == "conflict_resolution_requested"));
+    assert!(evs2.iter().any(|e| e.event_type == "branch_merged"));
+    assert!(evs2.iter().any(|e| e.event_type == "auto_merge_completed"));
+}
+
+#[test]
+fn one_click_resolve_conflicts_returns_to_in_review_and_cancel_auto_merge_works() {
+    let tmp = TempDir::new("resolve-and-cancel");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.max_wip = 3;
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    // Part 1: 1-click `resolve_conflicts` (no auto-merge) returns to IN_REVIEW after resolution.
+    let mut req1 = NewCardRequest::new("Manual Resolve", "Edit README", repo.to_string_lossy());
+    req1.harness = Some("mock".into());
+    let c1 = svc.create_card(req1, &ActorKind::human("davor")).unwrap();
+    let d1 = dispatcher.dispatch_card(&c1.id, "w1").unwrap();
+    let sid1 = d1.session.herdr_session_id.clone().unwrap();
+
+    std::fs::write(d1.workdir.join("README.md"), "# Agent 1 README\n").unwrap();
+    run_git_ok(&d1.workdir, &["add", "README.md"]);
+    run_git_ok(&d1.workdir, &["commit", "-m", "Agent 1 README"]);
+    dispatcher
+        .submit_review(&c1.id, &ActorKind::agent("w1"), "Ready 1", None)
+        .unwrap();
+
+    // Advance main with a conflicting edit.
+    std::fs::write(repo.join("README.md"), "# Main README v2\n").unwrap();
+    run_git_ok(&repo, &["add", "README.md"]);
+    run_git_ok(&repo, &["commit", "-m", "Main v2"]);
+
+    let res1 = dispatcher
+        .resolve_conflicts(&c1.id, &ActorKind::human("davor"), "w1")
+        .unwrap();
+    assert_eq!(res1.card.status, CardStatus::InProgress);
+    assert_eq!(res1.card.review_stage, mid_kanban::ReviewStage::ResolvingConflicts);
+    assert!(!res1.card.has_pending_approval());
+    assert_eq!(res1.resume_strategy.as_deref(), Some("live_console_followup"));
+
+    // Resolve conflict and re-submit -> returns to IN_REVIEW (NOT DONE).
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&d1.workdir)
+        .args(["merge", "main"])
+        .output()
+        .unwrap();
+    std::fs::write(d1.workdir.join("README.md"), "# Main README v2\n# Agent 1 README\n").unwrap();
+    run_git_ok(&d1.workdir, &["add", "README.md"]);
+    run_git_ok(&d1.workdir, &["commit", "--no-edit"]);
+
+    let sub1 = dispatcher
+        .submit_review(&c1.id, &ActorKind::agent("w1"), "Resolved README", None)
+        .unwrap();
+    assert_eq!(sub1.card.status, CardStatus::InReview);
+    assert!(sub1.auto_merged.is_none());
+    assert_eq!(launcher.session_state(&sid1).unwrap(), SessionState::Running);
+
+    // Final human approval now merges cleanly!
+    let done1 = dispatcher
+        .approve(&c1.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(done1.card.status, CardStatus::Done);
+    assert!(!done1.is_resolving_conflicts());
+
+    // Part 2: Approve triggers auto-merge queue, then human cancels auto-merge -> returns to IN_REVIEW.
+    let mut req2 = NewCardRequest::new("Cancel AutoMerge", "Edit README again", repo.to_string_lossy());
+    req2.harness = Some("mock".into());
+    let c2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
+    let d2 = dispatcher.dispatch_card(&c2.id, "w2").unwrap();
+
+    std::fs::write(d2.workdir.join("README.md"), "# Agent 2 README\n").unwrap();
+    run_git_ok(&d2.workdir, &["add", "README.md"]);
+    run_git_ok(&d2.workdir, &["commit", "-m", "Agent 2 README"]);
+    dispatcher
+        .submit_review(&c2.id, &ActorKind::agent("w2"), "Ready 2", None)
+        .unwrap();
+
+    // Advance main so c2 conflicts.
+    std::fs::write(repo.join("README.md"), "# Main README v3\n").unwrap();
+    run_git_ok(&repo, &["add", "README.md"]);
+    run_git_ok(&repo, &["commit", "-m", "Main v3"]);
+
+    let app2 = dispatcher
+        .approve(&c2.id, &ActorKind::human("davor"), Some("Queue merge"))
+        .unwrap();
+    assert!(app2.is_resolving_conflicts());
+    assert!(app2.card.has_pending_approval());
+
+    // Human cancels auto-merge.
+    let cancelled = svc
+        .cancel_pending_approval(&c2.id, &ActorKind::human("davor"), Some("Want to re-check"))
+        .unwrap();
+    assert!(!cancelled.has_pending_approval());
+    assert_eq!(cancelled.status, CardStatus::InProgress);
+
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&d2.workdir)
+        .args(["merge", "main"])
+        .output()
+        .unwrap();
+    std::fs::write(d2.workdir.join("README.md"), "# Main README v3\n# Agent 2 README\n").unwrap();
+    run_git_ok(&d2.workdir, &["add", "README.md"]);
+    run_git_ok(&d2.workdir, &["commit", "--no-edit"]);
+
+    let sub2 = dispatcher
+        .submit_review(&c2.id, &ActorKind::agent("w2"), "Resolved after cancel", None)
+        .unwrap();
+    assert_eq!(sub2.card.status, CardStatus::InReview);
+    assert!(sub2.auto_merged.is_none());
+}
+
+#[test]
+fn three_ticket_chain_and_cli_resolve_conflicts_end_to_end() {
+    let tmp = TempDir::new("three-ticket-chain");
+    let repo = init_temp_git_repo(tmp.path());
+    let state_dir = tmp.path().join("state");
+    let state_str = state_dir.to_string_lossy().to_string();
+
+    // Seed shared.txt on main.
+    std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+    run_git_ok(&repo, &["add", "shared.txt"]);
+    run_git_ok(&repo, &["commit", "-m", "Seed shared.txt"]);
+
+    let cfg = FactoryConfig {
+        state_dir: state_dir.clone(),
+        host_id: "merge-chain-host".to_string(),
+        max_wip: 3,
+        ..FactoryConfig::default()
+    };
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mk = |title: &str| {
+        let mut r = NewCardRequest::new(title, "Modify shared.txt", repo.to_string_lossy());
+        r.harness = Some("mock".into());
+        svc.create_card(r, &ActorKind::human("davor")).unwrap()
+    };
+    let ca = mk("Ticket A");
+    let cb = mk("Ticket B");
+    let cc = mk("Ticket C");
+
+    let da = dispatcher.dispatch_card(&ca.id, "wa").unwrap();
+    let db = dispatcher.dispatch_card(&cb.id, "wb").unwrap();
+    let dc = dispatcher.dispatch_card(&cc.id, "wc").unwrap();
+
+    // All three modify shared.txt from the same base commit.
+    std::fs::write(da.workdir.join("shared.txt"), "base\nA\n").unwrap();
+    run_git_ok(&da.workdir, &["add", "shared.txt"]);
+    run_git_ok(&da.workdir, &["commit", "-m", "Add A"]);
+
+    std::fs::write(db.workdir.join("shared.txt"), "base\nB\n").unwrap();
+    run_git_ok(&db.workdir, &["add", "shared.txt"]);
+    run_git_ok(&db.workdir, &["commit", "-m", "Add B"]);
+
+    std::fs::write(dc.workdir.join("shared.txt"), "base\nC\n").unwrap();
+    run_git_ok(&dc.workdir, &["add", "shared.txt"]);
+    run_git_ok(&dc.workdir, &["commit", "-m", "Add C"]);
+
+    // A and B enter IN_REVIEW while C is still IN_PROGRESS.
+    dispatcher
+        .submit_review(&ca.id, &ActorKind::agent("wa"), "A done", None)
+        .unwrap();
+    dispatcher
+        .submit_review(&cb.id, &ActorKind::agent("wb"), "B done", None)
+        .unwrap();
+
+    // 1. Approve A -> DONE.
+    let done_a = dispatcher
+        .approve(&ca.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(done_a.card.status, CardStatus::Done);
+
+    // 2. C (still IN_PROGRESS) tries to submit review -> caught EARLY by merge-readiness gate!
+    let err_c = dispatcher
+        .submit_review(&cc.id, &ActorKind::agent("wc"), "C done", None)
+        .unwrap_err();
+    assert!(matches!(err_c, KanbanError::VerificationFailed { .. }));
+    assert!(err_c.to_string().contains("shared.txt"));
+
+    // 3. Approve B via CLI -> auto-dispatches conflict resolution with auto-merge queued!
+    let cli_approve_b = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "merge-chain-host",
+        "--direct",
+        "board",
+        "approve",
+        &cb.id,
+        "--actor",
+        "human:davor",
+    ])
+    .unwrap();
+    assert!(
+        cli_approve_b.contains("Merge conflict") && cli_approve_b.contains("auto-merge queued"),
+        "unexpected CLI approve output: {cli_approve_b}"
+    );
+    assert!(svc.get_card(&cb.id).unwrap().has_pending_approval());
+
+    // B merges main, resolves A+B, and submits via CLI -> auto-merges to DONE!
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&db.workdir)
+        .args(["merge", "main"])
+        .output()
+        .unwrap();
+    std::fs::write(db.workdir.join("shared.txt"), "base\nA\nB\n").unwrap();
+    run_git_ok(&db.workdir, &["add", "shared.txt"]);
+    run_git_ok(&db.workdir, &["commit", "--no-edit"]);
+
+    let cli_rev_b = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "merge-chain-host",
+        "--direct",
+        "board",
+        "review",
+        &cb.id,
+        "--actor",
+        "agent:wb",
+        "--summary",
+        "Merged main into B",
+    ])
+    .unwrap();
+    assert!(
+        cli_rev_b.contains("auto-merged") && cli_rev_b.contains("DONE"),
+        "unexpected CLI review auto-merge output: {cli_rev_b}"
+    );
+    assert_eq!(svc.get_card(&cb.id).unwrap().status, CardStatus::Done);
+
+    // 4. Now C merges main (gets A+B), resolves A+B+C, submits cleanly, and human approves -> DONE!
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&dc.workdir)
+        .args(["merge", "main"])
+        .output()
+        .unwrap();
+    std::fs::write(dc.workdir.join("shared.txt"), "base\nA\nB\nC\n").unwrap();
+    run_git_ok(&dc.workdir, &["add", "shared.txt"]);
+    run_git_ok(&dc.workdir, &["commit", "--no-edit"]);
+
+    let sub_c = dispatcher
+        .submit_review(&cc.id, &ActorKind::agent("wc"), "Merged main and added C", None)
+        .unwrap();
+    assert_eq!(sub_c.card.status, CardStatus::InReview);
+    let done_c = dispatcher
+        .approve(&cc.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(done_c.card.status, CardStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+        "base\nA\nB\nC\n"
     );
 }

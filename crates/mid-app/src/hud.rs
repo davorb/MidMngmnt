@@ -76,6 +76,8 @@ pub enum HudAction {
         card_id: String,
         note: Option<String>,
     },
+    KanbanResolveConflicts(String),
+    KanbanCancelAutoMerge(String),
     KanbanRejectAndResume {
         card_id: String,
         note: String,
