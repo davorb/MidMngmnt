@@ -407,6 +407,56 @@ impl KanbanStore {
         Ok(updated)
     }
 
+    /// Permanently delete a card currently in `TODO` or `IN_PROGRESS` (and its cascaded
+    /// `card_events`), then densify `sort_order` for the remaining cards in that column.
+    /// Requires a human actor and refuses cards in `IN_REVIEW` or `DONE`.
+    pub fn delete_card(&self, card_id: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "delete card".to_string(),
+            });
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if !matches!(card.status, CardStatus::Todo | CardStatus::InProgress) {
+            return Err(KanbanError::Validation(format!(
+                "only TODO or IN_PROGRESS cards can be deleted (card {} is {})",
+                card.id, card.status
+            )));
+        }
+
+        let deleted_status = card.status.as_str();
+        tx.execute("DELETE FROM cards WHERE id = ?1", params![card_id])?;
+
+        // Densify sort_order for remaining cards in the same column so priority ranks remain 0..N-1.
+        let remaining_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM cards
+                 WHERE status = ?1
+                 ORDER BY sort_order ASC, created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![deleted_status], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        for (idx, id) in remaining_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE cards SET sort_order = ?1 WHERE id = ?2",
+                params![idx as i64, id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(card)
+    }
+
     /// Chronological (oldest-first) append-only audit trail for a single card.
     pub fn list_card_events(&self, card_id: &str) -> Result<Vec<CardEvent>, KanbanError> {
         let conn = self.lock_conn()?;
@@ -424,12 +474,14 @@ impl KanbanStore {
         Ok(out)
     }
 
-    /// Most recent events across the board (newest-first, bounded by `limit`).
+    /// Most recent events across the board (newest-first, bounded by `limit`),
+    /// excluding legacy `heartbeat` spam rows.
     pub fn list_recent_events(&self, limit: usize) -> Result<Vec<CardEvent>, KanbanError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, card_id, actor, event_type, payload_json, created_at
              FROM card_events
+             WHERE event_type != 'heartbeat'
              ORDER BY id DESC
              LIMIT ?1",
         )?;
@@ -660,18 +712,6 @@ impl KanbanStore {
                 updated_at = ?2
              WHERE id = ?3",
             params![lease_expires_at, now, card_id],
-        )?;
-
-        insert_event(
-            &tx,
-            card_id,
-            &ActorKind::agent(owner),
-            "heartbeat",
-            &json!({
-                "owner": owner,
-                "lease_expires_at": lease_expires_at,
-            }),
-            now,
         )?;
 
         let updated = get_card_in_tx(&tx, card_id)?;

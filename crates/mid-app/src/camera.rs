@@ -88,7 +88,7 @@ impl Default for OfficeCamera {
 
 impl OfficeCamera {
     pub fn zoom_by(&mut self, scroll_delta: f32) {
-        self.ortho_half_height = (self.ortho_half_height - scroll_delta * 0.8).clamp(4.5, 16.5);
+        self.ortho_half_height = (self.ortho_half_height - scroll_delta * 0.8).clamp(4.5, 22.0);
     }
 
     /// Layout-aware camera update:
@@ -108,24 +108,25 @@ impl OfficeCamera {
         let mode_switched = self.last_mode != self.mode;
         self.last_mode = self.mode;
 
-        let center_x = (layout.min_x + layout.max_x) * 0.5;
-        let center_z = (layout.min_z + layout.max_z) * 0.5;
-        let half_w = (layout.max_x - layout.min_x) * 0.5;
-        let half_d = (layout.max_z - layout.min_z) * 0.5;
+        let world = layout.world_bounds();
+        let center_x = (world.min_x + world.max_x) * 0.5;
+        let center_z = (world.min_z + world.max_z) * 0.5;
+        let half_w = (world.max_x - world.min_x) * 0.5;
+        let half_d = (world.max_z - world.min_z) * 0.5;
 
-        // Guarantee eye stays well outside the entire office bounding sphere in ortho view.
+        // Guarantee eye stays well outside the entire two-building bounding sphere in ortho view.
         let office_radius = half_w.hypot(half_d);
         self.iso_dist = (office_radius * 1.6 + 34.0).max(DEFAULT_ISO_DIST);
 
         match self.mode {
             CameraMode::Isometric => {
                 // Keep smaller layouts centered like a diorama; smoothly track closer to the
-                // player as the office expands or when the user zooms in.
-                let size_follow = ((half_w.max(half_d) - 10.0) / 14.0).clamp(0.0, 1.0);
+                // player across the two-building compound or as pods expand / zoom increases.
+                let size_follow = ((half_w.max(half_d) - 9.0) / 10.0).clamp(0.0, 1.0);
                 let zoom_follow = ((8.6 - self.ortho_half_height) / 4.0).clamp(0.0, 1.0) * 0.45;
-                let follow = (0.45 + 0.45 * size_follow + zoom_follow).clamp(0.45, 0.92);
+                let follow = (0.50 + 0.44 * size_follow + zoom_follow).clamp(0.50, 0.94);
 
-                let max_off_x = (half_w - 2.5).max(4.2);
+                let max_off_x = (half_w - 2.0).max(4.2);
                 let max_off_z = (half_d - 2.0).max(3.2);
                 let desired = Vec3::new(
                     center_x + ((player_pos.x - center_x) * follow).clamp(-max_off_x, max_off_x),
@@ -373,7 +374,7 @@ fn raycast_layout_walls(origin: Vec3, delta: Vec3, layout: &OfficeLayout, pad: f
     let mut best_t = 1.0f32;
 
     for w in &layout.walls {
-        if w.kind == WallKind::OuterCutawayTrim {
+        if matches!(w.kind, WallKind::OuterCutawayTrim | WallKind::CorridorCutawayRail) {
             continue;
         }
         // Extend outer back walls up to ceiling height so chase camera never escapes behind them.
@@ -399,16 +400,25 @@ fn raycast_layout_walls(origin: Vec3, delta: Vec3, layout: &OfficeLayout, pad: f
         best_t = t;
     }
 
-    // CFO Office doorway lintel header + open door blade (matches `mesh.rs` build_cfo_office).
-    let cfo_lintel_min = Vec3::new(-5.97 - pad, 2.08 - pad, -2.87 - pad);
-    let cfo_lintel_max = Vec3::new(-5.79 + pad, 2.40 + pad, -1.23 + pad);
+    // Executive Corridor portals (Main Building West portal lintel + CFO Building East portal lintel & open door).
+    let cb = layout.cfo_corridor.bounds;
+    let main_portal_min = Vec3::new(cb.max_x - 0.21 - pad, 2.27 - pad, cb.min_z - pad);
+    let main_portal_max = Vec3::new(cb.max_x + 0.02 + pad, 3.20 + pad, cb.max_z + pad);
+    if let Some(t) = segment_aabb_hit(origin, delta, main_portal_min, main_portal_max)
+        && t < best_t
+    {
+        best_t = t;
+    }
+    let cfo_b = layout.cfo_office.bounds;
+    let cfo_lintel_min = Vec3::new(cfo_b.max_x - 0.02 - pad, 2.08 - pad, cb.min_z - pad);
+    let cfo_lintel_max = Vec3::new(cfo_b.max_x + 0.20 + pad, 2.40 + pad, cb.max_z + pad);
     if let Some(t) = segment_aabb_hit(origin, delta, cfo_lintel_min, cfo_lintel_max)
         && t < best_t
     {
         best_t = t;
     }
-    let cfo_door_min = Vec3::new(-6.75 - pad, 0.0, -1.36 - pad);
-    let cfo_door_max = Vec3::new(-5.94 + pad, 2.06 + pad, -1.22 + pad);
+    let cfo_door_min = Vec3::new(cfo_b.max_x - 0.88 - pad, 0.0, cb.min_z - 0.04 - pad);
+    let cfo_door_max = Vec3::new(cfo_b.max_x + 0.02 + pad, 2.06 + pad, cb.min_z + 0.14 + pad);
     if let Some(t) = segment_aabb_hit(origin, delta, cfo_door_min, cfo_door_max)
         && t < best_t
     {
@@ -530,8 +540,10 @@ mod tests {
             ..Default::default()
         };
 
+        let world = layout.world_bounds();
         let test_positions = [
             layout.spawn_pos,
+            layout.cfo_office.stand_pos,
             Vec3::new(layout.min_x + 1.0, 0.0, layout.min_z + 1.0),
             Vec3::new(layout.max_x - 1.0, 0.0, layout.max_z - 1.0),
             Vec3::new(layout.max_x - 1.0, 0.0, layout.min_z + 1.0),
@@ -543,9 +555,9 @@ mod tests {
                 cam.update_with_layout(0.05, pos, 0.0, &layout);
             }
             let vp = cam.view_proj(16.0 / 9.0);
-            for &x in &[layout.min_x - 0.2, layout.max_x + 0.2] {
+            for &x in &[world.min_x - 0.2, world.max_x + 0.2] {
                 for &y in &[-0.35f32, 3.85] {
-                    for &z in &[layout.min_z - 0.2, layout.max_z + 0.2] {
+                    for &z in &[world.min_z - 0.2, world.max_z + 0.2] {
                         let clip = vp * Vec4::new(x, y, z, 1.0);
                         let ndc_z = clip.z / clip.w;
                         assert!(
@@ -708,6 +720,51 @@ mod tests {
         assert!(
             clamped.x >= ob.min_x + CHASE_COLLISION_PAD - 0.01,
             "clamp_chase_eye failed to stop before host office doorway lintel: clamped={clamped:?}"
+        );
+    }
+
+    #[test]
+    fn chase_camera_stays_safe_inside_cfo_corridor_and_separate_building() {
+        let layout = OfficeLayout::build();
+        let mut cam = OfficeCamera {
+            mode: CameraMode::ChaseThirdPerson,
+            ..Default::default()
+        };
+
+        // Player standing at CFO briefing spot facing -X (toward the CFO desk; camera trails behind in +X).
+        let stand = layout.cfo_office.stand_pos;
+        cam.update_with_layout(0.016, stand, -std::f32::consts::FRAC_PI_2, &layout);
+        let eye_brief = cam.eye_position();
+        assert!(
+            eye_brief.y < 2.85 && eye_brief.x >= layout.cfo_office.bounds.min_x + CHASE_COLLISION_PAD,
+            "chase eye unsafe inside CFO building: {eye_brief:?}"
+        );
+
+        // Player backed close to the CFO Building's West Outer Wall facing +X (camera trails toward -X).
+        let cfo_west_player = Vec3::new(layout.cfo_office.bounds.min_x + 0.55, 0.0, stand.z);
+        cam.mode = CameraMode::Isometric;
+        cam.update_with_layout(0.016, cfo_west_player, std::f32::consts::FRAC_PI_2, &layout);
+        cam.mode = CameraMode::ChaseThirdPerson;
+        cam.update_with_layout(0.016, cfo_west_player, std::f32::consts::FRAC_PI_2, &layout);
+        let eye_west = cam.eye_position();
+        assert!(
+            eye_west.x >= layout.cfo_office.bounds.min_x + CHASE_COLLISION_PAD - 0.02,
+            "chase eye penetrated CFO building west back wall: eye={eye_west:?}, min_x={}",
+            layout.cfo_office.bounds.min_x
+        );
+
+        // Player crossing mid-corridor facing -X toward the CFO Building.
+        let corr_mid = layout.cfo_corridor.bounds.center();
+        let corr_player = Vec3::new(corr_mid.x, 0.0, corr_mid.y);
+        cam.mode = CameraMode::Isometric;
+        cam.update_with_layout(0.016, corr_player, -std::f32::consts::FRAC_PI_2, &layout);
+        cam.mode = CameraMode::ChaseThirdPerson;
+        cam.update_with_layout(0.016, corr_player, -std::f32::consts::FRAC_PI_2, &layout);
+        let eye_corr = cam.eye_position();
+        assert!(
+            eye_corr.z >= layout.cfo_corridor.bounds.min_z + CHASE_COLLISION_PAD - 0.05
+                && eye_corr.y < 2.85,
+            "chase eye clipped corridor north glass wall or ceiling: {eye_corr:?}"
         );
     }
 

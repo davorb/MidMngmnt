@@ -108,6 +108,8 @@ pub enum WallKind {
     OuterCutawayTrim,
     BreakRoomPartition,
     CfoOfficePartition,
+    CorridorGlassWall,
+    CorridorCutawayRail,
     CorridorWall,
     HostOfficeWall,
     CubicleDivider,
@@ -118,6 +120,7 @@ pub enum WallKind {
 pub enum FloorZoneKind {
     CommonHallway,
     BreakRoom,
+    CfoCorridor,
     CfoOffice,
     HostCorridor { pod_index: usize },
     HostOffice { pod_index: usize },
@@ -249,7 +252,17 @@ pub struct WallKanbanBoard {
     pub label_anchor: Vec3,
 }
 
-/// Executive corner suite housing the Chief Financial Officer (CFO) and agent analytics desk.
+/// Enclosed skybridge corridor connecting the Main Office Building to the separate CFO Executive Building.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CfoCorridor {
+    pub bounds: ColliderAabb,
+    /// World-space center of the Main Building portal threshold entering the corridor.
+    pub main_portal_center: Vec3,
+    /// World-space center of the CFO Building portal threshold exiting the corridor.
+    pub cfo_portal_center: Vec3,
+}
+
+/// Separate executive building housing the Chief Financial Officer (CFO) and agent analytics desk.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CfoOffice {
     pub bounds: ColliderAabb,
@@ -257,7 +270,7 @@ pub struct CfoOffice {
     pub chair_pos: Vec3,
     /// Yaw in radians that the seated CFO faces (+X toward doorway / incoming manager).
     pub facing_yaw: f32,
-    /// Walkable briefing spot inside the CFO Office directly across the executive desk.
+    /// Walkable briefing spot inside the CFO Building directly across the executive desk.
     pub stand_pos: Vec3,
     /// Anchor height for diegetic floating world-space CFO nameplate.
     pub label_anchor: Vec3,
@@ -319,6 +332,7 @@ impl NavGrid {
         max_z: f32,
         floor_zones: &[FloorZone],
         colliders: &[ColliderAabb],
+        void_blockers: &[ColliderAabb],
         radius: f32,
     ) -> Self {
         let cell_size = NAV_CELL_SIZE;
@@ -339,6 +353,7 @@ impl NavGrid {
                 let p = Vec2::new(wx, wz);
                 if floor_zones.iter().any(|z| z.bounds.contains_point(p))
                     && !colliders.iter().any(|c| c.intersects_circle(p, radius))
+                    && !void_blockers.iter().any(|c| c.intersects_circle(p, radius))
                 {
                     walkable[iz * nx + ix] = true;
                 }
@@ -573,7 +588,9 @@ pub struct OfficeLayout {
     pub coffee_maker_pos: Vec3,
     /// Ordered walkable Break Room standing spots (index 0 is always `CoffeeMaker`).
     pub break_room_spots: Vec<BreakRoomSpot>,
-    /// Dedicated executive suite north of the Break Room housing the CFO NPC.
+    /// Enclosed executive corridor linking the Main Office Building to the separate CFO Building.
+    pub cfo_corridor: CfoCorridor,
+    /// Separate executive building west of the Main Building housing the CFO NPC.
     pub cfo_office: CfoOffice,
     pub host_pods: Vec<HostPod>,
     pub walls: Vec<WallRect>,
@@ -581,6 +598,8 @@ pub struct OfficeLayout {
     pub filing_cabinets: Vec<FilingCabinet>,
     pub lights: Vec<LightFixture>,
     pub colliders: Vec<ColliderAabb>,
+    /// Exterior empty-space blockers outside the two buildings and connecting corridor.
+    void_blockers: Vec<ColliderAabb>,
     pub banner_center: Vec3,
     pub kanban_board: WallKanbanBoard,
     pub spawn_pos: Vec3,
@@ -704,53 +723,117 @@ impl OfficeLayout {
         colliders.push(ColliderAabb::new(-6.95, -6.05, 0.35, 1.25)); // Fridge
         colliders.push(ColliderAabb::new(-8.45, -7.15, 4.75, 5.95)); // Break table + chairs
 
-        // CFO Executive Office (directly north of Break Room, south of Northwest Kanban alcove).
-        // Leaves a generous 3.10m open gallery corridor in front of the Wall Kanban Board.
-        let cfo_bounds = ColliderAabb::new(-10.0, -5.8, -4.40, 0.05);
-        let cfo_north = WallRect {
-            min_x: -10.0,
-            max_x: -5.8,
-            min_z: -4.40,
-            max_z: -4.24,
-            height: 2.35,
-            kind: WallKind::CfoOfficePartition,
+        // Executive Skybridge Corridor + Separate CFO Executive Building west of the Main Building.
+        // The CFO sits in an entirely separate architectural building across a 5.60m open void,
+        // connected only by a 2.00m-wide enclosed executive corridor exiting the Main Building's
+        // northwest lobby (`Z in [-3.40, -1.40]`).
+        const CORRIDOR_MIN_Z: f32 = -3.40;
+        const CORRIDOR_MAX_Z: f32 = -1.40;
+        const CORRIDOR_CENTER_Z: f32 = -2.40;
+        const CFO_MAX_X: f32 = -15.60;
+        const CFO_MIN_X: f32 = -21.20;
+        const CFO_MIN_Z: f32 = -5.20;
+        const CFO_MAX_Z: f32 = 0.40;
+
+        let cfo_corridor = CfoCorridor {
+            bounds: ColliderAabb::new(CFO_MAX_X, min_x, CORRIDOR_MIN_Z, CORRIDOR_MAX_Z),
+            main_portal_center: Vec3::new(min_x - 0.10, 0.0, CORRIDOR_CENTER_Z),
+            cfo_portal_center: Vec3::new(CFO_MAX_X + 0.09, 0.0, CORRIDOR_CENTER_Z),
         };
-        let cfo_east_north = WallRect {
-            min_x: -5.96,
-            max_x: -5.8,
-            min_z: -4.24,
-            max_z: -2.85,
-            height: 2.35,
-            kind: WallKind::CfoOfficePartition,
+
+        // Corridor side walls (spanning cleanly between CFO east facade -15.42 and Main west wall -10.20).
+        let corridor_north = WallRect {
+            min_x: CFO_MAX_X + 0.18,
+            max_x: min_x - 0.20,
+            min_z: CORRIDOR_MIN_Z - 0.16,
+            max_z: CORRIDOR_MIN_Z,
+            height: 2.55,
+            kind: WallKind::CorridorGlassWall,
         };
-        let cfo_east_south = WallRect {
-            min_x: -5.96,
-            max_x: -5.8,
-            min_z: -1.25,
-            max_z: 0.05,
-            height: 2.35,
-            kind: WallKind::CfoOfficePartition,
+        let corridor_south = WallRect {
+            min_x: CFO_MAX_X + 0.18,
+            max_x: min_x - 0.20,
+            min_z: CORRIDOR_MAX_Z,
+            max_z: CORRIDOR_MAX_Z + 0.16,
+            height: 0.42,
+            kind: WallKind::CorridorCutawayRail,
         };
-        for w in [cfo_north, cfo_east_north, cfo_east_south] {
+        for w in [corridor_north, corridor_south] {
             walls.push(w);
             colliders.push(w.as_aabb());
         }
 
-        // CFO Office interior furniture colliders (executive desk, leather chair, credenza, ficus, guest chair).
-        colliders.push(ColliderAabb::new(-8.55, -7.45, -3.10, -1.20)); // Executive mahogany desk
-        colliders.push(ColliderAabb::new(-9.35, -8.55, -2.55, -1.75)); // CFO leather chair
-        colliders.push(ColliderAabb::new(-9.60, -6.50, -0.58, 0.05)); // South mahogany credenza
-        colliders.push(ColliderAabb::new(-9.80, -9.05, -4.15, -3.40)); // Potted ficus plant
-        colliders.push(ColliderAabb::new(-7.15, -6.45, -3.55, -2.90)); // Guest briefing chair
+        // Separate CFO Executive Building shell (cutaway diorama matching Main Building).
+        let cfo_bounds = ColliderAabb::new(CFO_MIN_X, CFO_MAX_X, CFO_MIN_Z, CFO_MAX_Z);
+        let cfo_outer_north = WallRect {
+            min_x: CFO_MIN_X - 0.20,
+            max_x: CFO_MAX_X + 0.18,
+            min_z: CFO_MIN_Z - 0.20,
+            max_z: CFO_MIN_Z,
+            height: 3.15,
+            kind: WallKind::OuterBack,
+        };
+        let cfo_outer_west = WallRect {
+            min_x: CFO_MIN_X - 0.20,
+            max_x: CFO_MIN_X,
+            min_z: CFO_MIN_Z,
+            max_z: CFO_MAX_Z + 0.18,
+            height: 3.15,
+            kind: WallKind::OuterBack,
+        };
+        let cfo_east_north = WallRect {
+            min_x: CFO_MAX_X,
+            max_x: CFO_MAX_X + 0.18,
+            min_z: CFO_MIN_Z,
+            max_z: CORRIDOR_MIN_Z,
+            height: 2.35,
+            kind: WallKind::CfoOfficePartition,
+        };
+        let cfo_east_south = WallRect {
+            min_x: CFO_MAX_X,
+            max_x: CFO_MAX_X + 0.18,
+            min_z: CORRIDOR_MAX_Z,
+            max_z: CFO_MAX_Z,
+            height: 0.22,
+            kind: WallKind::OuterCutawayTrim,
+        };
+        let cfo_outer_south = WallRect {
+            min_x: CFO_MIN_X,
+            max_x: CFO_MAX_X + 0.18,
+            min_z: CFO_MAX_Z,
+            max_z: CFO_MAX_Z + 0.18,
+            height: 0.22,
+            kind: WallKind::OuterCutawayTrim,
+        };
+        for w in [
+            cfo_outer_north,
+            cfo_outer_west,
+            cfo_east_north,
+            cfo_east_south,
+            cfo_outer_south,
+        ] {
+            walls.push(w);
+            colliders.push(w.as_aabb());
+        }
+
+        // CFO Building interior furniture colliders (executive desk, leather chair, north credenza,
+        // twin potted corner ficus plants, and twin guest briefing chairs).
+        colliders.push(ColliderAabb::new(-19.45, -18.25, -3.42, -1.38)); // Executive mahogany desk
+        colliders.push(ColliderAabb::new(-20.25, -19.40, -2.80, -2.00)); // CFO leather swivel chair
+        colliders.push(ColliderAabb::new(-20.25, -16.75, -5.20, -4.52)); // North mahogany credenza
+        colliders.push(ColliderAabb::new(-21.05, -20.30, -5.05, -4.30)); // NW potted ficus plant
+        colliders.push(ColliderAabb::new(-21.05, -20.30, -0.50, 0.25)); // SW potted ficus plant
+        colliders.push(ColliderAabb::new(-17.90, -17.20, -3.90, -3.20)); // North guest briefing chair
+        colliders.push(ColliderAabb::new(-17.90, -17.20, -1.60, -0.90)); // South guest briefing chair
 
         let cfo_office = CfoOffice {
             bounds: cfo_bounds,
-            desk_pos: Vec3::new(-8.00, 0.0, -2.15),
-            chair_pos: Vec3::new(-8.92, 0.0, -2.15),
+            desk_pos: Vec3::new(-18.85, 0.0, CORRIDOR_CENTER_Z),
+            chair_pos: Vec3::new(-19.80, 0.0, CORRIDOR_CENTER_Z),
             facing_yaw: std::f32::consts::FRAC_PI_2,
-            stand_pos: Vec3::new(-6.65, 0.0, -2.05),
-            label_anchor: Vec3::new(-8.10, 2.55, -3.20),
-            doorway_center: Vec3::new(-5.88, 0.0, -2.05),
+            stand_pos: Vec3::new(-17.45, 0.0, CORRIDOR_CENTER_Z),
+            label_anchor: Vec3::new(-18.95, 2.65, -3.45),
+            doorway_center: Vec3::new(CFO_MAX_X + 0.09, 0.0, CORRIDOR_CENTER_Z),
         };
 
         // Place each host/machine in its own dedicated enclosed office east of the central spine,
@@ -829,19 +912,25 @@ impl OfficeLayout {
         let max_x = content_max_x.max(10.0);
         let max_z = content_max_z.max(spine_max_z).max(7.50);
 
-        // Floor zones forming the non-rectangular room-and-corridor diorama.
-        let mut floor_zones = Vec::with_capacity(4 + placed.len() * 2);
-        // Northwest Kanban Gallery
+        // Floor zones forming the non-rectangular room-and-corridor diorama
+        // (Main Hub Lobby + Break Room + Spine + CFO Skybridge + CFO Building + per-host corridors & offices).
+        let mut floor_zones = Vec::with_capacity(5 + placed.len() * 2);
+        // Open Northwest Lobby (Wall Kanban Gallery + CFO Skybridge Corridor portal)
         floor_zones.push(FloorZone {
-            bounds: ColliderAabb::new(min_x, SPINE_MIN_X, min_z, -4.40),
+            bounds: ColliderAabb::new(min_x, SPINE_MIN_X, min_z, 0.05),
             kind: FloorZoneKind::CommonHallway,
         });
-        // CFO Executive Office
+        // Executive Skybridge Corridor linking Main Hub West Wall to separate CFO Building
+        floor_zones.push(FloorZone {
+            bounds: cfo_corridor.bounds,
+            kind: FloorZoneKind::CfoCorridor,
+        });
+        // Separate CFO Executive Building
         floor_zones.push(FloorZone {
             bounds: cfo_bounds,
             kind: FloorZoneKind::CfoOffice,
         });
-        // Break Room (spans 0.05..7.50 so doorway floor aligns cleanly with cfo_bounds south edge)
+        // Break Room
         floor_zones.push(FloorZone {
             bounds: ColliderAabb::new(min_x, SPINE_MIN_X, 0.05, 7.50),
             kind: FloorZoneKind::BreakRoom,
@@ -882,7 +971,8 @@ impl OfficeLayout {
                 add_wall(walls, colliders, x0, x1, z0, z1, DIV_H, WallKind::CubicleDivider);
             };
 
-        // Common Wing Outer Back Walls (North wall over Kanban + Spine, West wall along Common Wing).
+        // Common Wing Outer Back Walls (North wall over Kanban + Spine; West wall split cleanly
+        // around the Executive Skybridge Corridor portal `Z in [-3.40, -1.40]`).
         add_wall(
             &mut walls,
             &mut colliders,
@@ -899,6 +989,16 @@ impl OfficeLayout {
             min_x - 0.20,
             min_x,
             min_z,
+            CORRIDOR_MIN_Z,
+            OUTER_WALL_H,
+            WallKind::OuterBack,
+        );
+        add_wall(
+            &mut walls,
+            &mut colliders,
+            min_x - 0.20,
+            min_x,
+            CORRIDOR_MAX_Z,
             7.50 + CUT_T,
             OUTER_WALL_H,
             WallKind::OuterBack,
@@ -1312,10 +1412,16 @@ impl OfficeLayout {
             length: 1.8,
             along_z: true,
         });
-        // CFO Executive Office overhead tube.
+        // Executive Corridor overhead light fixture bridging the two buildings.
         lights.push(LightFixture {
-            pos: Vec3::new(-7.95, 2.95, -2.15),
-            length: 1.7,
+            pos: Vec3::new(-12.80, 2.95, CORRIDOR_CENTER_Z),
+            length: 2.2,
+            along_z: false,
+        });
+        // Separate CFO Executive Building overhead fixture.
+        lights.push(LightFixture {
+            pos: Vec3::new(-18.40, 2.95, CORRIDOR_CENTER_Z),
+            length: 2.2,
             along_z: true,
         });
         // Northwest alcove fluorescent tube placed clear of the isometric sightline to the Wall Kanban Board.
@@ -1372,13 +1478,28 @@ impl OfficeLayout {
             make_spot(BreakRoomSpotKind::Lounge, -6.50, 6.50, table_xz),
         ];
 
+        // Exterior void blockers outside the two buildings & connecting CFO corridor so neither
+        // player movement nor A* pathfinding can cut across the open exterior gap.
+        let void_blockers = vec![
+            ColliderAabb::new(CFO_MAX_X, min_x, min_z, CORRIDOR_MIN_Z),
+            ColliderAabb::new(CFO_MAX_X, min_x, CORRIDOR_MAX_Z, max_z),
+            ColliderAabb::new(CFO_MIN_X - 0.20, CFO_MAX_X, min_z, CFO_MIN_Z),
+            ColliderAabb::new(CFO_MIN_X - 0.20, CFO_MAX_X, CFO_MAX_Z, max_z),
+        ];
+
+        let world_min_x = min_x.min(cfo_bounds.min_x);
+        let world_max_x = max_x.max(cfo_bounds.max_x);
+        let world_min_z = min_z.min(cfo_bounds.min_z);
+        let world_max_z = max_z.max(cfo_bounds.max_z);
+
         let nav_grid = NavGrid::build(
-            min_x,
-            max_x,
-            min_z,
-            max_z,
+            world_min_x,
+            world_max_x,
+            world_min_z,
+            world_max_z,
             &floor_zones,
             &colliders,
+            &void_blockers,
             DEFAULT_NAV_RADIUS,
         );
 
@@ -1392,6 +1513,7 @@ impl OfficeLayout {
             break_room_bounds,
             coffee_maker_pos,
             break_room_spots,
+            cfo_corridor,
             cfo_office,
             host_pods,
             walls,
@@ -1399,12 +1521,29 @@ impl OfficeLayout {
             filing_cabinets,
             lights,
             colliders,
+            void_blockers,
             banner_center,
             kanban_board,
             spawn_pos,
             signature,
             nav_grid,
         }
+    }
+
+    /// Tight outer XZ bounding box enclosing the Main Office Building, Executive Corridor,
+    /// and separate CFO Executive Building.
+    pub fn world_bounds(&self) -> ColliderAabb {
+        ColliderAabb::new(
+            self.min_x.min(self.cfo_office.bounds.min_x),
+            self.max_x.max(self.cfo_office.bounds.max_x),
+            self.min_z.min(self.cfo_office.bounds.min_z),
+            self.max_z.max(self.cfo_office.bounds.max_z),
+        )
+    }
+
+    /// Floor bounds of the Main Office Building housing the Break Room, Kanban Board, and worker pods.
+    pub fn main_building_bounds(&self) -> ColliderAabb {
+        ColliderAabb::new(self.min_x, self.max_x, self.min_z, self.max_z)
     }
 
     /// Primary Break Room standing spot directly in front of the coffee maker.
@@ -1524,12 +1663,14 @@ impl OfficeLayout {
     }
 
     /// Return `true` if a circle of `radius` at `pos` fits inside a valid room or corridor floor
-    /// without intersecting any wall or furniture collider.
+    /// (Main Hub, Executive Corridor, separate CFO Building, or any Host Corridor/Office) without
+    /// intersecting any wall, furniture collider, or exterior void.
     pub fn is_point_walkable(&self, pos: Vec2, radius: f32) -> bool {
-        if pos.x < self.min_x + radius
-            || pos.x > self.max_x - radius
-            || pos.y < self.min_z + radius
-            || pos.y > self.max_z - radius
+        let world = self.world_bounds();
+        if pos.x < world.min_x + radius
+            || pos.x > world.max_x - radius
+            || pos.y < world.min_z + radius
+            || pos.y > world.max_z - radius
         {
             return false;
         }
@@ -1537,22 +1678,27 @@ impl OfficeLayout {
             return false;
         }
         !self.colliders.iter().any(|c| c.intersects_circle(pos, radius))
+            && !self
+                .void_blockers
+                .iter()
+                .any(|c| c.intersects_circle(pos, radius))
     }
 
     /// Return `true` if a circle of `radius` can move in a straight line from `a` to `b`
-    /// without clipping any wall, desk, chair, or void boundary.
+    /// without clipping any wall, desk, chair, exterior void, or floor boundary.
     pub fn has_clear_line_of_sight(&self, a: Vec2, b: Vec2, radius: f32) -> bool {
         if !self.is_in_floor_zones(a) || !self.is_in_floor_zones(b) {
             return false;
         }
-        if a.x < self.min_x + radius
-            || a.x > self.max_x - radius
-            || a.y < self.min_z + radius
-            || a.y > self.max_z - radius
-            || b.x < self.min_x + radius
-            || b.x > self.max_x - radius
-            || b.y < self.min_z + radius
-            || b.y > self.max_z - radius
+        let world = self.world_bounds();
+        if a.x < world.min_x + radius
+            || a.x > world.max_x - radius
+            || a.y < world.min_z + radius
+            || a.y > world.max_z - radius
+            || b.x < world.min_x + radius
+            || b.x > world.max_x - radius
+            || b.y < world.min_z + radius
+            || b.y > world.max_z - radius
         {
             return false;
         }
@@ -1560,6 +1706,7 @@ impl OfficeLayout {
         !self
             .colliders
             .iter()
+            .chain(&self.void_blockers)
             .any(|c| segment_distance_sq_to_aabb(a, b, *c) < r_sq)
     }
 
@@ -1567,9 +1714,10 @@ impl OfficeLayout {
     /// 8-directional grid A* with octile heuristic, no diagonal corner-cutting, nearest-walkable
     /// goal snapping when clicking inside an obstacle or void, and circle-swept LOS string-pulling.
     pub fn find_path(&self, start: Vec2, goal: Vec2, radius: f32) -> Vec<Vec2> {
+        let world = self.world_bounds();
         let clamped_goal = Vec2::new(
-            goal.x.clamp(self.min_x + radius, self.max_x - radius),
-            goal.y.clamp(self.min_z + radius, self.max_z - radius),
+            goal.x.clamp(world.min_x + radius, world.max_x - radius),
+            goal.y.clamp(world.min_z + radius, world.max_z - radius),
         );
 
         // Fast path: straight line is completely clear and goal is walkable.
@@ -1589,12 +1737,13 @@ impl OfficeLayout {
             &self.nav_grid
         } else {
             temp_grid = NavGrid::build(
-                self.min_x,
-                self.max_x,
-                self.min_z,
-                self.max_z,
+                world.min_x,
+                world.max_x,
+                world.min_z,
+                world.max_z,
                 &self.floor_zones,
                 &self.colliders,
+                &self.void_blockers,
                 radius,
             );
             &temp_grid
@@ -1667,22 +1816,23 @@ impl OfficeLayout {
         smoothed
     }
 
-    /// Resolve player XZ movement against floor zones, walls, and interior furniture colliders.
+    /// Resolve player XZ movement against floor zones, exterior voids, walls, and interior colliders.
     pub fn clamp_and_collide(&self, pos: Vec2, radius: f32) -> Vec2 {
+        let world = self.world_bounds();
         let mut p = Vec2::new(
-            pos.x.clamp(self.min_x + radius, self.max_x - radius),
-            pos.y.clamp(self.min_z + radius, self.max_z - radius),
+            pos.x.clamp(world.min_x + radius, world.max_x - radius),
+            pos.y.clamp(world.min_z + radius, world.max_z - radius),
         );
         if !self.is_in_floor_zones(p) {
             p = self.nearest_point_in_floor_zones(p);
         }
         // Three relaxation passes prevent corner tunneling at corridor junctions.
         for _ in 0..3 {
-            for c in &self.colliders {
+            for c in self.colliders.iter().chain(&self.void_blockers) {
                 p = c.resolve_circle(p, radius);
             }
-            p.x = p.x.clamp(self.min_x + radius, self.max_x - radius);
-            p.y = p.y.clamp(self.min_z + radius, self.max_z - radius);
+            p.x = p.x.clamp(world.min_x + radius, world.max_x - radius);
+            p.y = p.y.clamp(world.min_z + radius, world.max_z - radius);
         }
         if !self.is_in_floor_zones(p) {
             if let Some((ix, iz)) = self.nav_grid.nearest_walkable_cell(p) {
@@ -2605,9 +2755,21 @@ mod tests {
     fn cfo_office_is_disjoint_walkable_and_astar_reachable() {
         let layout = OfficeLayout::build();
         let cfo = layout.cfo_office;
+        let corridor = layout.cfo_corridor;
+        let main_bounds = layout.main_building_bounds();
         let stand_xz = Vec2::new(cfo.stand_pos.x, cfo.stand_pos.z);
 
-        // Disjoint from Break Room and Kanban board stand_pos.
+        // CFO Building must be physically separate from the Main Office Building (strict gap between them).
+        assert!(
+            !cfo.bounds.overlaps(&main_bounds),
+            "CFO building {:?} must be outside Main Building {:?}",
+            cfo.bounds,
+            main_bounds
+        );
+        assert!(
+            cfo.bounds.max_x < main_bounds.min_x - 3.0,
+            "expected a clear architectural separation (> 3m) between CFO building and Main Building"
+        );
         assert!(!cfo.bounds.overlaps(&layout.break_room_bounds));
         assert!(!cfo.bounds.contains_point(Vec2::new(
             layout.kanban_board.stand_pos.x,
@@ -2615,7 +2777,32 @@ mod tests {
         )));
         assert!(cfo.bounds.contains_point(stand_xz));
 
-        // Briefing stand spot inside CFO Office must be walkable and collision-free.
+        // Executive corridor must bridge Main Building and CFO Building cleanly.
+        assert!((corridor.bounds.max_x - main_bounds.min_x).abs() < 1e-4);
+        assert!((corridor.bounds.min_x - cfo.bounds.max_x).abs() < 1e-4);
+        let corridor_mid = corridor.bounds.center();
+        assert!(
+            layout.is_point_walkable(corridor_mid, DEFAULT_NAV_RADIUS),
+            "corridor midpoint {corridor_mid:?} must be walkable"
+        );
+
+        // Exterior void north & south of the corridor must NOT be walkable.
+        assert!(
+            !layout.is_point_walkable(
+                Vec2::new(corridor_mid.x, corridor.bounds.min_z - 1.5),
+                DEFAULT_NAV_RADIUS
+            ),
+            "exterior void north of corridor must not be walkable"
+        );
+        assert!(
+            !layout.is_point_walkable(
+                Vec2::new(corridor_mid.x, corridor.bounds.max_z + 1.5),
+                DEFAULT_NAV_RADIUS
+            ),
+            "exterior void south of corridor must not be walkable"
+        );
+
+        // Briefing stand spot inside CFO Building must be walkable and collision-free.
         assert!(
             layout.is_point_walkable(stand_xz, DEFAULT_NAV_RADIUS),
             "CFO stand_pos {stand_xz:?} must be walkable"
@@ -2626,7 +2813,30 @@ mod tests {
             "CFO stand_pos {stand_xz:?} collided (pushed to {resolved:?})"
         );
 
-        // Manager must be able to A* path through the executive doorway to the CFO desk.
+        // Manager must A* path from spawn_pos THROUGH the corridor into the separate CFO Building.
+        let start = Vec2::new(layout.spawn_pos.x, layout.spawn_pos.z);
+        let path = layout.find_path(start, stand_xz, DEFAULT_NAV_RADIUS);
+        assert!(!path.is_empty(), "expected A* path into CFO building");
+        let mut prev = start;
+        let mut crossed_corridor = false;
+        for &wp in &path {
+            assert!(
+                layout.has_clear_line_of_sight(prev, wp, DEFAULT_NAV_RADIUS),
+                "CFO path segment {prev:?} -> {wp:?} clipped an obstacle or exterior void"
+            );
+            for step in 0..=16 {
+                let sample = prev.lerp(wp, step as f32 / 16.0);
+                if corridor.bounds.contains_point(sample) {
+                    crossed_corridor = true;
+                }
+            }
+            prev = wp;
+        }
+        assert!(
+            crossed_corridor,
+            "path from Main Building to CFO Building must cross through cfo_corridor"
+        );
+
         let mut player = PlayerState::new(layout.spawn_pos);
         let final_pos = simulate_walk_to(&layout, &mut player, stand_xz);
         assert!(

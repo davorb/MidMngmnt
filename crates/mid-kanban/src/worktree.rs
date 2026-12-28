@@ -109,8 +109,46 @@ impl WorktreeManager {
         }
 
         let wt_str = worktree_path.to_string_lossy().to_string();
-        run_git(repo_path, &["worktree", "remove", "--force", &wt_str])?;
+        if let Err(first_err) = run_git(repo_path, &["worktree", "remove", "--force", &wt_str]) {
+            // Double `--force` handles dirty worktrees containing nested submodules/repos.
+            if run_git(
+                repo_path,
+                &["worktree", "remove", "--force", "--force", &wt_str],
+            )
+            .is_err()
+            {
+                return Err(first_err);
+            }
+        }
         let _ = run_git(repo_path, &["worktree", "prune"]);
+        Ok(true)
+    }
+
+    /// Delete a factory-owned local git branch (`factory/<slug>`), refusing to delete
+    /// non-factory branches or a branch currently checked out in `repo_path`.
+    /// Returns `Ok(true)` if the branch existed and was deleted, or `Ok(false)` if it did not exist.
+    pub fn delete_branch(repo_path: &Path, branch_name: &str) -> Result<bool, KanbanError> {
+        let branch = branch_name.trim();
+        if branch.is_empty() || !branch.starts_with("factory/") || !repo_path.exists() {
+            return Ok(false);
+        }
+
+        let branch_ref = format!("refs/heads/{branch}");
+        if !git_status_ok(repo_path, &["show-ref", "--verify", "--quiet", &branch_ref]) {
+            return Ok(false);
+        }
+
+        let current_branch = run_git(repo_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .filter(|s| !s.is_empty());
+        if current_branch.as_deref() == Some(branch) {
+            return Err(KanbanError::Worktree(format!(
+                "cannot delete branch '{branch}' because it is currently checked out in {}",
+                repo_path.display()
+            )));
+        }
+
+        run_git(repo_path, &["branch", "-D", branch])?;
         Ok(true)
     }
 

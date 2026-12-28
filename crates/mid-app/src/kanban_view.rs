@@ -402,6 +402,15 @@ pub fn insertion_indicator_y(
     Some(y)
 }
 
+/// Keyboard scroll commands routed to the hovered or active Kanban pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KanbanScrollCommand {
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
 /// Persistent UI state for the full-screen inspected Wall Kanban Board overlay.
 #[derive(Debug, Clone, Default)]
 pub struct KanbanUiState {
@@ -414,6 +423,7 @@ pub struct KanbanUiState {
     pub guardrails_error: Option<String>,
     pub gate_config_modal_open: bool,
     pub gate_config_form: GateConfigForm,
+    pub confirm_delete_card_id: Option<String>,
     pub review_surface_open: bool,
     pub review_selected_commit: Option<String>,
     pub review_selected_file: Option<String>,
@@ -426,8 +436,17 @@ pub struct KanbanUiState {
     pub reject_validation_error: Option<String>,
     pub last_status_banner: Option<String>,
     pub active_drag: Option<KanbanCardDrag>,
+    pub scroll_selected_into_view: bool,
     #[cfg(test)]
     pub last_card_rects: std::collections::HashMap<String, Rect>,
+    #[cfg(test)]
+    pub last_column_rects: std::collections::HashMap<CardStatus, Rect>,
+    #[cfg(test)]
+    pub last_column_scroll_offsets: std::collections::HashMap<CardStatus, f32>,
+    #[cfg(test)]
+    pub last_column_viewport_rects: std::collections::HashMap<CardStatus, Rect>,
+    #[cfg(test)]
+    pub last_delete_btn_rects: std::collections::HashMap<String, Rect>,
 }
 
 /// Find a live `AgentSession` in `sessions` matching a card's `herdr_session_id`.
@@ -472,13 +491,24 @@ pub fn draw_fullscreen_kanban_workspace(
     let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(viewport_w, viewport_h));
     let now_epoch = now_epoch_secs();
     #[cfg(test)]
-    ui_state.last_card_rects.clear();
+    {
+        ui_state.last_card_rects.clear();
+        ui_state.last_column_rects.clear();
+        ui_state.last_column_scroll_offsets.clear();
+        ui_state.last_column_viewport_rects.clear();
+        ui_state.last_delete_btn_rects.clear();
+    }
 
     egui::Area::new(egui::Id::unique("fullscreen_kanban_workspace"))
         .fade_in(false)
         .fixed_pos(Pos2::ZERO)
+        .default_size(screen_rect.size())
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
+            // Ensure the Area reports its full viewport bounds to egui's layer hit-testing so
+            // `ScrollArea` wheel scrolling and hover detection work across every column and pane.
+            ui.set_min_size(screen_rect.size());
+            ui.set_max_size(screen_rect.size());
             ui.painter()
                 .rect_filled(screen_rect, CornerRadius::ZERO, CHROME_BG);
 
@@ -545,9 +575,21 @@ pub fn draw_fullscreen_kanban_workspace(
                 return;
             };
 
+            // Clear pending delete confirmation if the card vanished or moved to a non-deletable status.
+            if let Some(del_id) = ui_state.confirm_delete_card_id.as_deref()
+                && !snap.cards.iter().any(|c| {
+                    c.id == del_id
+                        && matches!(c.status, CardStatus::Todo | CardStatus::InProgress)
+                })
+            {
+                ui_state.confirm_delete_card_id = None;
+            }
+
             // Validate any active drag against the current board snapshot and Escape/modal state.
             if ui_state.create_modal_open
+                || ui_state.guardrails_modal_open
                 || ui_state.gate_config_modal_open
+                || ui_state.confirm_delete_card_id.is_some()
                 || ui_state.review_surface_open
                 || ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
@@ -613,10 +655,138 @@ pub fn draw_fullscreen_kanban_workspace(
             // Render 4 equal columns: TODO | IN_PROGRESS | IN_REVIEW | DONE
             let col_gap = 8.0;
             let col_w = ((columns_rect.width() - col_gap * 3.0) / 4.0).max(110.0);
-            for (idx, status) in CardStatus::ALL.iter().enumerate() {
+            let col_rects: [(CardStatus, Rect); 4] = std::array::from_fn(|idx| {
+                let status = CardStatus::ALL[idx];
                 let cx0 = columns_rect.left() + (idx as f32) * (col_w + col_gap);
-                let col_rect =
-                    Rect::from_min_size(Pos2::new(cx0, columns_rect.top()), Vec2::new(col_w, columns_rect.height()));
+                let col_rect = Rect::from_min_size(
+                    Pos2::new(cx0, columns_rect.top()),
+                    Vec2::new(col_w, columns_rect.height()),
+                );
+                (status, col_rect)
+            });
+
+            // Keyboard vertical scrolling & card navigation (disabled while modals/inputs are active).
+            let mut col_scroll_target: Option<(CardStatus, KanbanScrollCommand)> = None;
+            let mut insp_scroll_cmd: Option<KanbanScrollCommand> = None;
+            let board_kb_active = !ui_state.create_modal_open
+                && !ui_state.guardrails_modal_open
+                && !ui_state.gate_config_modal_open
+                && ui_state.confirm_delete_card_id.is_none()
+                && !ui_state.wip_edit_active
+                && !ui_state.review_surface_open
+                && ui_state.active_drag.is_none()
+                && !ctx.egui_wants_keyboard_input();
+
+            if board_kb_active {
+                let (no_mods, up, down, page_up, page_down, home, end, pointer_pos) =
+                    ctx.input(|i| {
+                        let no_mods = !i.modifiers.ctrl
+                            && !i.modifiers.alt
+                            && !i.modifiers.command;
+                        (
+                            no_mods,
+                            i.key_pressed(egui::Key::ArrowUp),
+                            i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::PageUp),
+                            i.key_pressed(egui::Key::PageDown),
+                            i.key_pressed(egui::Key::Home),
+                            i.key_pressed(egui::Key::End),
+                            i.pointer.latest_pos(),
+                        )
+                    });
+
+                if no_mods {
+                    if up || down {
+                        let active_status = ui_state
+                            .selected_card_id
+                            .as_deref()
+                            .and_then(|id| snap.cards.iter().find(|c| c.id == id))
+                            .map(|c| c.status)
+                            .or_else(|| {
+                                pointer_pos.and_then(|p| {
+                                    col_rects
+                                        .iter()
+                                        .find(|(_, r)| r.contains(p))
+                                        .map(|(st, _)| *st)
+                                })
+                            });
+                        if let Some(st) = active_status {
+                            let col_ids: Vec<&str> = snap
+                                .cards
+                                .iter()
+                                .filter(|c| c.status == st)
+                                .map(|c| c.id.as_str())
+                                .collect();
+                            if !col_ids.is_empty() {
+                                let cur = ui_state
+                                    .selected_card_id
+                                    .as_deref()
+                                    .and_then(|id| col_ids.iter().position(|&cid| cid == id))
+                                    .unwrap_or(0);
+                                let next = if down {
+                                    (cur + 1).min(col_ids.len() - 1)
+                                } else {
+                                    cur.saturating_sub(1)
+                                };
+                                let next_id = col_ids[next].to_string();
+                                if ui_state.selected_card_id.as_deref() != Some(next_id.as_str()) {
+                                    ui_state.selected_card_id = Some(next_id.clone());
+                                    ui_state.reject_validation_error = None;
+                                    ui_state.review_selected_commit = None;
+                                    ui_state.review_selected_file = None;
+                                    actions.push(HudAction::KanbanSelectCard(next_id));
+                                }
+                                ui_state.scroll_selected_into_view = true;
+                            }
+                        }
+                    }
+
+                    let kb_scroll_cmd = if page_down {
+                        Some(KanbanScrollCommand::PageDown)
+                    } else if page_up {
+                        Some(KanbanScrollCommand::PageUp)
+                    } else if end {
+                        Some(KanbanScrollCommand::End)
+                    } else if home {
+                        Some(KanbanScrollCommand::Home)
+                    } else {
+                        None
+                    };
+
+                    if let Some(cmd) = kb_scroll_cmd {
+                        if pointer_pos.is_some_and(|p| inspector_rect.contains(p)) {
+                            insp_scroll_cmd = Some(cmd);
+                        } else {
+                            let hovered_col = pointer_pos.and_then(|p| {
+                                col_rects
+                                    .iter()
+                                    .find(|(_, r)| r.contains(p))
+                                    .map(|(st, _)| *st)
+                            });
+                            let target_col = hovered_col
+                                .or_else(|| {
+                                    ui_state
+                                        .selected_card_id
+                                        .as_deref()
+                                        .and_then(|id| snap.cards.iter().find(|c| c.id == id))
+                                        .map(|c| c.status)
+                                })
+                                .or_else(|| {
+                                    CardStatus::ALL
+                                        .into_iter()
+                                        .find(|st| snap.cards.iter().any(|c| c.status == *st))
+                                })
+                                .unwrap_or(CardStatus::Todo);
+                            col_scroll_target = Some((target_col, cmd));
+                        }
+                    }
+                }
+            }
+
+            for (status, col_rect) in col_rects {
+                let scroll_cmd = col_scroll_target
+                    .filter(|(st, _)| *st == status)
+                    .map(|(_, cmd)| cmd);
                 let mut col_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(col_rect)
@@ -626,10 +796,11 @@ pub fn draw_fullscreen_kanban_workspace(
                 draw_kanban_column(
                     &mut col_ui,
                     col_rect,
-                    *status,
+                    status,
                     &snap.cards,
                     &snap.guardrails,
                     now_epoch,
+                    scroll_cmd,
                     ui_state,
                     actions,
                 );
@@ -671,6 +842,7 @@ pub fn draw_fullscreen_kanban_workspace(
                 sessions,
                 &snap.guardrails,
                 now_epoch,
+                insp_scroll_cmd,
                 ui_state,
                 actions,
             );
@@ -703,6 +875,15 @@ pub fn draw_fullscreen_kanban_workspace(
     }
     if ui_state.gate_config_modal_open {
         draw_gate_config_modal(ctx, ui_state, actions);
+    }
+    if let Some(del_id) = ui_state.confirm_delete_card_id.clone()
+        && let Some(snap) = snapshot
+        && let Some(card) = snap
+            .cards
+            .iter()
+            .find(|c| c.id == del_id && c.status == CardStatus::Todo)
+    {
+        draw_delete_card_modal(ctx, card, ui_state, actions);
     }
 }
 
@@ -873,6 +1054,16 @@ fn draw_kanban_header(
         });
 }
 
+fn configure_solid_kanban_scrollbar(ui: &mut egui::Ui) {
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 7.0;
+    scroll.bar_inner_margin = 4.0;
+    scroll.bar_outer_margin = 1.0;
+    scroll.handle_min_length = 24.0;
+    scroll.foreground_color = false;
+    ui.spacing_mut().scroll = scroll;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_kanban_column(
     ui: &mut egui::Ui,
@@ -881,11 +1072,15 @@ fn draw_kanban_column(
     all_cards: &[Card],
     board_guardrails: &GuardrailPolicy,
     now_epoch: i64,
+    scroll_cmd: Option<KanbanScrollCommand>,
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
 ) {
     let accent = status_accent(status);
     let col_cards: Vec<&Card> = all_cards.iter().filter(|c| c.status == status).collect();
+    let _ = rect;
+    #[cfg(test)]
+    ui_state.last_column_rects.insert(status, rect);
 
     Frame::new()
         .fill(COLUMN_BG)
@@ -893,7 +1088,8 @@ fn draw_kanban_column(
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(rect.width() - 16.0, rect.height() - 16.0));
+            let avail = ui.available_size();
+            ui.set_min_size(avail);
 
             // Top accent bar & column title + count
             let (bar_r, _) =
@@ -910,10 +1106,12 @@ fn draw_kanban_column(
                 );
                 if status == CardStatus::Todo {
                     col_title.on_hover_text(
-                        "Drag cards up/down to set priority (top card is dispatched first)",
+                        "Drag cards up/down to set priority (top card is dispatched first); scroll to view all cards",
                     );
                 } else if col_cards.len() >= 2 {
-                    col_title.on_hover_text("Drag cards up/down to reorder this column");
+                    col_title.on_hover_text(
+                        "Drag cards up/down to reorder; scroll to view all cards",
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     badge_pill(ui, &col_cards.len().to_string(), accent);
@@ -934,14 +1132,27 @@ fn draw_kanban_column(
             ui.add_space(4.0);
 
             let can_reorder = col_cards.len() >= 2;
-            ScrollArea::vertical()
-                .id_salt(("kanban_col_scroll", status.as_str()))
-                .auto_shrink([false, false])
-                .scroll_source(egui::scroll_area::ScrollSource {
-                    drag: egui::scroll_area::DragScroll::Never,
-                    ..egui::scroll_area::ScrollSource::default()
-                })
-                .show(ui, |ui| {
+            let scroll_max_h = ui.available_height().max(40.0);
+            ui.scope(|ui| {
+                configure_solid_kanban_scrollbar(ui);
+                let visuals = ui.visuals_mut();
+                visuals.extreme_bg_color = Color32::from_rgb(10, 14, 19);
+                visuals.widgets.inactive.bg_fill = BORDER_SLATE;
+                visuals.widgets.hovered.bg_fill = TEXT_SECONDARY;
+                visuals.widgets.active.bg_fill = accent;
+
+                let scroll_out = ScrollArea::vertical()
+                    .id_salt(("kanban_col_scroll", status.as_str()))
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        drag: egui::scroll_area::DragScroll::Never,
+                        ..egui::scroll_area::ScrollSource::default()
+                    })
+                    .show(ui, |ui| {
                     if col_cards.is_empty() {
                         ui.add_space(12.0);
                         ui.label(
@@ -991,6 +1202,7 @@ fn draw_kanban_column(
                             1.0
                         };
 
+                        let mut delete_btn_rect: Option<Rect> = None;
                         let frame_resp = Frame::new()
                             .fill(fill_col)
                             .stroke(Stroke::new(stroke_w, stroke_col))
@@ -1040,6 +1252,17 @@ fn draw_kanban_column(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            if matches!(
+                                                status,
+                                                CardStatus::Todo | CardStatus::InProgress
+                                            ) && !is_being_dragged
+                                            {
+                                                let (del_r, _) = ui.allocate_exact_size(
+                                                    Vec2::new(16.0, 15.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                delete_btn_rect = Some(del_r);
+                                            }
                                             if card.is_blocked {
                                                 let blk_tag = match card.blocked_kind.as_deref() {
                                                     Some(k) if !k.is_empty() && k != "blocked" => {
@@ -1130,17 +1353,16 @@ fn draw_kanban_column(
                                         }
                                         _ => {}
                                     }
-                                    if card.status == CardStatus::InProgress
-                                        && let Some(rem) = card.lease_remaining_secs(now_epoch)
-                                    {
-                                        let (l_txt, l_col) = if rem <= 0 {
-                                            ("LEASE EXPIRED".to_string(), COL_RED)
-                                        } else if rem < 20 {
-                                            (format!("LEASE {rem}s"), COL_PROG)
-                                        } else {
-                                            (format!("LEASE {rem}s"), COL_PHOSPHOR)
-                                        };
-                                        mini_tag(ui, &l_txt, l_col);
+                                    if card.status == CardStatus::InProgress {
+                                        if card.herdr_session_id.is_some() {
+                                            if !card.is_blocked {
+                                                mini_tag(ui, "LIVE", COL_PHOSPHOR);
+                                            }
+                                        } else if let Some(rem) = card.lease_remaining_secs(now_epoch)
+                                            && rem <= 0
+                                        {
+                                            mini_tag(ui, "STALE", COL_RED);
+                                        }
                                     }
                                     let eff = board_guardrails.resolve_for_overrides(&card.guardrails);
                                     if card.status == CardStatus::InProgress {
@@ -1210,6 +1432,10 @@ fn draw_kanban_column(
                         card_rects.push(card_rect);
                         #[cfg(test)]
                         ui_state.last_card_rects.insert(card.id.clone(), card_rect);
+                        if is_selected && ui_state.scroll_selected_into_view {
+                            ui.scroll_to_rect(card_rect.expand(4.0), None);
+                            ui_state.scroll_selected_into_view = false;
+                        }
 
                         let drag_id = ui.make_persistent_id(("kanban_card_dnd", &card.id));
                         let sense = if can_reorder {
@@ -1227,7 +1453,65 @@ fn draw_kanban_column(
                             },
                         );
 
+                        // Interactive quick-delete [×] button on TODO and IN_PROGRESS cards
+                        // (registered after `card_rect` so clicks hit the button without triggering card drag).
+                        let mut delete_btn_interacted = false;
+                        if let Some(del_rect) = delete_btn_rect {
+                            #[cfg(test)]
+                            ui_state
+                                .last_delete_btn_rects
+                                .insert(card.id.clone(), del_rect);
+
+                            let hover_tip = if status == CardStatus::InProgress {
+                                "Stop agent & delete card"
+                            } else {
+                                "Delete card from TODO"
+                            };
+                            let hovered = if ui_state.active_drag.is_none() {
+                                let del_id =
+                                    ui.make_persistent_id(("kanban_card_delete_btn", &card.id));
+                                let del_resp = ui
+                                    .interact(del_rect, del_id, egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(hover_tip);
+                                delete_btn_interacted = del_resp.hovered()
+                                    || del_resp.is_pointer_button_down_on()
+                                    || del_resp.clicked();
+                                if del_resp.clicked() {
+                                    ui_state.selected_card_id = Some(card.id.clone());
+                                    ui_state.confirm_delete_card_id = Some(card.id.clone());
+                                    ui_state.reject_validation_error = None;
+                                    actions.push(HudAction::KanbanSelectCard(card.id.clone()));
+                                }
+                                del_resp.hovered()
+                            } else {
+                                false
+                            };
+
+                            let (btn_bg, btn_border, btn_fg) = if hovered {
+                                (Color32::from_rgb(76, 22, 24), COL_RED, COL_RED_SOFT)
+                            } else {
+                                (Color32::from_rgb(24, 30, 38), BORDER_SUBTLE, TEXT_MUTED)
+                            };
+                            let painter = ui.painter();
+                            painter.rect_filled(del_rect, CornerRadius::same(2), btn_bg);
+                            painter.rect_stroke(
+                                del_rect,
+                                CornerRadius::same(2),
+                                Stroke::new(0.8, btn_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.text(
+                                del_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "×",
+                                FontId::monospace(10.5),
+                                btn_fg,
+                            );
+                        }
+
                         if can_reorder
+                            && !delete_btn_interacted
                             && ui_state.active_drag.is_none()
                             && resp.dragged_by(egui::PointerButton::Primary)
                         {
@@ -1257,13 +1541,19 @@ fn draw_kanban_column(
                             }
                         }
 
-                        if resp.double_clicked() && ui_state.active_drag.is_none() {
+                        if !delete_btn_interacted
+                            && resp.double_clicked()
+                            && ui_state.active_drag.is_none()
+                        {
                             ui_state.selected_card_id = Some(card.id.clone());
                             ui_state.reject_validation_error = None;
                             ui_state.review_selected_commit = None;
                             ui_state.review_selected_file = None;
                             actions.push(HudAction::KanbanOpenReviewSurface(card.id.clone()));
-                        } else if resp.clicked() && ui_state.active_drag.is_none() {
+                        } else if !delete_btn_interacted
+                            && resp.clicked()
+                            && ui_state.active_drag.is_none()
+                        {
                             ui_state.selected_card_id = Some(card.id.clone());
                             ui_state.reject_validation_error = None;
                             ui_state.review_selected_commit = None;
@@ -1334,7 +1624,41 @@ fn draw_kanban_column(
                             painter.circle_filled(Pos2::new(x1, line_y), 3.5, accent);
                         }
                     }
+
+                    if let Some(cmd) = scroll_cmd {
+                        let page_step = (scroll_viewport.height() * 0.85).max(80.0);
+                        match cmd {
+                            KanbanScrollCommand::PageUp => {
+                                ui.scroll_with_delta(Vec2::new(0.0, page_step));
+                            }
+                            KanbanScrollCommand::PageDown => {
+                                ui.scroll_with_delta(Vec2::new(0.0, -page_step));
+                            }
+                            KanbanScrollCommand::Home => {
+                                if let Some(first) = card_rects.first() {
+                                    ui.scroll_to_rect(first.expand(4.0), Some(egui::Align::TOP));
+                                }
+                            }
+                            KanbanScrollCommand::End => {
+                                if let Some(last) = card_rects.last() {
+                                    ui.scroll_to_rect(last.expand(4.0), Some(egui::Align::BOTTOM));
+                                }
+                            }
+                        }
+                    }
                 });
+
+                #[cfg(test)]
+                {
+                    ui_state
+                        .last_column_scroll_offsets
+                        .insert(status, scroll_out.state.clamped_offset().y);
+                    ui_state
+                        .last_column_viewport_rects
+                        .insert(status, scroll_out.inner_rect);
+                }
+                let _ = scroll_out;
+            });
         });
 }
 
@@ -1408,7 +1732,7 @@ fn draw_drag_ghost(ctx: &Context, snap: &BoardSnapshot, drag: &KanbanCardDrag) {
 #[allow(clippy::too_many_arguments)]
 fn draw_card_inspector(
     ui: &mut egui::Ui,
-    rect: Rect,
+    _rect: Rect,
     card: Option<&Card>,
     column_order: Option<(usize, usize)>,
     card_events: &[CardEvent],
@@ -1418,6 +1742,7 @@ fn draw_card_inspector(
     sessions: &[AgentSession],
     board_guardrails: &GuardrailPolicy,
     now_epoch: i64,
+    scroll_cmd: Option<KanbanScrollCommand>,
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
 ) {
@@ -1427,7 +1752,8 @@ fn draw_card_inspector(
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(rect.width() - 20.0, rect.height() - 20.0));
+            let avail = ui.available_size();
+            ui.set_min_size(avail);
 
             let Some(card) = card else {
                 ui.label(
@@ -1449,11 +1775,57 @@ fn draw_card_inspector(
             };
 
             let accent = status_accent(card.status);
+            ui.scope(|ui| {
+                configure_solid_kanban_scrollbar(ui);
+                let orig_extreme = ui.visuals().extreme_bg_color;
+                let orig_inactive = ui.visuals().widgets.inactive.bg_fill;
+                let orig_hovered = ui.visuals().widgets.hovered.bg_fill;
+                let orig_active = ui.visuals().widgets.active.bg_fill;
+                {
+                    let visuals = ui.visuals_mut();
+                    visuals.extreme_bg_color = Color32::from_rgb(10, 14, 19);
+                    visuals.widgets.inactive.bg_fill = BORDER_SLATE;
+                    visuals.widgets.hovered.bg_fill = TEXT_SECONDARY;
+                    visuals.widgets.active.bg_fill = accent;
+                }
 
-            ScrollArea::vertical()
-                .id_salt("kanban_inspector_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("kanban_inspector_scroll")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(ui, |ui| {
+                        {
+                            let visuals = ui.visuals_mut();
+                            visuals.extreme_bg_color = orig_extreme;
+                            visuals.widgets.inactive.bg_fill = orig_inactive;
+                            visuals.widgets.hovered.bg_fill = orig_hovered;
+                            visuals.widgets.active.bg_fill = orig_active;
+                        }
+                        if let Some(cmd) = scroll_cmd {
+                            let page_step = (ui.clip_rect().height() * 0.85).max(80.0);
+                            match cmd {
+                                KanbanScrollCommand::PageUp => {
+                                    ui.scroll_with_delta(Vec2::new(0.0, page_step));
+                                }
+                                KanbanScrollCommand::PageDown => {
+                                    ui.scroll_with_delta(Vec2::new(0.0, -page_step));
+                                }
+                                KanbanScrollCommand::Home => {
+                                    ui.scroll_with_delta_animation(
+                                        Vec2::new(0.0, 100_000.0),
+                                        egui::style::ScrollAnimation::none(),
+                                    );
+                                }
+                                KanbanScrollCommand::End => {
+                                    ui.scroll_with_delta_animation(
+                                        Vec2::new(0.0, -100_000.0),
+                                        egui::style::ScrollAnimation::none(),
+                                    );
+                                }
+                            }
+                        }
                     // Header: Title + Status Badge + Blocked / Attention Banners
                     ui.horizontal(|ui| {
                         badge_pill(ui, card.status.display_label(), accent);
@@ -1637,17 +2009,19 @@ fn draw_card_inspector(
                         card.harness_session_id.as_deref().unwrap_or("—"),
                     );
                     if let Some(owner) = &card.lease_owner {
-                        let rem = card
-                            .lease_remaining_secs(now_epoch)
-                            .map(|s| {
-                                if s <= 0 {
-                                    "EXPIRED".to_string()
-                                } else {
-                                    format!("{s}s left")
-                                }
+                        let sess_state = match_live_terminal_session(card, sessions)
+                            .and_then(|sid| sessions.iter().find(|s| s.id == sid))
+                            .map(|s| match s.state {
+                                mid_core::AgentState::Working => "working",
+                                mid_core::AgentState::Blocked => "blocked",
+                                mid_core::AgentState::Idle => "idle",
                             })
-                            .unwrap_or_else(|| "—".to_string());
-                        kv_row(ui, "LEASE", &format!("{owner} ({rem})"));
+                            .unwrap_or(if card.herdr_session_id.is_some() {
+                                "session tracked"
+                            } else {
+                                "no session"
+                            });
+                        kv_row(ui, "OWNER / LIVENESS", &format!("{owner} ({sess_state})"));
                     }
                     kv_row(
                         ui,
@@ -1790,7 +2164,7 @@ fn draw_card_inspector(
                         ui.add_space(5.0);
                     }
 
-                    // Attach Live Terminal button when `herdr_session_id` matches a live session.
+                    // Attach Live Terminal & manual Ask Status buttons when a live session matches.
                     if let Some(live_sid) = match_live_terminal_session(card, sessions) {
                         let attach_lbl = if card.is_blocked {
                             format!("[ATTACH LIVE TERMINAL TO UNBLOCK: {live_sid}]")
@@ -1804,6 +2178,14 @@ fn draw_card_inspector(
                         };
                         if action_btn(ui, &attach_lbl, attach_col) {
                             actions.push(HudAction::KanbanAttachTerminal(live_sid.to_string()));
+                        }
+                        if card.status == CardStatus::InProgress
+                            && !card.review_stage.is_auto_review_active()
+                        {
+                            ui.add_space(4.0);
+                            if action_btn(ui, "[ASK STATUS]", COL_PROG) {
+                                actions.push(HudAction::KanbanAskStatus(card.id.clone()));
+                            }
                         }
                         ui.add_space(4.0);
                     }
@@ -1841,6 +2223,19 @@ fn draw_card_inspector(
                     if card.needs_human_attention {
                         if action_btn(ui, "[CLEAR ATTENTION & REQUEUE -> TODO]", COL_PROG) {
                             actions.push(HudAction::KanbanClearAttention(card.id.clone()));
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    // Permanent Delete (TODO and IN_PROGRESS cards; opens confirmation modal).
+                    if matches!(card.status, CardStatus::Todo | CardStatus::InProgress) {
+                        let del_label = if card.status == CardStatus::InProgress {
+                            "[STOP & DELETE CARD]"
+                        } else {
+                            "[DELETE CARD]"
+                        };
+                        if action_btn(ui, del_label, COL_RED) {
+                            ui_state.confirm_delete_card_id = Some(card.id.clone());
                         }
                         ui.add_space(4.0);
                     }
@@ -1957,19 +2352,23 @@ fn draw_card_inspector(
                         ui.add_space(6.0);
                     }
 
-                    // Append-only `card_events` Audit Timeline
+                    // Append-only `card_events` Audit Timeline (filter out legacy `heartbeat` spam rows)
+                    let visible_events: Vec<&CardEvent> = card_events
+                        .iter()
+                        .filter(|ev| ev.event_type != "heartbeat")
+                        .collect();
                     ui.separator();
                     ui.add_space(6.0);
-                    section_label(ui, &format!("AUDIT LOG ({} EVENTS)", card_events.len()));
+                    section_label(ui, &format!("AUDIT LOG ({} EVENTS)", visible_events.len()));
 
-                    if card_events.is_empty() {
+                    if visible_events.is_empty() {
                         ui.label(
                             RichText::new("No recorded events.")
                                 .font(FontId::monospace(10.0))
                                 .color(TEXT_MUTED),
                         );
                     } else {
-                        for ev in card_events.iter().rev() {
+                        for ev in visible_events.into_iter().rev() {
                             let ev_col = match ev.event_type.as_str() {
                                 "approved"
                                 | "branch_merged"
@@ -2000,7 +2399,8 @@ fn draw_card_inspector(
                                 | "card_claimed"
                                 | "dispatched"
                                 | "session_resumed"
-                                | "resume_fallback" => COL_PROG,
+                                | "resume_fallback"
+                                | "status_check_sent" => COL_PROG,
                                 _ => COL_TODO,
                             };
                             Frame::new()
@@ -2048,6 +2448,7 @@ fn draw_card_inspector(
                         }
                     }
                 });
+            });
         });
 }
 
@@ -2261,6 +2662,172 @@ fn draw_create_card_modal(
                         }
                         if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
                             ui_state.create_modal_open = false;
+                        }
+                    });
+                });
+        });
+}
+
+fn draw_delete_card_modal(
+    ctx: &Context,
+    card: &Card,
+    ui_state: &mut KanbanUiState,
+    actions: &mut Vec<HudAction>,
+) {
+    let is_in_progress = card.status == CardStatus::InProgress;
+    let heading = if is_in_progress {
+        "DELETE IN-PROGRESS CARD"
+    } else {
+        "DELETE TODO CARD"
+    };
+    let status_col = if is_in_progress { COL_PROG } else { COL_TODO };
+    let confirm_label = if is_in_progress {
+        "[STOP AGENT & DELETE]"
+    } else {
+        "[DELETE CARD]"
+    };
+
+    egui::Area::new(egui::Id::unique("kanban_delete_card_modal"))
+        .fade_in(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(MODAL_BG)
+                .stroke(Stroke::new(1.6, COL_RED))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(450.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(heading)
+                                .font(FontId::monospace(13.5))
+                                .strong()
+                                .color(COL_RED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(
+                                    RichText::new("[×]")
+                                        .font(FontId::monospace(11.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .clicked()
+                            {
+                                ui_state.confirm_delete_card_id = None;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        badge_pill(ui, card.status.display_label(), status_col);
+                        ui.label(
+                            RichText::new(&card.id)
+                                .font(FontId::monospace(10.5))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&card.title)
+                            .font(FontId::proportional(14.0))
+                            .strong()
+                            .color(TEXT_BRIGHT),
+                    );
+                    ui.add_space(8.0);
+                    if is_in_progress {
+                        ui.label(
+                            RichText::new(
+                                "This permanently deletes the in-progress card and its event log, stops any running agent session(s), and removes its git worktree, branch, and prompt/log files. Any uncommitted or unmerged changes in the worktree will be lost. This action cannot be undone.",
+                            )
+                            .font(FontId::monospace(10.5))
+                            .color(COL_RED_SOFT),
+                        );
+                        let mut active_sessions = Vec::new();
+                        if let Some(sid) = card
+                            .herdr_session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            active_sessions.push(format!("agent:{sid}"));
+                        }
+                        if let Some(rsid) = card
+                            .reviewer_session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            active_sessions.push(format!("qa:{rsid}"));
+                        }
+                        if !active_sessions.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Sessions to stop: {}",
+                                    active_sessions.join(", ")
+                                ))
+                                .font(FontId::monospace(10.0))
+                                .color(COL_PROG),
+                            );
+                        }
+                        if let Some(wt) = card
+                            .worktree_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("Worktree to remove: {wt}"))
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                        if let Some(br) = card
+                            .branch_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("Branch to delete: {br}"))
+                                    .font(FontId::monospace(10.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "This permanently removes the card and its event log from TODO. This action cannot be undone.",
+                            )
+                            .font(FontId::monospace(10.5))
+                            .color(COL_RED_SOFT),
+                        );
+                        if card.worktree_path.is_some() || card.branch_name.is_some() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Any leftover git worktree directory, factory branch, and prompt/log files attached to this card will also be cleaned up.",
+                                )
+                                .font(FontId::monospace(10.0))
+                                .color(TEXT_SECONDARY),
+                            );
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if action_btn(ui, confirm_label, COL_RED) {
+                            actions.push(HudAction::KanbanDeleteCard(card.id.clone()));
+                            ui_state.confirm_delete_card_id = None;
+                        }
+                        if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
+                            ui_state.confirm_delete_card_id = None;
                         }
                     });
                 });
@@ -2707,10 +3274,15 @@ fn draw_full_review_surface(
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::same(8))
         .show(&mut left_ui, |ui| {
-            ui.set_min_size(Vec2::new(left_rect.width() - 16.0, left_rect.height() - 16.0));
+            let avail = ui.available_size();
+            ui.set_min_size(avail);
+            configure_solid_kanban_scrollbar(ui);
             ScrollArea::vertical()
                 .id_salt("review_surface_left_scroll")
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                )
                 .show(ui, |ui| {
                     // Agent Submission Summary
                     section_label(ui, "SUBMISSION SUMMARY");
@@ -3291,9 +3863,11 @@ fn draw_diff_viewer_pane(
         return;
     }
 
+    configure_solid_kanban_scrollbar(ui);
     ScrollArea::both()
         .id_salt("review_surface_diff_scroll")
         .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             for file_diff in visible_diffs {
                 draw_diff_file_block(ui, file_diff);

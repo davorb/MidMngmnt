@@ -950,6 +950,7 @@ impl MidMngmntCore {
         self.kanban_ui.create_modal_open = false;
         self.kanban_ui.guardrails_modal_open = false;
         self.kanban_ui.gate_config_modal_open = false;
+        self.kanban_ui.confirm_delete_card_id = None;
         self.kanban_ui.review_surface_open = false;
         self.kanban_ui.wip_edit_active = false;
         self.kanban_ui.wip_edit_just_opened = false;
@@ -1798,6 +1799,9 @@ impl MidMngmntCore {
                 } => {
                     self.kanban_reorder_card(&card_id, target_index);
                 }
+                HudAction::KanbanDeleteCard(card_id) => {
+                    self.kanban_delete_card(&card_id);
+                }
                 HudAction::KanbanClaimCard(card_id) => {
                     self.kanban_claim_card(&card_id);
                 }
@@ -1815,6 +1819,9 @@ impl MidMngmntCore {
                 }
                 HudAction::KanbanUnblockCard(card_id) => {
                     self.kanban_unblock_card(&card_id);
+                }
+                HudAction::KanbanAskStatus(card_id) => {
+                    self.kanban_ask_status(&card_id);
                 }
                 HudAction::KanbanCleanupWorktree(card_id) => {
                     self.kanban_cleanup_worktree(&card_id);
@@ -1987,6 +1994,78 @@ impl MidMngmntCore {
             }
             Err(e) => {
                 self.kanban_status_feedback(format!("Reorder failed: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_delete_card(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        self.kanban_ui.confirm_delete_card_id = None;
+        match disp.delete_card(card_id, &actor) {
+            Ok(outcome) => {
+                for sid in &outcome.closed_session_ids {
+                    self.clear_closed_session_selection(sid);
+                }
+                if let Some(sid) = outcome.card.herdr_session_id.as_deref() {
+                    self.clear_closed_session_selection(sid);
+                }
+                if let Some(rsid) = outcome.card.reviewer_session_id.as_deref() {
+                    self.clear_closed_session_selection(rsid);
+                }
+                if self.kanban_ui.selected_card_id.as_deref() == Some(card_id) {
+                    self.kanban_ui.selected_card_id = None;
+                    self.kanban_selected_events.clear();
+                    self.kanban_review_preview = None;
+                    self.kanban_ui.review_surface_open = false;
+                    self.kanban_ui.review_selected_commit = None;
+                    self.kanban_ui.review_selected_file = None;
+                    self.kanban_ui.review_expanded_verify_step = None;
+                }
+                self.refresh_kanban_now();
+                let mut details = Vec::new();
+                if !outcome.closed_session_ids.is_empty() {
+                    details.push(format!(
+                        "stopped session {}",
+                        outcome.closed_session_ids.join(", ")
+                    ));
+                }
+                if outcome.worktree_removed {
+                    details.push("removed worktree".to_string());
+                }
+                if outcome.branch_deleted {
+                    details.push("deleted branch".to_string());
+                }
+                if !outcome.session_close_errors.is_empty() {
+                    details.push(format!(
+                        "session stop warning: {}",
+                        outcome.session_close_errors.join("; ")
+                    ));
+                }
+                if let Some(err) = &outcome.worktree_cleanup_error {
+                    details.push(format!("worktree cleanup warning: {err}"));
+                }
+                if let Some(err) = &outcome.branch_delete_error {
+                    details.push(format!("branch delete warning: {err}"));
+                }
+                let banner = if details.is_empty() {
+                    format!("DELETED CARD {} \"{}\"", outcome.card.id, outcome.card.title)
+                } else {
+                    format!(
+                        "DELETED CARD {} \"{}\" — {}",
+                        outcome.card.id,
+                        outcome.card.title,
+                        details.join(", ")
+                    )
+                };
+                self.kanban_status_feedback(banner, outcome.has_warnings());
+            }
+            Err(e) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("Delete failed: {e}"), true);
             }
         }
     }
@@ -2276,10 +2355,34 @@ impl MidMngmntCore {
             Ok(card) => {
                 self.kanban_auto_blocked_cards.remove(card_id);
                 self.kanban_idle_timers.remove(card_id);
+                if let Some(disp) = &self.kanban_dispatcher {
+                    disp.reset_status_check(card_id);
+                }
                 self.refresh_kanban_now();
                 self.kanban_status_feedback(format!("UNBLOCKED {}", card.id), false);
             }
             Err(e) => self.kanban_status_feedback(format!("Unblock failed: {e}"), true),
+        }
+    }
+
+    fn kanban_ask_status(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match disp.ask_status(card_id, &actor) {
+            Ok(true) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("SENT STATUS CHECK -> {card_id}"), false);
+            }
+            Ok(false) => {
+                self.kanban_status_feedback(
+                    format!("No live interactive session for {card_id}"),
+                    true,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Ask status failed: {e}"), true),
         }
     }
 
@@ -2339,31 +2442,38 @@ impl MidMngmntCore {
                     }
                 }
                 AgentState::Idle => {
-                    let raw_idle = sess
-                        .raw_status
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase());
-                    let post_turn_idle = sess.turn >= 1
-                        && matches!(raw_idle.as_deref(), Some("idle" | "done"));
-                    if post_turn_idle {
-                        let elapsed = self
-                            .kanban_idle_timers
-                            .entry(card.id.clone())
-                            .or_insert(0.0);
-                        *elapsed += dt;
-                        if *elapsed >= idle_grace_secs && !card.is_blocked {
-                            let reason = format!(
-                                "Waiting for user input (agent idle after turn {})",
-                                sess.turn
-                            );
-                            to_block.push((
-                                card.id.clone(),
-                                reason,
-                                Some("waiting_input".to_string()),
-                            ));
-                        }
-                    } else {
+                    // When a dispatcher is active, let `reconcile_active_sessions` own post-turn
+                    // Idle handling so it can perform the one-shot "ask status" check before
+                    // marking the card blocked (without racing with frame-level sync).
+                    if self.kanban_dispatcher.is_some() {
                         self.kanban_idle_timers.remove(&card.id);
+                    } else {
+                        let raw_idle = sess
+                            .raw_status
+                            .as_deref()
+                            .map(|s| s.trim().to_ascii_lowercase());
+                        let post_turn_idle = sess.turn >= 1
+                            && matches!(raw_idle.as_deref(), Some("idle" | "done"));
+                        if post_turn_idle {
+                            let elapsed = self
+                                .kanban_idle_timers
+                                .entry(card.id.clone())
+                                .or_insert(0.0);
+                            *elapsed += dt;
+                            if *elapsed >= idle_grace_secs && !card.is_blocked {
+                                let reason = format!(
+                                    "Waiting for user input (agent idle after turn {})",
+                                    sess.turn
+                                );
+                                to_block.push((
+                                    card.id.clone(),
+                                    reason,
+                                    Some("waiting_input".to_string()),
+                                ));
+                            }
+                        } else {
+                            self.kanban_idle_timers.remove(&card.id);
+                        }
                     }
                 }
                 AgentState::Working => {
@@ -3260,6 +3370,55 @@ impl MidMngmntCore {
         self.player.set_walk_destination(floor_xz, &self.layout);
     }
 
+    /// Route winit mouse wheel / trackpad scroll events to egui when an overlay or widget owns
+    /// pointer input, and zoom the 3D office camera otherwise.
+    pub fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta, scale: f32) {
+        let scale = scale.max(0.01);
+        if self.inspect_open {
+            // Terminal view reads exact line-step deltas from `Event::MouseWheel`.
+            let (dx, dy) = match delta {
+                MouseScrollDelta::LineDelta(x, y) => (x, y),
+                MouseScrollDelta::PixelDelta(p) => (
+                    (p.x as f32) / (40.0 * scale),
+                    (p.y as f32) / (40.0 * scale),
+                ),
+            };
+            self.pending_egui_events.push(Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: EguiVec2::new(dx, dy),
+                modifiers: self.modifiers,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            });
+        } else if self.kanban_open
+            || self.cfo_open
+            || self.egui_ctx.egui_wants_pointer_input()
+        {
+            let (unit, egui_delta) = match delta {
+                MouseScrollDelta::LineDelta(x, y) => {
+                    (egui::MouseWheelUnit::Line, EguiVec2::new(x, y))
+                }
+                MouseScrollDelta::PixelDelta(p) => (
+                    egui::MouseWheelUnit::Point,
+                    EguiVec2::new((p.x as f32) / scale, (p.y as f32) / scale),
+                ),
+            };
+            self.pending_egui_events.push(Event::MouseWheel {
+                unit,
+                delta: egui_delta,
+                modifiers: self.modifiers,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            });
+        } else {
+            let dy = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y,
+                MouseScrollDelta::PixelDelta(p) => (p.y as f32) / (40.0 * scale),
+            };
+            self.camera.zoom_by(dy);
+        }
+    }
+
     pub fn run_egui_frame(
         &mut self,
         width_px: u32,
@@ -3565,8 +3724,12 @@ impl MidMngmntCore {
             if code == KeyCode::Escape {
                 if self.kanban_ui.active_drag.is_some() {
                     self.kanban_ui.active_drag = None;
+                } else if self.kanban_ui.confirm_delete_card_id.is_some() {
+                    self.kanban_ui.confirm_delete_card_id = None;
                 } else if self.kanban_ui.create_modal_open {
                     self.kanban_ui.create_modal_open = false;
+                } else if self.kanban_ui.guardrails_modal_open {
+                    self.kanban_ui.guardrails_modal_open = false;
                 } else if self.kanban_ui.gate_config_modal_open {
                     self.kanban_ui.gate_config_modal_open = false;
                 } else if self.kanban_ui.wip_edit_active {
@@ -3575,6 +3738,28 @@ impl MidMngmntCore {
                     self.kanban_ui.review_surface_open = false;
                 } else {
                     self.close_kanban_board();
+                }
+            } else if !self.egui_ctx.egui_wants_keyboard_input()
+                && !self.kanban_ui.create_modal_open
+                && !self.kanban_ui.guardrails_modal_open
+                && !self.kanban_ui.gate_config_modal_open
+                && self.kanban_ui.confirm_delete_card_id.is_none()
+                && !self.kanban_ui.review_surface_open
+                && !self.kanban_ui.wip_edit_active
+                && self.kanban_ui.active_drag.is_none()
+                && code == KeyCode::Delete
+            {
+                if let Some(sel_id) = self.kanban_ui.selected_card_id.as_deref()
+                    && let Some(snap) = self.kanban_snapshot.as_ref()
+                    && snap.cards.iter().any(|c| {
+                        c.id == sel_id
+                            && matches!(
+                                c.status,
+                                mid_kanban::CardStatus::Todo | mid_kanban::CardStatus::InProgress
+                            )
+                    })
+                {
+                    self.kanban_ui.confirm_delete_card_id = Some(sel_id.to_string());
                 }
             } else if !self.egui_ctx.egui_wants_keyboard_input()
                 && !self.kanban_ui.review_surface_open
@@ -4209,25 +4394,7 @@ impl ApplicationHandler for WindowedApp {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.note_user_input();
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
-                };
-                if self.core.inspect_open
-                    || self.core.kanban_open
-                    || self.core.cfo_open
-                    || self.core.egui_ctx.egui_wants_pointer_input()
-                {
-                    self.core.pending_egui_events.push(Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Line,
-                        delta: EguiVec2::new(0.0, dy),
-                        modifiers: self.core.modifiers,
-                        phase: egui::TouchPhase::Move,
-                        source: egui::MouseWheelSource::Unknown,
-                    });
-                } else {
-                    self.core.camera.zoom_by(dy);
-                }
+                self.core.handle_mouse_wheel(delta, scale);
             }
             WindowEvent::ModifiersChanged(mods) => {
                 let st = mods.state();
@@ -6063,6 +6230,404 @@ mod tests {
     }
 
     #[test]
+    fn kanban_columns_scroll_up_down_with_wheel_trackpad_scrollbar_and_keyboard() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mid-app-kanban-scroll-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(tmp_dir.clone());
+        cfg.start_kanban = true;
+        let mut core = MidMngmntCore::new(cfg);
+        core.allow_kanban_auto_dispatch = false;
+
+        let mut fcfg = FactoryConfig::for_dir(tmp_dir, "scroll-test-host");
+        fcfg.verification.require_clean_worktree = false;
+        let svc = Arc::new(
+            BoardService::with_probe(fcfg, Arc::new(mid_kanban::StaticResourceProbe::healthy()))
+                .unwrap(),
+        );
+        core.kanban_service = Some(Arc::clone(&svc));
+        let mut todo_ids = Vec::new();
+        for idx in 1..=16 {
+            let c = svc
+                .create_card(
+                    NewCardRequest {
+                        title: format!("Backlog ticket #{idx:02}"),
+                        spec: format!("Detailed work item #{idx}"),
+                        repo_path: ".".into(),
+                        base_branch: "main".into(),
+                        harness: Some("agy".into()),
+                        use_worktree: Some(true),
+                        resource_profile: Default::default(),
+                        max_retries: Some(2),
+                        guardrails: Default::default(),
+                        verification_commands: None,
+                    },
+                    &ActorKind::human("tester"),
+                )
+                .unwrap();
+            todo_ids.push(c.id);
+        }
+
+        // Also populate DONE with 14 cards to verify independent per-column scrolling.
+        let mut done_ids = Vec::new();
+        for idx in 1..=14 {
+            let c = svc
+                .create_card(
+                    NewCardRequest {
+                        title: format!("Completed item #{idx:02}"),
+                        spec: String::new(),
+                        repo_path: ".".into(),
+                        base_branch: "main".into(),
+                        harness: Some("claude".into()),
+                        use_worktree: Some(false),
+                        resource_profile: Default::default(),
+                        max_retries: Some(1),
+                        guardrails: Default::default(),
+                        verification_commands: None,
+                    },
+                    &ActorKind::human("tester"),
+                )
+                .unwrap();
+            svc.claim_card(&c.id, "w-scroll", &ActorKind::agent("w-scroll"))
+                .unwrap();
+            svc.submit_review(&c.id, &ActorKind::agent("w-scroll"), "done", None)
+                .unwrap();
+            svc.approve(&c.id, &ActorKind::human("tester"), None)
+                .unwrap();
+            done_ids.push(c.id);
+        }
+        core.refresh_kanban_now();
+        core.kanban_ui.selected_card_id = Some(todo_ids[0].clone());
+
+        let step = |core: &mut MidMngmntCore| {
+            core.time_secs += 1.0 / 60.0;
+            let (mut delta, _) = core.run_egui_frame(1280, 720, 1.0);
+            delta.clear();
+        };
+
+        // Warm up layout across 3 frames so Area & ScrollArea bounds settle.
+        for _ in 0..3 {
+            step(&mut core);
+        }
+
+        let todo_col = *core
+            .kanban_ui
+            .last_column_rects
+            .get(&CardStatus::Todo)
+            .expect("TODO column rect");
+        let done_col = *core
+            .kanban_ui
+            .last_column_rects
+            .get(&CardStatus::Done)
+            .expect("DONE column rect");
+        let todo_vp = *core
+            .kanban_ui
+            .last_column_viewport_rects
+            .get(&CardStatus::Todo)
+            .expect("TODO viewport rect");
+        let first_rect_initial = *core
+            .kanban_ui
+            .last_card_rects
+            .get(&todo_ids[0])
+            .expect("first card rect");
+        let last_rect_initial = *core
+            .kanban_ui
+            .last_card_rects
+            .get(todo_ids.last().unwrap())
+            .expect("last card rect");
+
+        assert!(
+            first_rect_initial.top() >= todo_vp.top() - 2.0
+                && first_rect_initial.bottom() <= todo_vp.bottom() + 2.0,
+            "first TODO card should start visible inside viewport"
+        );
+        assert!(
+            last_rect_initial.top() > todo_vp.bottom(),
+            "16th TODO card should start below the viewport fold (top={}, vp_bottom={})",
+            last_rect_initial.top(),
+            todo_vp.bottom()
+        );
+        assert_eq!(
+            *core
+                .kanban_ui
+                .last_column_scroll_offsets
+                .get(&CardStatus::Todo)
+                .unwrap(),
+            0.0
+        );
+
+        // 1. Mouse wheel scroll DOWN over TODO column reveals lower cards and leaves DONE untouched.
+        let todo_hover = todo_col.center();
+        core.last_cursor_pos = todo_hover;
+        core.pending_egui_events
+            .push(Event::PointerMoved(todo_hover));
+        step(&mut core);
+
+        for _ in 0..8 {
+            core.handle_mouse_wheel(MouseScrollDelta::LineDelta(0.0, -3.0), 1.0);
+            step(&mut core);
+        }
+        // Let wheel smoothing finish over a few frames.
+        for _ in 0..12 {
+            step(&mut core);
+        }
+
+        let todo_offset_down = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        let done_offset_still_zero = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Done)
+            .unwrap();
+        let last_rect_after_down = *core
+            .kanban_ui
+            .last_card_rects
+            .get(todo_ids.last().unwrap())
+            .expect("last card rect after scroll down");
+        assert!(
+            todo_offset_down > 300.0,
+            "mouse wheel down should scroll TODO column significantly, got offset={todo_offset_down}"
+        );
+        assert!(
+            last_rect_after_down.bottom() <= todo_vp.bottom() + 4.0,
+            "scrolling down should bring the last TODO card into view (card_bot={}, vp_bot={})",
+            last_rect_after_down.bottom(),
+            todo_vp.bottom()
+        );
+        assert_eq!(
+            done_offset_still_zero, 0.0,
+            "scrolling TODO must not scroll sibling DONE column"
+        );
+
+        // 2. Mouse wheel scroll UP over TODO returns back to the top card.
+        for _ in 0..10 {
+            core.handle_mouse_wheel(MouseScrollDelta::LineDelta(0.0, 3.0), 1.0);
+            step(&mut core);
+        }
+        for _ in 0..12 {
+            step(&mut core);
+        }
+        let todo_offset_back_up = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        assert!(
+            todo_offset_back_up < 5.0,
+            "mouse wheel up should return TODO column to the top, got offset={todo_offset_back_up}"
+        );
+
+        // 3. Trackpad PixelDelta scroll (at HiDPI scale 2.0) over DONE column scrolls DONE independently.
+        let done_hover = done_col.center();
+        core.last_cursor_pos = done_hover;
+        core.pending_egui_events
+            .push(Event::PointerMoved(done_hover));
+        step(&mut core);
+        for _ in 0..6 {
+            core.handle_mouse_wheel(
+                MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -160.0)),
+                2.0,
+            );
+            step(&mut core);
+        }
+        for _ in 0..10 {
+            step(&mut core);
+        }
+        let done_offset_after_trackpad = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Done)
+            .unwrap();
+        assert!(
+            done_offset_after_trackpad > 200.0,
+            "trackpad PixelDelta should scroll DONE column, got offset={done_offset_after_trackpad}"
+        );
+
+        // 3b. Clicking near the bottom of TODO's dedicated vertical scrollbar track jumps to the bottom.
+        let todo_vp_now = *core
+            .kanban_ui
+            .last_column_viewport_rects
+            .get(&CardStatus::Todo)
+            .expect("current TODO viewport rect");
+        let scrollbar_track_bot = Pos2::new(todo_vp_now.right() + 7.5, todo_vp_now.bottom() - 12.0);
+        core.last_cursor_pos = scrollbar_track_bot;
+        core.pending_egui_events
+            .push(Event::PointerMoved(scrollbar_track_bot));
+        step(&mut core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: scrollbar_track_bot,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        step(&mut core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos: scrollbar_track_bot,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        step(&mut core);
+        let todo_offset_scrollbar = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        assert!(
+            todo_offset_scrollbar > 300.0,
+            "clicking near bottom of TODO scrollbar track should scroll to bottom, got offset={todo_offset_scrollbar}"
+        );
+
+        // Reset TODO back to top before keyboard checks.
+        send_key(
+            &mut core,
+            KeyCode::Home,
+            WinitKey::Named(NamedKey::Home),
+            None,
+        );
+        for _ in 0..25 {
+            step(&mut core);
+        }
+
+        // 4. Keyboard End / Home / PageDown / PageUp / ArrowDown scroll TODO cleanly.
+        core.last_cursor_pos = todo_hover;
+        core.pending_egui_events
+            .push(Event::PointerMoved(todo_hover));
+        step(&mut core);
+
+        send_key(&mut core, KeyCode::End, WinitKey::Named(NamedKey::End), None);
+        for _ in 0..25 {
+            step(&mut core);
+        }
+        let todo_offset_end = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        assert!(
+            todo_offset_end > 300.0,
+            "End key should scroll hovered TODO column to the bottom, got offset={todo_offset_end}"
+        );
+
+        send_key(
+            &mut core,
+            KeyCode::Home,
+            WinitKey::Named(NamedKey::Home),
+            None,
+        );
+        for _ in 0..25 {
+            step(&mut core);
+        }
+        let todo_offset_home = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        assert!(
+            todo_offset_home < 5.0,
+            "Home key should scroll hovered TODO column back to top, got offset={todo_offset_home}"
+        );
+
+        send_key(
+            &mut core,
+            KeyCode::PageDown,
+            WinitKey::Named(NamedKey::PageDown),
+            None,
+        );
+        for _ in 0..25 {
+            step(&mut core);
+        }
+        let todo_offset_pgdn = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        assert!(
+            todo_offset_pgdn > 150.0,
+            "PageDown should scroll TODO column down, got offset={todo_offset_pgdn}"
+        );
+
+        send_key(
+            &mut core,
+            KeyCode::PageUp,
+            WinitKey::Named(NamedKey::PageUp),
+            None,
+        );
+        for _ in 0..25 {
+            step(&mut core);
+        }
+        let todo_offset_pgup = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        assert!(
+            todo_offset_pgup < 5.0,
+            "PageUp should scroll TODO column back up, got offset={todo_offset_pgup}"
+        );
+
+        // ArrowDown navigates down through all 16 cards and auto-scrolls the column to keep selection visible.
+        core.kanban_ui.selected_card_id = Some(todo_ids[0].clone());
+        for _ in 0..15 {
+            send_key(
+                &mut core,
+                KeyCode::ArrowDown,
+                WinitKey::Named(NamedKey::ArrowDown),
+                None,
+            );
+            for _ in 0..4 {
+                step(&mut core);
+            }
+        }
+        for _ in 0..20 {
+            step(&mut core);
+        }
+        assert_eq!(
+            core.kanban_ui.selected_card_id.as_deref(),
+            Some(todo_ids[15].as_str())
+        );
+        let todo_offset_arrow = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        assert!(
+            todo_offset_arrow > 300.0,
+            "ArrowDown to last card should auto-scroll column to reveal it, got offset={todo_offset_arrow}"
+        );
+
+        // 5. While Create-Card modal is open, keyboard Home/End must NOT scroll the board behind it.
+        core.kanban_ui.create_modal_open = true;
+        step(&mut core);
+        send_key(
+            &mut core,
+            KeyCode::Home,
+            WinitKey::Named(NamedKey::Home),
+            None,
+        );
+        for _ in 0..10 {
+            step(&mut core);
+        }
+        let todo_offset_modal = *core
+            .kanban_ui
+            .last_column_scroll_offsets
+            .get(&CardStatus::Todo)
+            .unwrap();
+        assert!(
+            (todo_offset_modal - todo_offset_arrow).abs() < 2.0,
+            "Home while create modal is open must not scroll background column"
+        );
+    }
+
+    #[test]
     fn kanban_review_surface_diff_preview_gate_config_and_escape_flow() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "mid-app-review-surface-{}",
@@ -6510,5 +7075,236 @@ mod tests {
         assert_eq!(core.modifiers, Modifiers::NONE);
         assert!(!core.super_key);
         assert!(!core.window_focused);
+    }
+
+    #[test]
+    fn kanban_todo_and_in_progress_card_delete_button_modal_shortcuts_and_cleanup() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "mid-app-kanban-delete-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tmp_state = tmp_root.join("state");
+        let tmp_repo = tmp_root.join("repo");
+        std::fs::create_dir_all(&tmp_repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tmp_repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test User"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(tmp_repo.join("README.md"), "# test\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "initial"]);
+
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(tmp_state.clone());
+        let mut core = MidMngmntCore::new(cfg);
+        core.allow_kanban_auto_dispatch = false;
+
+        // Wire a deterministic direct-launcher dispatcher with a sleeper harness so the test
+        // verifies live process termination + worktree/branch cleanup in mid-app.
+        let mut fcfg = FactoryConfig::for_dir(tmp_state.clone(), "ui-delete-host");
+        fcfg.max_wip = 4;
+        fcfg.harnesses.insert(
+            "sleeper".to_string(),
+            mid_kanban::HarnessConfig {
+                name: "sleeper".to_string(),
+                executable: "sh".to_string(),
+                args_template: vec!["-c".into(), "exec sleep 30".into()],
+                prompt_delivery: mid_kanban::PromptDelivery::StdinFile,
+                resume_flag: None,
+                cooldown_secs: 0,
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let svc = Arc::new(
+            BoardService::with_probe(
+                fcfg,
+                Arc::new(mid_kanban::StaticResourceProbe::healthy()),
+            )
+            .unwrap(),
+        );
+        let launcher = Arc::new(mid_kanban::DirectProcessLauncher::new());
+        let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher.clone()));
+        core.kanban_service = Some(Arc::clone(&svc));
+        core.kanban_dispatcher = Some(Arc::clone(&disp));
+
+        let human = ActorKind::human("davor");
+        let agent = ActorKind::agent("worker-ui-del");
+
+        let mut req1 = NewCardRequest::new("Delete Me First", "spec 1", tmp_repo.to_string_lossy());
+        req1.use_worktree = Some(false);
+        let c1 = svc.create_card(req1, &human).unwrap();
+
+        let mut req2 = NewCardRequest::new("Keep Me Second", "spec 2", tmp_repo.to_string_lossy());
+        req2.use_worktree = Some(false);
+        let c2 = svc.create_card(req2, &human).unwrap();
+
+        let mut req3 = NewCardRequest::new("Active In Progress", "spec 3", tmp_repo.to_string_lossy());
+        req3.use_worktree = Some(true);
+        req3.harness = Some("sleeper".to_string());
+        let c3 = svc.create_card(req3, &human).unwrap();
+        let d3 = disp.dispatch_card(&c3.id, "worker-ui-del").unwrap();
+        let c3_sid = d3.session.herdr_session_id.clone().unwrap();
+        let c3_wt = d3.workdir.clone();
+        let c3_branch = d3.card.branch_name.clone().unwrap();
+
+        let mut req4 = NewCardRequest::new("Protected In Review", "spec 4", tmp_repo.to_string_lossy());
+        req4.use_worktree = Some(false);
+        let c4 = svc.create_card(req4, &human).unwrap();
+        svc.claim_card(&c4.id, "worker-ui-rev", &agent).unwrap();
+        svc.submit_review(&c4.id, &agent, "ready for review", None)
+            .unwrap();
+
+        core.open_kanban_board(false);
+        step_ui(&mut core);
+        step_ui(&mut core);
+
+        // Quick-delete [×] buttons appear for TODO AND IN_PROGRESS cards, never for IN_REVIEW cards.
+        assert!(core.kanban_ui.last_delete_btn_rects.contains_key(&c1.id));
+        assert!(core.kanban_ui.last_delete_btn_rects.contains_key(&c2.id));
+        assert!(core.kanban_ui.last_delete_btn_rects.contains_key(&c3.id));
+        assert!(!core.kanban_ui.last_delete_btn_rects.contains_key(&c4.id));
+
+        // 1. Clicking the [×] button on an IN_PROGRESS card opens the delete confirmation modal
+        //    without starting a drag or immediately deleting the card.
+        let del_pos_c3 = core.kanban_ui.last_delete_btn_rects[&c3.id].center();
+        click_at(&mut core, del_pos_c3);
+        assert_eq!(
+            core.kanban_ui.confirm_delete_card_id.as_deref(),
+            Some(c3.id.as_str())
+        );
+        assert!(core.kanban_ui.active_drag.is_none());
+        assert!(svc.get_card(&c3.id).is_ok());
+
+        // 2. Pressing Escape closes the delete confirmation modal without closing the board.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(core.kanban_ui.confirm_delete_card_id.is_none());
+        assert!(core.kanban_open);
+        assert!(svc.get_card(&c3.id).is_ok());
+
+        // 3. Pressing Delete key opens the confirmation modal for TODO and IN_PROGRESS cards,
+        //    whereas pressing Delete with an IN_REVIEW card selected does nothing.
+        core.kanban_ui.selected_card_id = Some(c1.id.clone());
+        step_ui(&mut core);
+        core.handle_shortcut_key(KeyCode::Delete);
+        assert_eq!(
+            core.kanban_ui.confirm_delete_card_id.as_deref(),
+            Some(c1.id.as_str())
+        );
+
+        core.kanban_ui.confirm_delete_card_id = None;
+        core.kanban_ui.selected_card_id = Some(c3.id.clone());
+        step_ui(&mut core);
+        core.handle_shortcut_key(KeyCode::Delete);
+        assert_eq!(
+            core.kanban_ui.confirm_delete_card_id.as_deref(),
+            Some(c3.id.as_str())
+        );
+
+        core.kanban_ui.confirm_delete_card_id = None;
+        core.kanban_ui.selected_card_id = Some(c4.id.clone());
+        step_ui(&mut core);
+        core.handle_shortcut_key(KeyCode::Delete);
+        assert!(core.kanban_ui.confirm_delete_card_id.is_none());
+
+        // 4. Confirming deletion of the TODO card removes it, densifies sort_order, and clears selection.
+        core.kanban_ui.selected_card_id = Some(c1.id.clone());
+        core.refresh_selected_kanban_events();
+        assert!(!core.kanban_selected_events.is_empty());
+
+        core.handle_hud_actions(vec![HudAction::KanbanDeleteCard(c1.id.clone())]);
+        assert!(matches!(
+            svc.get_card(&c1.id),
+            Err(mid_kanban::KanbanError::NotFound(_))
+        ));
+        assert!(core.kanban_ui.confirm_delete_card_id.is_none());
+        assert_ne!(
+            core.kanban_ui.selected_card_id.as_deref(),
+            Some(c1.id.as_str())
+        );
+        assert!(
+            core.kanban_selected_events
+                .iter()
+                .all(|e| e.card_id != c1.id)
+        );
+        assert!(
+            core.kanban_ui
+                .last_status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("DELETED CARD")),
+            "expected deletion banner, got {:?}",
+            core.kanban_ui.last_status_banner
+        );
+
+        let todo_after = svc.list_cards(Some(CardStatus::Todo)).unwrap();
+        assert_eq!(todo_after.len(), 1);
+        assert_eq!(todo_after[0].id, c2.id);
+        assert_eq!(todo_after[0].sort_order, 0);
+
+        // 5. Confirming deletion of the IN_PROGRESS card stops its live agent session, cleans up
+        //    its worktree & branch, clears any matching selected_agent_id, and removes it from DB.
+        assert!(launcher.session_state(&c3_sid).unwrap().is_live());
+        assert!(c3_wt.exists());
+        core.kanban_ui.selected_card_id = Some(c3.id.clone());
+        core.selected_agent_id = Some(c3_sid.clone());
+        core.refresh_selected_kanban_events();
+
+        core.handle_hud_actions(vec![HudAction::KanbanDeleteCard(c3.id.clone())]);
+        assert!(matches!(
+            svc.get_card(&c3.id),
+            Err(mid_kanban::KanbanError::NotFound(_))
+        ));
+        assert!(!launcher.session_state(&c3_sid).unwrap().is_live());
+        assert!(!c3_wt.exists(), "IN_PROGRESS worktree should be cleaned up");
+        assert!(
+            core.selected_agent_id.is_none(),
+            "stale selected_agent_id for stopped session should be cleared"
+        );
+        assert!(
+            core.kanban_ui.last_status_banner.as_deref().is_some_and(|s| {
+                s.contains("DELETED CARD")
+                    && s.contains("stopped session")
+                    && s.contains("removed worktree")
+            }),
+            "expected IN_PROGRESS deletion summary banner, got {:?}",
+            core.kanban_ui.last_status_banner
+        );
+        let branch_exists = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&tmp_repo)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{c3_branch}"),
+            ])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!branch_exists, "factory branch {c3_branch} should be deleted");
+
+        // 6. Attempting HudAction::KanbanDeleteCard on an IN_REVIEW card is refused safely.
+        core.handle_hud_actions(vec![HudAction::KanbanDeleteCard(c4.id.clone())]);
+        assert_eq!(svc.get_card(&c4.id).unwrap().status, CardStatus::InReview);
+        assert!(
+            core.kanban_ui
+                .last_status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("Delete failed")),
+            "expected refusal banner, got {:?}",
+            core.kanban_ui.last_status_banner
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

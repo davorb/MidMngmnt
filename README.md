@@ -167,11 +167,14 @@ mid-factory board sweep
 
 # Remove the git worktree attached to a completed card
 mid-factory board cleanup-worktree <CARD_ID>
+
+# Permanently delete a card from TODO or IN_PROGRESS (human-only; stops active agent sessions and cleans up worktree, branch, and logs)
+mid-factory board delete <CARD_ID>
 ```
 
 **Global Factory CLI flags** (accepted before or after `board`): `--state-dir <DIR>`, `--host-id <ID>`, `--max-wip <N>` (default `2`), and `--direct` (force direct OS process launch instead of auto-detecting `herdr-core`).
 
-**All `board` subcommands** (every subcommand supports `--json`): `create`, `list` (`--status`), `claim`, `heartbeat`, `review`, `fail`, `approve`, `reject` (`--note`, `--owner`, `--resume`), `dispatch` (`--owner`, `--wait`), `sweep`, `status`, `events` (`--limit`), and `cleanup-worktree`.
+**All `board` subcommands** (every subcommand supports `--json`): `create`, `delete`, `list` (`--status`), `claim`, `heartbeat`, `review`, `fail`, `approve`, `reject` (`--note`, `--owner`, `--resume`), `dispatch` (`--owner`, `--wait`), `sweep`, `status`, `events` (`--limit`), and `cleanup-worktree`.
 
 ---
 

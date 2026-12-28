@@ -686,7 +686,11 @@ fn direct_launcher_monitor_heartbeats_and_records_crash() {
     assert_eq!(after.retry_count, 1);
 
     let events = svc.list_card_events(&card.id).unwrap();
-    assert!(events.iter().any(|e| e.event_type == "heartbeat"));
+    // Routine host-side liveness checks must not spam `card_events` with `heartbeat` rows.
+    assert!(
+        !events.iter().any(|e| e.event_type == "heartbeat"),
+        "expected no heartbeat event spam in card_events"
+    );
     assert!(
         events
             .iter()
@@ -2154,11 +2158,28 @@ fn herdr_terminal_classification_and_monitor_auto_block_unblock() {
         "monitor must auto-mark card blocked after post-turn Idle grace"
     );
 
-    // Ensure heartbeats continued while blocked so lease never expired.
+    // Ensure session stayed live without spamming `card_events` with `heartbeat` rows, and
+    // verify the one-shot status check-in fired on post-turn Idle before blocking.
+    let after_blocked = svc.get_card(&card.id).unwrap();
+    assert!(after_blocked.heartbeat_at.is_some());
+    assert!(
+        after_blocked
+            .lease_expires_at
+            .is_some_and(|exp| exp > now_epoch_secs())
+    );
     let events = svc.list_card_events(&card.id).unwrap();
-    assert!(events.iter().any(|e| e.event_type == "heartbeat"));
+    assert!(
+        !events.iter().any(|e| e.event_type == "heartbeat"),
+        "expected zero heartbeat event spam in card_events"
+    );
+    assert!(events.iter().any(|e| e.event_type == "status_check_sent"));
     assert!(events.iter().any(|e| e.event_type == "card_blocked"));
     assert!(events.iter().any(|e| e.event_type == "card_unblocked"));
+    assert_eq!(
+        launcher.followups().len(),
+        1,
+        "post-turn Idle must send at most one status check-in"
+    );
 
     handle.stop();
 }
@@ -4258,4 +4279,609 @@ fn cli_board_reorder_updates_card_priority() {
     let arr: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
     let ids: Vec<&str> = arr.iter().map(|v| v["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec![id3.as_str(), id1.as_str(), id2.as_str()]);
+}
+
+#[test]
+fn delete_card_allows_todo_and_in_progress_densifies_sort_order_cascades_events_and_rejects_review_or_done() {
+    let tmp = TempDir::new("delete-todo-cards");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let human = ActorKind::human("davor");
+    let agent = ActorKind::agent("worker-del");
+
+    let mk = |title: &str| {
+        let mut req = NewCardRequest::new(title, "spec", repo.to_string_lossy());
+        req.use_worktree = Some(false);
+        svc.create_card(req, &human).unwrap()
+    };
+
+    let c0 = mk("First TODO");
+    let c1 = mk("Middle TODO");
+    let c2 = mk("Third TODO");
+    assert_eq!(c0.sort_order, 0);
+    assert_eq!(c1.sort_order, 1);
+    assert_eq!(c2.sort_order, 2);
+    assert!(!svc.list_card_events(&c1.id).unwrap().is_empty());
+
+    // 1. Non-human actor cannot delete a TODO card.
+    let err = svc.delete_card(&c1.id, &agent).unwrap_err();
+    assert!(
+        matches!(err, KanbanError::HumanApprovalRequired { .. }),
+        "expected HumanApprovalRequired, got {err:?}"
+    );
+    assert!(svc.get_card(&c1.id).is_ok());
+
+    // 2. Human deletes middle TODO card -> removed, events cascaded, remaining sort_order densified.
+    let deleted = svc.delete_card(&c1.id, &human).unwrap();
+    assert_eq!(deleted.id, c1.id);
+    assert_eq!(deleted.status, CardStatus::Todo);
+    assert!(matches!(svc.get_card(&c1.id), Err(KanbanError::NotFound(_))));
+    assert!(svc.list_card_events(&c1.id).unwrap().is_empty());
+
+    let remaining = svc.list_cards(Some(CardStatus::Todo)).unwrap();
+    let rem_ids_and_orders: Vec<(String, i64)> =
+        remaining.iter().map(|c| (c.id.clone(), c.sort_order)).collect();
+    assert_eq!(rem_ids_and_orders, vec![(c0.id.clone(), 0), (c2.id.clone(), 1)]);
+    assert_eq!(svc.summary().unwrap().todo, 2);
+
+    // 3. Deleting a non-existent card returns NotFound.
+    assert!(matches!(
+        svc.delete_card("card-doesnotexist", &human),
+        Err(KanbanError::NotFound(_))
+    ));
+
+    // 4. Cards in IN_REVIEW and DONE cannot be deleted.
+    svc.claim_card(&c0.id, "worker-del", &agent).unwrap();
+    // Non-human actor also cannot delete an IN_PROGRESS card.
+    assert!(matches!(
+        svc.delete_card(&c0.id, &agent),
+        Err(KanbanError::HumanApprovalRequired { .. })
+    ));
+    assert_eq!(svc.get_card(&c0.id).unwrap().status, CardStatus::InProgress);
+
+    svc.submit_review(&c0.id, &agent, "ready for review", None)
+        .unwrap();
+    assert!(matches!(
+        svc.delete_card(&c0.id, &human),
+        Err(KanbanError::Validation(_))
+    ));
+    assert_eq!(svc.get_card(&c0.id).unwrap().status, CardStatus::InReview);
+
+    svc.approve(&c0.id, &human, Some("LGTM")).unwrap();
+    assert!(matches!(
+        svc.delete_card(&c0.id, &human),
+        Err(KanbanError::Validation(_))
+    ));
+    assert_eq!(svc.get_card(&c0.id).unwrap().status, CardStatus::Done);
+
+    // 5. A requeued TODO card (even with needs_human_attention=true and a leftover git worktree)
+    //    CAN be deleted and its leftover worktree directory + factory branch are cleaned up.
+    let mut wt_req = NewCardRequest::new("Retryable Worktree Card", "spec", repo.to_string_lossy());
+    wt_req.use_worktree = Some(true);
+    wt_req.max_retries = Some(0);
+    let wt_card = svc.create_card(wt_req, &human).unwrap();
+    svc.claim_card(&wt_card.id, "worker-wt", &agent).unwrap();
+    let wt_path = svc.prepare_workdir(&wt_card.id, &agent).unwrap();
+    let wt_branch = svc.get_card(&wt_card.id).unwrap().branch_name.unwrap();
+    assert!(wt_path.exists());
+    let failed = svc.record_failure(&wt_card.id, &agent, "fatal error").unwrap();
+    assert_eq!(failed.status, CardStatus::Todo);
+    assert!(failed.needs_human_attention);
+
+    let deleted_wt = svc.delete_card(&wt_card.id, &human).unwrap();
+    assert_eq!(deleted_wt.id, wt_card.id);
+    assert!(matches!(
+        svc.get_card(&wt_card.id),
+        Err(KanbanError::NotFound(_))
+    ));
+    assert!(
+        !wt_path.exists(),
+        "deleting a requeued TODO card should remove its leftover worktree"
+    );
+    let branch_exists = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{wt_branch}")])
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        !branch_exists,
+        "deleting a card should also delete its factory branch {wt_branch}"
+    );
+}
+
+#[test]
+fn dispatcher_delete_in_progress_stops_agent_and_qa_reviewer_cleans_worktree_branch_and_files() {
+    let tmp = TempDir::new("dispatcher-delete-in-progress");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.max_wip = 2;
+    cfg.harnesses.insert(
+        "sleeper".to_string(),
+        HarnessConfig {
+            name: "sleeper".to_string(),
+            executable: "sh".to_string(),
+            args_template: vec!["-c".into(), "exec sleep 30".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        },
+    );
+
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(DirectProcessLauncher::new());
+    let disp = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+    let human = ActorKind::human("davor");
+    let agent = ActorKind::agent("worker-del-ip");
+
+    let mk = |title: &str, use_wt: bool| {
+        let mut req = NewCardRequest::new(title, "implement feature", repo.to_string_lossy());
+        req.harness = Some("sleeper".to_string());
+        req.use_worktree = Some(use_wt);
+        svc.create_card(req, &human).unwrap()
+    };
+
+    let c1 = mk("In-Progress Worktree Card", true);
+    let c2 = mk("Second In-Progress Card", false);
+    let c3 = mk("Queued Next Card", false);
+
+    // Dispatch c1 (spawns live process, creates worktree + factory branch + prompt + log).
+    let d1 = disp.dispatch_card(&c1.id, "worker-1").unwrap();
+    let primary_sid = d1.session.herdr_session_id.clone().unwrap();
+    let wt_path = d1.workdir.clone();
+    let branch_name = d1.card.branch_name.clone().unwrap();
+    let prompt_file = d1.prompt_file.clone();
+    let log_file = d1.session.log_path.clone().unwrap();
+
+    // Dirty the worktree with both modified and untracked files to verify force cleanup.
+    std::fs::write(wt_path.join("README.md"), "dirty uncommitted change\n").unwrap();
+    std::fs::write(wt_path.join("untracked_scratch.txt"), "temp\n").unwrap();
+
+    // Also attach a live QA reviewer session + QA prompt/log file to verify BOTH sessions & QA files are cleaned.
+    let qa_prompt = svc.config().prompts_dir().join(format!("{}-qa-r1.md", c1.id));
+    let qa_log = svc.config().logs_dir().join(format!("{}-qa-r1.log", c1.id));
+    std::fs::write(&qa_prompt, "qa prompt").unwrap();
+    let qa_cmd = DispatchCommand {
+        program: "sh".to_string(),
+        args: vec!["-c".to_string(), "exec sleep 30".to_string()],
+        cwd: wt_path.clone(),
+        env: BTreeMap::from([("MID_CARD_ID".to_string(), c1.id.clone())]),
+        stdin_file: None,
+    };
+    let qa_launched = launcher
+        .launch("factory-qa-test", &c1.id, &qa_cmd, &qa_log)
+        .unwrap();
+    let qa_sid = qa_launched.herdr_session_id.clone().unwrap();
+    svc.store()
+        .start_pre_review(
+            &c1.id,
+            Some(&qa_sid),
+            "qa-breaker",
+            "sleeper",
+            Some("worker-1"),
+            90,
+            &ActorKind::system("test"),
+            now_epoch_secs(),
+        )
+        .unwrap();
+
+    // Claim c2 so IN_PROGRESS has 2 cards (at max_wip = 2) and c3 cannot yet be claimed.
+    svc.claim_card(&c2.id, "worker-2", &agent).unwrap();
+    assert!(matches!(
+        svc.claim_card(&c3.id, "worker-3", &agent),
+        Err(KanbanError::WipLimitReached { active: 2, max_wip: 2 })
+    ));
+
+    // Spawn a background monitor thread on c1 to verify it exits cleanly when c1 is deleted.
+    let monitor = disp.spawn_monitor(
+        c1.id.clone(),
+        "worker-1".to_string(),
+        primary_sid.clone(),
+        Some(Duration::from_millis(50)),
+    );
+
+    assert!(launcher.session_state(&primary_sid).unwrap().is_live());
+    assert!(launcher.session_state(&qa_sid).unwrap().is_live());
+    assert!(wt_path.exists());
+    assert!(prompt_file.exists());
+    assert!(log_file.exists());
+    assert!(qa_prompt.exists());
+    assert!(qa_log.exists());
+
+    // Non-human actor is refused and leaves everything untouched.
+    assert!(matches!(
+        disp.delete_card(&c1.id, &agent),
+        Err(KanbanError::HumanApprovalRequired { .. })
+    ));
+    assert!(launcher.session_state(&primary_sid).unwrap().is_live());
+    assert!(wt_path.exists());
+
+    // Human deletes the IN_PROGRESS card via dispatcher.
+    let outcome = disp.delete_card(&c1.id, &human).unwrap();
+    assert_eq!(outcome.card.id, c1.id);
+    assert_eq!(outcome.card.status, CardStatus::InProgress);
+    assert!(!outcome.has_warnings(), "unexpected warnings: {outcome:?}");
+    assert!(outcome.closed_session_ids.contains(&primary_sid));
+    assert!(outcome.closed_session_ids.contains(&qa_sid));
+    assert!(outcome.worktree_removed);
+    assert!(outcome.branch_deleted);
+
+    // Monitor exits cleanly with Ok(()) once the card disappears.
+    monitor.wait().expect("monitor should exit cleanly when card is deleted");
+
+    // Both primary and QA reviewer sessions are stopped.
+    assert!(!launcher.session_state(&primary_sid).unwrap().is_live());
+    assert!(!launcher.session_state(&qa_sid).unwrap().is_live());
+
+    // Worktree, factory branch, prompt files, and log files are all cleaned up; main branch & repo remain intact.
+    assert!(!wt_path.exists(), "worktree should be removed");
+    assert!(!prompt_file.exists(), "primary prompt file should be removed");
+    assert!(!log_file.exists(), "primary log file should be removed");
+    assert!(!qa_prompt.exists(), "QA prompt file should be removed");
+    assert!(!qa_log.exists(), "QA log file should be removed");
+    assert!(repo.join("README.md").exists(), "main repo must remain untouched");
+
+    let branch_exists = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch_name}"),
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!branch_exists, "factory branch {branch_name} should be deleted");
+    let main_exists = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["show-ref", "--verify", "--quiet", "refs/heads/main"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(main_exists, "base branch main must remain untouched");
+
+    // DB state: c1 & events gone, c2 sort_order densified to 0, WIP slot freed for c3.
+    assert!(matches!(svc.get_card(&c1.id), Err(KanbanError::NotFound(_))));
+    assert!(svc.list_card_events(&c1.id).unwrap().is_empty());
+    let in_prog = svc.list_cards(Some(CardStatus::InProgress)).unwrap();
+    assert_eq!(in_prog.len(), 1);
+    assert_eq!(in_prog[0].id, c2.id);
+    assert_eq!(in_prog[0].sort_order, 0);
+
+    // Reconciliation stays healthy and WIP slot is immediately available for c3.
+    disp.reconcile_active_sessions().unwrap();
+    let claimed_c3 = svc.claim_card(&c3.id, "worker-3", &agent).unwrap();
+    assert_eq!(claimed_c3.status, CardStatus::InProgress);
+}
+
+#[test]
+fn cli_board_delete_allows_todo_and_in_progress_and_rejects_in_review() {
+    let tmp = TempDir::new("cli-delete");
+    let repo = init_temp_git_repo(tmp.path());
+    let repo_str = repo.to_string_lossy().to_string();
+    let state_str = tmp.path().join("state").to_string_lossy().to_string();
+
+    let create = |title: &str, no_worktree: bool| -> String {
+        let mut args = vec![
+            "mid-factory",
+            "--state-dir",
+            &state_str,
+            "--host-id",
+            "delete-host",
+            "board",
+            "create",
+            "--title",
+            title,
+            "--repo",
+            &repo_str,
+            "--json",
+        ];
+        if no_worktree {
+            args.push("--no-worktree");
+        }
+        let out = run_from_args(args).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        val["id"].as_str().unwrap().to_string()
+    };
+
+    let id_todo = create("Disposable TODO", true);
+    let id_active = create("Active In-Progress Card", false);
+    let id_review = create("Protected Review Card", true);
+
+    // 1. Delete TODO card via CLI succeeds and returns deleted card JSON.
+    let del_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "delete-host",
+        "board",
+        "delete",
+        &id_todo,
+        "--json",
+    ])
+    .unwrap();
+    let deleted: serde_json::Value = serde_json::from_str(&del_out).unwrap();
+    assert_eq!(deleted["id"], id_todo);
+    assert_eq!(deleted["status"], "TODO");
+
+    // 2. Dispatch an IN_PROGRESS card with a real external direct process + git worktree,
+    //    then delete it via CLI `--direct board delete` and verify process/worktree/branch cleanup.
+    let mut cfg = FactoryConfig {
+        state_dir: tmp.path().join("state"),
+        host_id: "delete-host".to_string(),
+        ..FactoryConfig::default()
+    };
+    cfg.harnesses.insert(
+        "sleeper".to_string(),
+        HarnessConfig {
+            name: "sleeper".to_string(),
+            executable: "sh".to_string(),
+            args_template: vec!["-c".into(), "exec sleep 30".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        },
+    );
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let human = ActorKind::human("davor");
+    svc.update_card(
+        &id_active,
+        mid_kanban::UpdateCardRequest {
+            harness: Some("sleeper".to_string()),
+            ..mid_kanban::UpdateCardRequest::default()
+        },
+        &human,
+    )
+    .unwrap();
+    let disp = FactoryDispatcher::new(Arc::clone(&svc), Arc::new(DirectProcessLauncher::new()));
+    let dispatched = disp.dispatch_card(&id_active, "worker-cli").unwrap();
+    let active_sid = dispatched.session.herdr_session_id.clone().unwrap();
+    let active_wt = dispatched.workdir.clone();
+    let active_branch = dispatched.card.branch_name.clone().unwrap();
+    assert!(active_wt.exists());
+    // Give the shell a moment to exec `sleep 30` so `/proc/<pid>/environ` is settled.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let del_active_out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "delete-host",
+        "--direct",
+        "board",
+        "delete",
+        &id_active,
+    ])
+    .unwrap();
+    assert!(
+        del_active_out.contains(&id_active)
+            && del_active_out.contains("stopped session")
+            && del_active_out.contains("removed worktree")
+            && del_active_out.contains("deleted branch"),
+        "unexpected CLI output: {del_active_out}"
+    );
+    assert!(matches!(
+        svc.get_card(&id_active),
+        Err(KanbanError::NotFound(_))
+    ));
+    assert!(!active_wt.exists(), "CLI delete should remove worktree");
+    // Reap our in-test child handle via `session_state` and verify the OS process is no longer live.
+    assert!(
+        !disp
+            .launcher()
+            .session_state(&active_sid)
+            .unwrap()
+            .is_live(),
+        "CLI delete should stop the external direct process"
+    );
+    let active_branch_exists = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{active_branch}"),
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        !active_branch_exists,
+        "CLI delete should delete factory branch {active_branch}"
+    );
+
+    // 3. Move remaining card into IN_REVIEW and verify CLI `board delete` still refuses it.
+    svc.claim_card(&id_review, "worker-cli", &ActorKind::agent("worker-cli"))
+        .unwrap();
+    svc.submit_review(
+        &id_review,
+        &ActorKind::agent("worker-cli"),
+        "ready for human review",
+        None,
+    )
+    .unwrap();
+
+    let err = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "delete-host",
+        "board",
+        "delete",
+        &id_review,
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("only TODO or IN_PROGRESS cards can be deleted"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn zero_token_liveness_omits_agent_heartbeat_prevents_event_spam_and_asks_status_once_on_idle() {
+    let tmp = TempDir::new("zero-token-liveness");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new(
+        "Zero-Token Liveness",
+        "Verify no agent heartbeats, no event spam, and one-shot status check on idle",
+        repo.to_string_lossy(),
+    );
+    req.use_worktree = Some(false);
+    req.harness = Some("mock".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "worker-zero").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+
+    // 1. Rendered assignment prompt must NOT instruct the agent to run `board heartbeat`.
+    let prompt = std::fs::read_to_string(&out.prompt_file).unwrap();
+    assert!(
+        !prompt.contains("board heartbeat"),
+        "assignment prompt must not tell agent to burn tokens on `board heartbeat`"
+    );
+    assert!(
+        prompt.contains("Do NOT run periodic heartbeats"),
+        "assignment prompt should explicitly note that host monitors session without heartbeats"
+    );
+
+    // 2. Host-side liveness renewal updates `heartbeat_at`/`lease_expires_at` with zero `heartbeat` rows in `card_events`.
+    let t0 = now_epoch_secs();
+    let rec_live = dispatcher
+        .reconcile_active_sessions_at(t0 + 40, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec_live.heartbeated, vec![card.id.clone()]);
+    assert!(rec_live.status_checked.is_empty());
+    assert!(launcher.followups().is_empty(), "running agent must never receive status check prompts");
+
+    let refreshed = svc.get_card(&card.id).unwrap();
+    assert_eq!(refreshed.heartbeat_at, Some(t0 + 40));
+    assert_eq!(
+        refreshed.lease_expires_at,
+        Some(t0 + 40 + cfg.lease_secs as i64)
+    );
+    let events_after_live = svc.list_card_events(&card.id).unwrap();
+    assert!(
+        !events_after_live.iter().any(|e| e.event_type == "heartbeat"),
+        "routine liveness checks must not write heartbeat spam rows into card_events"
+    );
+
+    // Legacy heartbeat rows (if present in an older DB) must be filtered out of `list_recent_events`.
+    svc.append_event(
+        &card.id,
+        &ActorKind::agent("legacy"),
+        "heartbeat",
+        &serde_json::json!({"legacy": true}),
+    )
+    .unwrap();
+    let recent = svc.list_recent_events(50).unwrap();
+    assert!(
+        !recent.iter().any(|e| e.event_type == "heartbeat"),
+        "list_recent_events must exclude legacy heartbeat spam rows"
+    );
+
+    // 3. When agent stops working (`Idle` after turn 1) past grace: ask status ONCE and mark BLOCKED.
+    launcher.set_state(
+        &sid,
+        SessionState::Idle {
+            turn: 1,
+            reason: Some("Waiting for user input (agent idle after turn 1)".into()),
+        },
+    );
+    let rec1 = dispatcher
+        .reconcile_active_sessions_at(t0 + 42, Duration::from_millis(20))
+        .unwrap();
+    assert!(rec1.status_checked.is_empty());
+    assert!(rec1.blocked.is_empty());
+
+    thread::sleep(Duration::from_millis(30));
+    let rec2 = dispatcher
+        .reconcile_active_sessions_at(t0 + 43, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec2.status_checked, vec![card.id.clone()]);
+    assert_eq!(rec2.blocked, vec![card.id.clone()]);
+    assert_eq!(launcher.followups().len(), 1);
+    assert!(launcher.followups()[0].1.contains("Status check for card"));
+    assert!(launcher.followups()[0].1.contains("board review"));
+    assert!(launcher.followups()[0].1.contains("board block"));
+
+    let blocked_card = svc.get_card(&card.id).unwrap();
+    assert!(blocked_card.is_blocked);
+    assert_eq!(blocked_card.blocked_kind.as_deref(), Some("waiting_input"));
+
+    // 4. Anti-loop guarantee:
+    //    (a) Staying Idle on turn 1 sends NO second check-in.
+    let rec3 = dispatcher
+        .reconcile_active_sessions_at(t0 + 46, Duration::from_millis(20))
+        .unwrap();
+    assert!(rec3.status_checked.is_empty());
+    assert_eq!(launcher.followups().len(), 1);
+
+    //    (b) Agent wakes up to reply to our status check (`Running`) -> auto-unblocks ->
+    //        then returns to `Idle` on `turn = 2` (`asked_at_turn + 1`) without calling review/block ->
+    //        must mark BLOCKED again WITHOUT sending a second status check-in!
+    launcher.set_state(&sid, SessionState::Running);
+    let rec_run = dispatcher
+        .reconcile_active_sessions_at(t0 + 48, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec_run.unblocked, vec![card.id.clone()]);
+    assert!(!svc.get_card(&card.id).unwrap().is_blocked);
+
+    launcher.set_state(
+        &sid,
+        SessionState::Idle {
+            turn: 2,
+            reason: Some("Waiting for user input (agent idle after turn 2)".into()),
+        },
+    );
+    let _ = dispatcher
+        .reconcile_active_sessions_at(t0 + 50, Duration::from_millis(20))
+        .unwrap();
+    thread::sleep(Duration::from_millis(30));
+    let rec_idle_t2 = dispatcher
+        .reconcile_active_sessions_at(t0 + 51, Duration::from_millis(20))
+        .unwrap();
+    assert!(
+        rec_idle_t2.status_checked.is_empty(),
+        "reply turn (asked_at_turn + 1) must NOT trigger another automatic status check"
+    );
+    assert_eq!(rec_idle_t2.blocked, vec![card.id.clone()]);
+    assert_eq!(launcher.followups().len(), 1);
+    assert!(svc.get_card(&card.id).unwrap().is_blocked);
+
+    // 5. Explicit operator `ask_status` works on demand and records `status_check_sent`.
+    let sent = dispatcher
+        .ask_status(&card.id, &ActorKind::human("davor"))
+        .unwrap();
+    assert!(sent);
+    assert_eq!(launcher.followups().len(), 2);
+    let events_final = svc.list_card_events(&card.id).unwrap();
+    let status_checks: Vec<_> = events_final
+        .iter()
+        .filter(|e| e.event_type == "status_check_sent")
+        .collect();
+    assert_eq!(status_checks.len(), 2);
+    assert!(status_checks[0].payload_json.contains("\"auto\":true"));
+    assert!(status_checks[1].payload_json.contains("\"auto\":false"));
 }
