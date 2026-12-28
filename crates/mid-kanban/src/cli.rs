@@ -48,7 +48,7 @@ pub struct FactoryArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum FactoryCommand {
-    /// Kanban board operations (create, list, claim, heartbeat, block, unblock, review, fail, approve, reject, dispatch, sweep, status, events, cleanup-worktree).
+    /// Kanban board operations (create, list, claim, heartbeat, block, unblock, review, fail, approve, reject, dispatch, sweep, watch, status, events, cleanup-worktree).
     Board {
         #[command(subcommand)]
         command: BoardCommand,
@@ -187,6 +187,9 @@ pub enum BoardCommand {
         /// Also attempt context-preserving resume (or history-seeded fallback dispatch).
         #[arg(long)]
         resume: bool,
+        /// When `--resume` is set, wait and maintain heartbeats until the session finishes or transitions the card.
+        #[arg(long)]
+        wait: bool,
         #[arg(long)]
         json: bool,
     },
@@ -204,8 +207,23 @@ pub enum BoardCommand {
         json: bool,
     },
 
-    /// Sweep expired IN_PROGRESS leases (requeue up to max_retries, then flag needs_human_attention).
+    /// Reconcile active sessions (recovering live leases) and sweep remaining expired IN_PROGRESS leases.
     Sweep {
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Statelessly reconcile active IN_PROGRESS sessions (heartbeats, lease recovery, blocked sync, crash detection) and periodically sweep expired leases.
+    Watch {
+        /// Seconds between active-session reconciliation passes (default: 3).
+        #[arg(long, default_value_t = 3)]
+        interval_secs: u64,
+        /// Seconds between full lease-sweep & DONE/visibility reconciliation passes (default: 10).
+        #[arg(long, default_value_t = 10)]
+        sweep_interval_secs: u64,
+        /// Run a single reconciliation + sweep pass and exit.
+        #[arg(long)]
+        once: bool,
         #[arg(long)]
         json: bool,
     },
@@ -542,12 +560,24 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             note,
             owner,
             resume,
+            wait,
             json,
         } => {
             let actor = parse_or_default_human(actor.as_deref())?;
             if resume {
                 let owner_name = owner.unwrap_or_else(|| "factory-worker".to_string());
                 let outcome = dispatcher.reject_and_resume(&card_id, &actor, &note, &owner_name)?;
+                if wait
+                    && let Some(sid) = outcome.session.herdr_session_id.clone()
+                {
+                    let handle = dispatcher.spawn_monitor(
+                        outcome.card.id.clone(),
+                        owner_name.clone(),
+                        sid,
+                        None,
+                    );
+                    handle.wait()?;
+                }
                 if json {
                     Ok(serde_json::to_string_pretty(&outcome)?)
                 } else {
@@ -624,6 +654,54 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     })
                     .collect();
                 Ok(lines.join("\n"))
+            }
+        }
+
+        BoardCommand::Watch {
+            interval_secs,
+            sweep_interval_secs,
+            once,
+            json,
+        } => {
+            let interval = std::time::Duration::from_secs(interval_secs.max(1));
+            let sweep_interval = std::time::Duration::from_secs(sweep_interval_secs.max(1));
+            if once {
+                let (reconciled, swept) = dispatcher.sweep_and_reconcile_detailed()?;
+                if json {
+                    Ok(serde_json::to_string_pretty(&serde_json::json!({
+                        "reconciled": reconciled,
+                        "swept": swept,
+                    }))?)
+                } else {
+                    Ok(format_watch_summary(&reconciled, &swept))
+                }
+            } else {
+                let mut last_sweep = std::time::Instant::now()
+                    .checked_sub(sweep_interval)
+                    .unwrap_or_else(std::time::Instant::now);
+                loop {
+                    let due_sweep = last_sweep.elapsed() >= sweep_interval;
+                    let (reconciled, swept) = if due_sweep {
+                        last_sweep = std::time::Instant::now();
+                        dispatcher.sweep_and_reconcile_detailed()?
+                    } else {
+                        (dispatcher.reconcile_active_sessions()?, Vec::new())
+                    };
+                    if !reconciled.is_empty() || !swept.is_empty() {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&serde_json::json!({
+                                    "reconciled": reconciled,
+                                    "swept": swept,
+                                }))?
+                            );
+                        } else {
+                            println!("{}", format_watch_summary(&reconciled, &swept));
+                        }
+                    }
+                    std::thread::sleep(interval);
+                }
             }
         }
 
@@ -749,6 +827,38 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             }
         }
     }
+}
+
+fn format_watch_summary(
+    reconciled: &crate::dispatcher::ReconcileOutcome,
+    swept: &[crate::model::SweepOutcome],
+) -> String {
+    if reconciled.is_empty() && swept.is_empty() {
+        return "Reconcile pass: no active changes.".to_string();
+    }
+    let mut parts = Vec::new();
+    if !reconciled.heartbeated.is_empty() {
+        parts.push(format!("heartbeated={}", reconciled.heartbeated.len()));
+    }
+    if !reconciled.leases_recovered.is_empty() {
+        parts.push(format!(
+            "leases_recovered={}",
+            reconciled.leases_recovered.len()
+        ));
+    }
+    if !reconciled.blocked.is_empty() {
+        parts.push(format!("blocked={}", reconciled.blocked.len()));
+    }
+    if !reconciled.unblocked.is_empty() {
+        parts.push(format!("unblocked={}", reconciled.unblocked.len()));
+    }
+    if !reconciled.failed.is_empty() {
+        parts.push(format!("failed={}", reconciled.failed.len()));
+    }
+    if !swept.is_empty() {
+        parts.push(format!("swept={}", swept.len()));
+    }
+    format!("Reconcile pass: {}", parts.join(" "))
 }
 
 fn parse_or_default_human(raw: Option<&str>) -> Result<ActorKind> {

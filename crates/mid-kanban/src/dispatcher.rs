@@ -5,7 +5,7 @@ use crate::service::BoardService;
 use crate::worktree::MergeResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -144,6 +144,24 @@ pub fn classify_herdr_terminal_get(val: &Value) -> SessionState {
     }
 }
 
+/// Card-ownership-aware variant of [`classify_herdr_terminal_get`].
+/// If the terminal carries a `labels.mid_card_id` belonging to a *different* card (address reuse),
+/// returns [`SessionState::NotFound`] so callers never mistake another card's live terminal for
+/// this card's session.
+pub fn classify_herdr_terminal_get_for_card(val: &Value, card_id: &str) -> SessionState {
+    if let Some(owner_card_id) = val
+        .get("labels")
+        .and_then(|l| l.get("mid_card_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && owner_card_id != card_id
+    {
+        return SessionState::NotFound;
+    }
+    classify_herdr_terminal_get(val)
+}
+
 /// Identifiers returned by a `SessionLauncher` when a worker session starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchedSession {
@@ -166,6 +184,36 @@ pub trait SessionLauncher: Send + Sync {
     ) -> Result<LaunchedSession, KanbanError>;
 
     fn session_state(&self, console_session_id: &str) -> Result<SessionState, KanbanError>;
+
+    /// Inspect session state for a specific `card_id`.
+    /// Transports that tag sessions with a card identifier (e.g. `herdr-core` `labels.mid_card_id`
+    /// or Linux `/proc/<pid>/environ` `MID_CARD_ID`) return `SessionState::NotFound` if the
+    /// session address/PID has been reassigned to a different card.
+    fn session_state_for_card(
+        &self,
+        console_session_id: &str,
+        _card_id: &str,
+    ) -> Result<SessionState, KanbanError> {
+        self.session_state(console_session_id)
+    }
+
+    /// Batch-inspect session states for multiple `(card_id, console_session_id)` pairs.
+    /// Transports like `HerdrSessionLauncher` override this to reuse a single RPC connection
+    /// across all active cards instead of spawning one client subprocess per card.
+    fn session_states_for_cards(
+        &self,
+        queries: &[(&str, &str)],
+    ) -> HashMap<String, Result<SessionState, KanbanError>> {
+        queries
+            .iter()
+            .map(|(card_id, sid)| {
+                (
+                    (*card_id).to_string(),
+                    self.session_state_for_card(sid, card_id),
+                )
+            })
+            .collect()
+    }
 
     /// Deliver a follow-up message to an existing live factory-owned session if supported.
     /// Returns `Ok(true)` if delivered, `Ok(false)` if session is not live or transport does not support interactive follow-ups.
@@ -463,6 +511,57 @@ impl SessionLauncher for HerdrSessionLauncher {
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn session_state_for_card(
+        &self,
+        console_session_id: &str,
+        card_id: &str,
+    ) -> Result<SessionState, KanbanError> {
+        match self.call_rpc(
+            "terminal.get",
+            json!({ "terminal": console_session_id }),
+        ) {
+            Ok(val) => Ok(classify_herdr_terminal_get_for_card(&val, card_id)),
+            Err(KanbanError::Harness(msg)) if msg.contains("not_found") => {
+                Ok(SessionState::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn session_states_for_cards(
+        &self,
+        queries: &[(&str, &str)],
+    ) -> HashMap<String, Result<SessionState, KanbanError>> {
+        let mut results = HashMap::with_capacity(queries.len());
+        if queries.is_empty() {
+            return results;
+        }
+        let mut conn = match HerdrRpcClient::connect(&self.config) {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = e.to_string();
+                for (card_id, _) in queries {
+                    results.insert(
+                        (*card_id).to_string(),
+                        Err(KanbanError::Harness(err_msg.clone())),
+                    );
+                }
+                return results;
+            }
+        };
+        for (card_id, sid) in queries {
+            let state = match conn.call("terminal.get", json!({ "terminal": sid })) {
+                Ok(val) => Ok(classify_herdr_terminal_get_for_card(&val, card_id)),
+                Err(KanbanError::Harness(msg)) if msg.contains("not_found") => {
+                    Ok(SessionState::NotFound)
+                }
+                Err(e) => Err(e),
+            };
+            results.insert((*card_id).to_string(), state);
+        }
+        results
     }
 
     fn send_followup(&self, console_session_id: &str, message: &str) -> Result<bool, KanbanError> {
@@ -803,21 +902,52 @@ impl SessionLauncher for DirectProcessLauncher {
             .children
             .lock()
             .map_err(|_| KanbanError::Other("direct launcher mutex poisoned".into()))?;
-        let Some(rec) = map.get_mut(console_session_id) else {
-            return Ok(SessionState::NotFound);
-        };
-        match rec {
-            DirectChildRecord::Exited(code) => Ok(SessionState::Exited { code: *code }),
-            DirectChildRecord::Running(child) => match child.try_wait() {
-                Ok(Some(status)) => {
-                    let code = status.code();
-                    *rec = DirectChildRecord::Exited(code);
-                    Ok(SessionState::Exited { code })
-                }
-                Ok(None) => Ok(SessionState::Running),
-                Err(e) => Err(KanbanError::Io(e)),
-            },
+        if let Some(rec) = map.get_mut(console_session_id) {
+            return match rec {
+                DirectChildRecord::Exited(code) => Ok(SessionState::Exited { code: *code }),
+                DirectChildRecord::Running(child) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let code = status.code();
+                        *rec = DirectChildRecord::Exited(code);
+                        Ok(SessionState::Exited { code })
+                    }
+                    Ok(None) => Ok(SessionState::Running),
+                    Err(e) => Err(KanbanError::Io(e)),
+                },
+            };
         }
+        drop(map);
+        Ok(probe_external_direct_session(console_session_id, None))
+    }
+
+    fn session_state_for_card(
+        &self,
+        console_session_id: &str,
+        card_id: &str,
+    ) -> Result<SessionState, KanbanError> {
+        let mut map = self
+            .children
+            .lock()
+            .map_err(|_| KanbanError::Other("direct launcher mutex poisoned".into()))?;
+        if let Some(rec) = map.get_mut(console_session_id) {
+            return match rec {
+                DirectChildRecord::Exited(code) => Ok(SessionState::Exited { code: *code }),
+                DirectChildRecord::Running(child) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let code = status.code();
+                        *rec = DirectChildRecord::Exited(code);
+                        Ok(SessionState::Exited { code })
+                    }
+                    Ok(None) => Ok(SessionState::Running),
+                    Err(e) => Err(KanbanError::Io(e)),
+                },
+            };
+        }
+        drop(map);
+        Ok(probe_external_direct_session(
+            console_session_id,
+            Some(card_id),
+        ))
     }
 
     fn send_followup(&self, _console_session_id: &str, _message: &str) -> Result<bool, KanbanError> {
@@ -836,8 +966,37 @@ impl SessionLauncher for DirectProcessLauncher {
                 console_session_id.to_string(),
                 DirectChildRecord::Exited(status),
             );
+            return Ok(());
         }
+        drop(map);
+        // Best-effort termination of an external factory direct process across restarts.
+        let _ = terminate_external_direct_session(console_session_id, None);
         Ok(())
+    }
+
+    fn terminate_for_card(
+        &self,
+        console_session_id: &str,
+        card_id: &str,
+        _require_card_label: bool,
+    ) -> Result<bool, KanbanError> {
+        let mut map = self
+            .children
+            .lock()
+            .map_err(|_| KanbanError::Other("direct launcher mutex poisoned".into()))?;
+        if let Some(rec) = map.get_mut(console_session_id) {
+            if let DirectChildRecord::Running(child) = rec {
+                let _ = child.kill();
+                let status = child.wait().ok().and_then(|s| s.code());
+                *rec = DirectChildRecord::Exited(status);
+            }
+            return Ok(true);
+        }
+        drop(map);
+        Ok(terminate_external_direct_session(
+            console_session_id,
+            Some(card_id),
+        ))
     }
 }
 
@@ -890,6 +1049,41 @@ impl SessionLauncher for AutoSessionLauncher {
         } else {
             self.herdr.session_state(console_session_id)
         }
+    }
+
+    fn session_state_for_card(
+        &self,
+        console_session_id: &str,
+        card_id: &str,
+    ) -> Result<SessionState, KanbanError> {
+        if console_session_id.starts_with("direct:") {
+            self.direct.session_state_for_card(console_session_id, card_id)
+        } else {
+            self.herdr.session_state_for_card(console_session_id, card_id)
+        }
+    }
+
+    fn session_states_for_cards(
+        &self,
+        queries: &[(&str, &str)],
+    ) -> HashMap<String, Result<SessionState, KanbanError>> {
+        let mut direct_q = Vec::new();
+        let mut herdr_q = Vec::new();
+        for &(card_id, sid) in queries {
+            if sid.starts_with("direct:") {
+                direct_q.push((card_id, sid));
+            } else {
+                herdr_q.push((card_id, sid));
+            }
+        }
+        let mut out = HashMap::with_capacity(queries.len());
+        if !direct_q.is_empty() {
+            out.extend(self.direct.session_states_for_cards(&direct_q));
+        }
+        if !herdr_q.is_empty() {
+            out.extend(self.herdr.session_states_for_cards(&herdr_q));
+        }
+        out
     }
 
     fn send_followup(&self, console_session_id: &str, message: &str) -> Result<bool, KanbanError> {
@@ -958,6 +1152,32 @@ pub struct DispatchOutcome {
     pub resume_strategy: Option<String>,
 }
 
+/// Summary of a single stateless active-session reconciliation pass across `IN_PROGRESS` cards.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileOutcome {
+    /// Cards whose active lease was renewed on schedule.
+    pub heartbeated: Vec<String>,
+    /// Cards whose lease had already expired (e.g. UI down > `lease_secs` or CLI dispatch
+    /// without `--wait`) but whose session was still live and had its lease recovered.
+    pub leases_recovered: Vec<String>,
+    /// Cards newly marked blocked from live session telemetry (`Blocked` or post-turn `Idle`).
+    pub blocked: Vec<String>,
+    /// Cards auto-unblocked after their live session resumed `Running`.
+    pub unblocked: Vec<String>,
+    /// Cards recorded as failed because their session exited or vanished while still `IN_PROGRESS`.
+    pub failed: Vec<String>,
+}
+
+impl ReconcileOutcome {
+    pub fn is_empty(&self) -> bool {
+        self.heartbeated.is_empty()
+            && self.leases_recovered.is_empty()
+            && self.blocked.is_empty()
+            && self.unblocked.is_empty()
+            && self.failed.is_empty()
+    }
+}
+
 /// Handle for a background heartbeat & exit-code monitor thread.
 pub struct MonitorHandle {
     stop: Arc<AtomicBool>,
@@ -998,11 +1218,18 @@ impl Drop for MonitorHandle {
 pub struct FactoryDispatcher {
     service: Arc<BoardService>,
     launcher: Arc<dyn SessionLauncher>,
+    idle_since: Mutex<HashMap<String, Instant>>,
+    auto_blocked: Mutex<HashSet<String>>,
 }
 
 impl FactoryDispatcher {
     pub fn new(service: Arc<BoardService>, launcher: Arc<dyn SessionLauncher>) -> Self {
-        Self { service, launcher }
+        Self {
+            service,
+            launcher,
+            idle_since: Mutex::new(HashMap::new()),
+            auto_blocked: Mutex::new(HashSet::new()),
+        }
     }
 
     pub fn service(&self) -> &Arc<BoardService> {
@@ -1536,21 +1763,325 @@ impl FactoryDispatcher {
         Ok(enrolled)
     }
 
-    /// Sweep expired leases, terminate any orphaned live sessions belonging to swept cards,
-    /// close any lingering sessions still attached to `DONE` cards, and enroll any unlabeled
-    /// running factory sessions for visibility in `herdr-app`.
+    /// Stateless single-pass reconciliation of all `IN_PROGRESS` cards that have a console session.
+    ///
+    /// For every `IN_PROGRESS` card with a `herdr_session_id`:
+    /// - Batch-queries live session state (verifying card ownership via `mid_card_id` / `MID_CARD_ID`).
+    /// - Renews due leases (and recovers already-expired leases when the session is still live!)
+    ///   while preserving the card's existing `lease_owner`.
+    /// - Syncs blocked / post-turn idle / resumed-running states idempotently.
+    /// - Records a failure if the session exited or vanished while the card remained `IN_PROGRESS`.
+    ///
+    /// Safe to invoke across UI restarts, after CLI dispatches without `--wait`, or from
+    /// `mid-factory board watch` / `sweep` without maintaining per-card monitor threads.
+    pub fn reconcile_active_sessions(&self) -> Result<ReconcileOutcome, KanbanError> {
+        self.reconcile_active_sessions_at(now_epoch_secs(), DEFAULT_IDLE_BLOCK_GRACE)
+    }
+
+    /// Deterministic variant of [`Self::reconcile_active_sessions`] with explicit epoch timestamp
+    /// and post-turn idle grace duration.
+    pub fn reconcile_active_sessions_at(
+        &self,
+        now: i64,
+        idle_block_grace: Duration,
+    ) -> Result<ReconcileOutcome, KanbanError> {
+        let in_progress = self.service.list_cards(Some(CardStatus::InProgress))?;
+        let active_ids: HashSet<&str> = in_progress.iter().map(|c| c.id.as_str()).collect();
+        if let Ok(mut idle) = self.idle_since.lock() {
+            idle.retain(|id, _| active_ids.contains(id.as_str()));
+        }
+        if let Ok(mut auto) = self.auto_blocked.lock() {
+            auto.retain(|id| active_ids.contains(id.as_str()));
+        }
+
+        let monitored: Vec<(&Card, &str)> = in_progress
+            .iter()
+            .filter_map(|card| {
+                let sid = card
+                    .herdr_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some((card, sid))
+            })
+            .collect();
+
+        if monitored.is_empty() {
+            return Ok(ReconcileOutcome::default());
+        }
+
+        let queries: Vec<(&str, &str)> = monitored
+            .iter()
+            .map(|(card, sid)| (card.id.as_str(), *sid))
+            .collect();
+        let states = self.launcher.session_states_for_cards(&queries);
+        let heartbeat_secs = self.service.config().heartbeat_secs.max(1) as i64;
+        let sys = ActorKind::system("dispatcher");
+        let mut outcome = ReconcileOutcome::default();
+
+        for (card, sid) in monitored {
+            let state = match states.get(&card.id) {
+                Some(Ok(st)) => st.clone(),
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        "reconcile_active_sessions skipped card {} session '{}': {}",
+                        card.id,
+                        sid,
+                        e
+                    );
+                    continue;
+                }
+                None => continue,
+            };
+
+            match state {
+                SessionState::Running
+                | SessionState::Blocked { .. }
+                | SessionState::Idle { .. } => {
+                    // 1. Renew lease on schedule, or recover an already-expired lease because the
+                    //    underlying session is still alive (preserving existing lease_owner).
+                    if let Some(owner) = card
+                        .lease_owner
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let lease_expired = card.lease_expires_at.is_some_and(|exp| exp <= now);
+                        let heartbeat_due = card
+                            .heartbeat_at
+                            .is_none_or(|hb| now.saturating_sub(hb) >= heartbeat_secs);
+                        let near_expiry = card
+                            .lease_expires_at
+                            .is_some_and(|exp| exp.saturating_sub(now) <= heartbeat_secs);
+
+                        if lease_expired || heartbeat_due || near_expiry {
+                            match self.service.heartbeat_at(&card.id, owner, now) {
+                                Ok(_) => {
+                                    if lease_expired {
+                                        let _ = self.service.append_event(
+                                            &card.id,
+                                            &sys,
+                                            "lease_recovered",
+                                            &json!({
+                                                "owner": owner,
+                                                "herdr_session_id": sid,
+                                                "previous_lease_expires_at": card.lease_expires_at,
+                                            }),
+                                        );
+                                        outcome.leases_recovered.push(card.id.clone());
+                                    } else {
+                                        outcome.heartbeated.push(card.id.clone());
+                                    }
+                                }
+                                Err(
+                                    KanbanError::InvalidTransition { .. }
+                                    | KanbanError::LeaseConflict { .. },
+                                ) => {
+                                    // Card transitioned concurrently (e.g. submitted for review).
+                                    continue;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "reconcile_active_sessions heartbeat failed for {}: {}",
+                                        card.id,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Synchronize blocked / post-turn idle / resumed-running state.
+                    match state {
+                        SessionState::Running => {
+                            if let Ok(mut idle) = self.idle_since.lock() {
+                                idle.remove(&card.id);
+                            }
+                            let was_auto_blocked = self
+                                .auto_blocked
+                                .lock()
+                                .ok()
+                                .is_some_and(|auto| auto.contains(&card.id));
+                            let stale_auto_block = card.is_blocked
+                                && card.blocked_kind.as_deref() != Some("manual")
+                                && card
+                                    .blocked_at
+                                    .is_some_and(|ts| now.saturating_sub(ts) >= 5);
+                            if card.is_blocked && (was_auto_blocked || stale_auto_block)
+                                && self
+                                    .service
+                                    .unblock_card_at(
+                                        &card.id,
+                                        &sys,
+                                        Some("Agent resumed working"),
+                                        now,
+                                    )
+                                    .is_ok()
+                            {
+                                if let Ok(mut auto) = self.auto_blocked.lock() {
+                                    auto.remove(&card.id);
+                                }
+                                outcome.unblocked.push(card.id.clone());
+                            }
+                        }
+                        SessionState::Blocked { kind, reason } => {
+                            if let Ok(mut idle) = self.idle_since.lock() {
+                                idle.remove(&card.id);
+                            }
+                            let msg = reason
+                                .unwrap_or_else(|| format_blocked_reason(kind.as_deref(), None));
+                            if let Ok(updated) = self.service.block_card_at(
+                                &card.id,
+                                &sys,
+                                &msg,
+                                kind.as_deref(),
+                                now,
+                            ) {
+                                if let Ok(mut auto) = self.auto_blocked.lock() {
+                                    auto.insert(card.id.clone());
+                                }
+                                if !card.is_blocked
+                                    || card.blocked_reason != updated.blocked_reason
+                                    || card.blocked_kind != updated.blocked_kind
+                                {
+                                    outcome.blocked.push(card.id.clone());
+                                }
+                            }
+                        }
+                        SessionState::Idle { turn, reason } => {
+                            let elapsed = self
+                                .idle_since
+                                .lock()
+                                .ok()
+                                .map(|mut idle| {
+                                    idle.entry(card.id.clone())
+                                        .or_insert_with(Instant::now)
+                                        .elapsed()
+                                })
+                                .unwrap_or(Duration::ZERO);
+                            if elapsed >= idle_block_grace {
+                                let msg = reason.unwrap_or_else(|| {
+                                    format!(
+                                        "Waiting for user input (agent idle after turn {turn})"
+                                    )
+                                });
+                                if let Ok(updated) = self.service.block_card_at(
+                                    &card.id,
+                                    &sys,
+                                    &msg,
+                                    Some("waiting_input"),
+                                    now,
+                                ) {
+                                    if let Ok(mut auto) = self.auto_blocked.lock() {
+                                        auto.insert(card.id.clone());
+                                    }
+                                    if !card.is_blocked
+                                        || card.blocked_reason != updated.blocked_reason
+                                        || card.blocked_kind != updated.blocked_kind
+                                    {
+                                        outcome.blocked.push(card.id.clone());
+                                    }
+                                }
+                            }
+                        }
+                        SessionState::Exited { .. } | SessionState::NotFound => unreachable!(),
+                    }
+                }
+                SessionState::Exited { code } => {
+                    if let Ok(mut idle) = self.idle_since.lock() {
+                        idle.remove(&card.id);
+                    }
+                    if let Ok(mut auto) = self.auto_blocked.lock() {
+                        auto.remove(&card.id);
+                    }
+                    // Re-read card in case the process transitioned out of IN_PROGRESS right before exit.
+                    let latest = self.service.get_card(&card.id)?;
+                    if latest.status == CardStatus::InProgress
+                        && latest.herdr_session_id.as_deref() == Some(sid)
+                    {
+                        let reason = match code {
+                            Some(0) => {
+                                "harness process exited with code 0 without transitioning card out of IN_PROGRESS"
+                                    .to_string()
+                            }
+                            Some(c) => format!("harness process crashed with exit code {c}"),
+                            None => {
+                                "harness process terminated by signal without transitioning card"
+                                    .to_string()
+                            }
+                        };
+                        if self.service.record_failure(&card.id, &sys, &reason).is_ok() {
+                            outcome.failed.push(card.id.clone());
+                        }
+                    }
+                }
+                SessionState::NotFound => {
+                    if let Ok(mut idle) = self.idle_since.lock() {
+                        idle.remove(&card.id);
+                    }
+                    if let Ok(mut auto) = self.auto_blocked.lock() {
+                        auto.remove(&card.id);
+                    }
+                    let latest = self.service.get_card(&card.id)?;
+                    if latest.status == CardStatus::InProgress
+                        && latest.herdr_session_id.as_deref() == Some(sid)
+                    {
+                        let reason = format!(
+                            "session '{sid}' vanished while card was IN_PROGRESS"
+                        );
+                        if self.service.record_failure(&card.id, &sys, &reason).is_ok() {
+                            outcome.failed.push(card.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Reconcile active sessions first (recovering leases for live sessions and recording failures
+    /// for exited/vanished sessions), then sweep any remaining expired leases, terminate orphaned
+    /// sessions for swept cards, close lingering `DONE` sessions, and enroll unlabeled sessions
+    /// for `herdr-app` visibility.
     pub fn sweep_and_reconcile(&self) -> Result<Vec<SweepOutcome>, KanbanError> {
-        let outcomes = self.service.sweep_expired_leases()?;
+        self.sweep_and_reconcile_detailed()
+            .map(|(_, outcomes)| outcomes)
+    }
+
+    /// Variant of [`Self::sweep_and_reconcile`] returning both the active-session reconciliation
+    /// summary and any expired-lease sweep outcomes.
+    pub fn sweep_and_reconcile_detailed(
+        &self,
+    ) -> Result<(ReconcileOutcome, Vec<SweepOutcome>), KanbanError> {
+        self.sweep_and_reconcile_detailed_at(now_epoch_secs(), DEFAULT_IDLE_BLOCK_GRACE)
+    }
+
+    /// Deterministic timestamp variant of [`Self::sweep_and_reconcile_detailed`] for testing.
+    pub fn sweep_and_reconcile_detailed_at(
+        &self,
+        now: i64,
+        idle_block_grace: Duration,
+    ) -> Result<(ReconcileOutcome, Vec<SweepOutcome>), KanbanError> {
+        let reconciled = self
+            .reconcile_active_sessions_at(now, idle_block_grace)
+            .unwrap_or_default();
+        let outcomes = self.service.sweep_expired_leases_at(now)?;
         for outcome in &outcomes {
             if let Some(sid) = &outcome.previous_herdr_session_id
-                && self.launcher.session_state(sid).is_ok_and(|st| st.is_live())
+                && self
+                    .launcher
+                    .session_state_for_card(sid, &outcome.card_id)
+                    .is_ok_and(|st| st.is_live())
             {
-                let _ = self.launcher.terminate(sid);
+                let _ = self
+                    .launcher
+                    .terminate_for_card(sid, &outcome.card_id, true);
             }
         }
         let _ = self.reconcile_done_sessions();
         let _ = self.reconcile_visible_sessions();
-        Ok(outcomes)
+        Ok((reconciled, outcomes))
     }
 
     fn launch_claimed_card(
@@ -1689,7 +2220,7 @@ fn monitor_loop(
     idle_block_grace: Duration,
     stop: &AtomicBool,
 ) -> Result<(), KanbanError> {
-    let poll_step = hb_interval.min(Duration::from_millis(50));
+    let poll_step = hb_interval.min(Duration::from_secs(1));
     let mut last_hb = Instant::now();
     let mut idle_since: Option<Instant> = None;
     let mut auto_blocked = false;
@@ -1701,7 +2232,7 @@ fn monitor_loop(
             return Ok(());
         }
 
-        match launcher.session_state(console_session_id)? {
+        match launcher.session_state_for_card(console_session_id, card_id)? {
             SessionState::Running => {
                 idle_since = None;
                 let stale_auto_block = card.is_blocked
@@ -1773,10 +2304,126 @@ fn monitor_loop(
             }
         }
 
-        thread::sleep(poll_step);
+        // Sleep in small slices so MonitorHandle::stop/Drop exits promptly even with a 1s poll_step.
+        let sleep_deadline = Instant::now() + poll_step;
+        while !stop.load(Ordering::Relaxed) {
+            let remaining = sleep_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
     }
 
     Ok(())
+}
+
+fn parse_direct_pid(console_session_id: &str) -> Option<u32> {
+    console_session_id
+        .strip_prefix("direct:")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_is_alive_non_zombie(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close_paren) = stat.rfind(')') else {
+        return false;
+    };
+    let state = stat[close_paren + 1..]
+        .chars()
+        .find(|c| !c.is_ascii_whitespace());
+    !matches!(state, Some('Z' | 'X' | 'x') | None)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_card_id(pid: u32) -> Option<String> {
+    // During an in-place `execve` (e.g. `sh -c "sleep 30"` exec'ing `sleep`), Linux can
+    // momentarily expose an empty `/proc/<pid>/environ` while the new address space is set up.
+    let path = format!("/proc/{pid}/environ");
+    for attempt in 0..4 {
+        let bytes = std::fs::read(&path).ok()?;
+        if !bytes.is_empty() {
+            for entry in bytes.split(|&b| b == 0) {
+                if let Some(val) = entry.strip_prefix(b"MID_CARD_ID=") {
+                    let s = String::from_utf8_lossy(val).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+            return None;
+        }
+        if attempt < 3 {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    None
+}
+
+fn probe_external_direct_session(
+    console_session_id: &str,
+    expected_card_id: Option<&str>,
+) -> SessionState {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(pid) = parse_direct_pid(console_session_id) else {
+            return SessionState::NotFound;
+        };
+        if !linux_pid_is_alive_non_zombie(pid) {
+            return SessionState::NotFound;
+        }
+        let Some(found_card_id) = linux_pid_card_id(pid) else {
+            return SessionState::NotFound;
+        };
+        match expected_card_id {
+            Some(expected) if found_card_id == expected => SessionState::Running,
+            Some(_) => SessionState::NotFound,
+            None => SessionState::Running,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (console_session_id, expected_card_id);
+        SessionState::NotFound
+    }
+}
+
+fn terminate_external_direct_session(
+    console_session_id: &str,
+    expected_card_id: Option<&str>,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(pid) = parse_direct_pid(console_session_id) else {
+            return true;
+        };
+        if !linux_pid_is_alive_non_zombie(pid) {
+            return true;
+        }
+        let Some(found_card_id) = linux_pid_card_id(pid) else {
+            return false;
+        };
+        if let Some(expected) = expected_card_id
+            && found_card_id != expected
+        {
+            return false;
+        }
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (console_session_id, expected_card_id);
+        true
+    }
 }
 
 fn make_session_name(card_id: &str) -> String {

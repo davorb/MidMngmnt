@@ -1,10 +1,12 @@
 use mid_kanban::cli::run_from_args;
 use mid_kanban::{
-    ActorKind, BoardService, BoardSnapshot, CardStatus, ConfigurableHarness, DirectProcessLauncher,
-    DispatchCommand, FactoryConfig, FactoryDispatcher, GateDecision, HarnessAdapter, HarnessConfig,
-    HerdrLauncherConfig, HerdrSessionLauncher, KanbanError, LaunchedSession, NewCardRequest,
-    PromptDelivery, ResourceProfile, ResourceSnapshot, SessionLauncher, SessionState,
-    StaticResourceProbe, WorktreeManager, classify_herdr_terminal_get, evaluate_resource_gate,
+    ActorKind, BoardService, BoardSnapshot, CardStatus, ConfigurableHarness,
+    DEFAULT_IDLE_BLOCK_GRACE, DirectProcessLauncher, DispatchCommand, FactoryConfig,
+    FactoryDispatcher, GateDecision, HarnessAdapter, HarnessConfig, HerdrLauncherConfig,
+    HerdrSessionLauncher, KanbanError, LaunchedSession, NewCardRequest, PromptDelivery,
+    ResourceProfile, ResourceSnapshot, SessionLauncher, SessionState, StaticResourceProbe,
+    WorktreeManager, classify_herdr_terminal_get, classify_herdr_terminal_get_for_card,
+    evaluate_resource_gate, now_epoch_secs,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -2744,4 +2746,271 @@ fn wip_limit_setting_persists_and_never_overrides_resource_gates() {
         "0",
     ]);
     assert!(invalid.is_err());
+}
+
+#[test]
+fn stateless_reconcile_recovers_expired_lease_for_live_session_and_preserves_owner() {
+    let tmp = TempDir::new("reconcile-recover");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.max_wip = 4;
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    // 1. Dispatch a card with CLI-style owner and NO monitor thread (simulating `dispatch` without `--wait`
+    //    or a UI restart).
+    let mut live_req = NewCardRequest::new("Live CLI Card", "Stays alive past 90s", repo.to_string_lossy());
+    live_req.use_worktree = Some(false);
+    live_req.harness = Some("mock".into());
+    let live_card = svc.create_card(live_req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&live_card.id, "factory-worker").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+
+    // 2. Also create a manually claimed card with NO session ID so we verify manual expired leases
+    //    still sweep normally.
+    let mut manual_req = NewCardRequest::new("Manual Claim Card", "No session attached", repo.to_string_lossy());
+    manual_req.use_worktree = Some(false);
+    let manual_card = svc.create_card(manual_req, &ActorKind::human("davor")).unwrap();
+    let claimed_manual = svc
+        .claim_card(&manual_card.id, "manual-worker", &ActorKind::agent("manual-worker"))
+        .unwrap();
+
+    // Simulate UI downtime of 5 minutes (far past the 90s lease window) on a fresh dispatcher instance!
+    let future_now = out.card.lease_expires_at.unwrap().max(claimed_manual.lease_expires_at.unwrap()) + 300;
+    let restarted_dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let (reconciled, swept) = restarted_dispatcher
+        .sweep_and_reconcile_detailed_at(future_now, DEFAULT_IDLE_BLOCK_GRACE)
+        .unwrap();
+
+    // Live session must be recovered (NOT swept, NOT killed) with original lease_owner preserved!
+    assert_eq!(reconciled.leases_recovered, vec![live_card.id.clone()]);
+    assert!(reconciled.failed.is_empty());
+    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
+
+    let after_live = svc.get_card(&live_card.id).unwrap();
+    assert_eq!(after_live.status, CardStatus::InProgress);
+    assert_eq!(after_live.retry_count, 0);
+    assert_eq!(after_live.lease_owner.as_deref(), Some("factory-worker"));
+    assert_eq!(
+        after_live.lease_expires_at,
+        Some(future_now + svc.config().lease_secs as i64)
+    );
+    let live_events = svc.list_card_events(&live_card.id).unwrap();
+    assert!(
+        live_events.iter().any(|e| e.event_type == "lease_recovered"),
+        "expected lease_recovered audit event after recovering expired lease"
+    );
+
+    // Manual claim without a session must still be swept and requeued.
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept[0].card_id, manual_card.id);
+    assert_eq!(svc.get_card(&manual_card.id).unwrap().status, CardStatus::Todo);
+}
+
+#[test]
+fn stateless_reconcile_syncs_blocked_idle_running_and_records_exit_or_reassigned_label() {
+    // 1. Verify card-ownership label check guards against terminal address reuse.
+    let reused_term = serde_json::json!({
+        "state": "live",
+        "turn": 1,
+        "labels": { "mid_card_id": "card-other" },
+        "status": { "state": "working" }
+    });
+    assert_eq!(
+        classify_herdr_terminal_get_for_card(&reused_term, "card-mine"),
+        SessionState::NotFound
+    );
+    assert_eq!(
+        classify_herdr_terminal_get_for_card(&reused_term, "card-other"),
+        SessionState::Running
+    );
+
+    // 2. End-to-end stateless reconciliation lifecycle (heartbeat, block, unblock, idle grace, exit).
+    let tmp = TempDir::new("reconcile-lifecycle");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new("Stateless Lifecycle", "Watch without monitor thread", repo.to_string_lossy());
+    req.use_worktree = Some(false);
+    req.harness = Some("mock".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "worker-stateless").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+    let t0 = now_epoch_secs();
+
+    // Advance past heartbeat_secs -> regular heartbeat renewal (not lease_recovered).
+    let rec_hb = dispatcher
+        .reconcile_active_sessions_at(t0 + 40, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec_hb.heartbeated, vec![card.id.clone()]);
+    assert!(rec_hb.leases_recovered.is_empty());
+
+    // Session transitions to Blocked -> stateless reconcile marks card blocked.
+    launcher.set_state(
+        &sid,
+        SessionState::Blocked {
+            kind: Some("permission".into()),
+            reason: Some("Approve cargo test".into()),
+        },
+    );
+    let rec_blk = dispatcher
+        .reconcile_active_sessions_at(t0 + 42, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec_blk.blocked, vec![card.id.clone()]);
+    let blocked_card = svc.get_card(&card.id).unwrap();
+    assert!(blocked_card.is_blocked);
+    assert_eq!(blocked_card.blocked_kind.as_deref(), Some("permission"));
+
+    // Session resumes Running -> stateless reconcile auto-unblocks card.
+    launcher.set_state(&sid, SessionState::Running);
+    let rec_unblk = dispatcher
+        .reconcile_active_sessions_at(t0 + 44, Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(rec_unblk.unblocked, vec![card.id.clone()]);
+    assert!(!svc.get_card(&card.id).unwrap().is_blocked);
+
+    // Session goes Idle -> first pass records idle_since; second pass past grace marks blocked.
+    launcher.set_state(
+        &sid,
+        SessionState::Idle {
+            turn: 2,
+            reason: Some("Waiting for user choice".into()),
+        },
+    );
+    let rec_idle1 = dispatcher
+        .reconcile_active_sessions_at(t0 + 46, Duration::from_millis(25))
+        .unwrap();
+    assert!(rec_idle1.blocked.is_empty());
+    thread::sleep(Duration::from_millis(35));
+    let rec_idle2 = dispatcher
+        .reconcile_active_sessions_at(t0 + 47, Duration::from_millis(25))
+        .unwrap();
+    assert_eq!(rec_idle2.blocked, vec![card.id.clone()]);
+    assert_eq!(
+        svc.get_card(&card.id).unwrap().blocked_kind.as_deref(),
+        Some("waiting_input")
+    );
+
+    // Session crashes (exit code 1) while IN_PROGRESS -> stateless reconcile records failure & requeues.
+    launcher.set_state(&sid, SessionState::Exited { code: Some(1) });
+    let rec_fail = dispatcher
+        .reconcile_active_sessions_at(t0 + 50, Duration::from_millis(25))
+        .unwrap();
+    assert_eq!(rec_fail.failed, vec![card.id.clone()]);
+    let failed_card = svc.get_card(&card.id).unwrap();
+    assert_eq!(failed_card.status, CardStatus::Todo);
+    assert_eq!(failed_card.retry_count, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_process_launcher_recovers_live_session_and_detects_exit_across_restart() {
+    let tmp = TempDir::new("direct-restart");
+    let repo = init_temp_git_repo(tmp.path());
+    let mut cfg = test_config(tmp.path());
+    cfg.harnesses.insert(
+        "sleep-direct".to_string(),
+        HarnessConfig {
+            name: "sleep-direct".to_string(),
+            executable: "sh".to_string(),
+            args_template: vec!["-c".into(), "sleep 30".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        },
+    );
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+
+    // Process #1 launches a direct child and exits (dropping DirectProcessLauncher #1's in-memory map).
+    let launcher1 = Arc::new(DirectProcessLauncher::new());
+    let disp1 = FactoryDispatcher::new(Arc::clone(&svc), launcher1.clone());
+    let mut req = NewCardRequest::new("Direct Restart Card", "Survive restart", repo.to_string_lossy());
+    req.use_worktree = Some(false);
+    req.harness = Some("sleep-direct".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = disp1.dispatch_card(&card.id, "cli-owner").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+    assert!(sid.starts_with("direct:"));
+
+    // Process #2 starts fresh with an EMPTY DirectProcessLauncher!
+    let launcher2 = Arc::new(DirectProcessLauncher::new());
+    let disp2 = FactoryDispatcher::new(Arc::clone(&svc), launcher2.clone());
+
+    // Ownership verification: wrong card_id must NOT match this PID.
+    assert_eq!(
+        launcher2.session_state_for_card(&sid, "card-wrong").unwrap(),
+        SessionState::NotFound
+    );
+    assert_eq!(
+        launcher2.session_state_for_card(&sid, &card.id).unwrap(),
+        SessionState::Running
+    );
+
+    // Simulate >90s downtime before Process #2 runs sweep_and_reconcile: live PID recovers lease!
+    let future_now = out.card.lease_expires_at.unwrap() + 240;
+    let (reconciled, swept) = disp2
+        .sweep_and_reconcile_detailed_at(future_now, DEFAULT_IDLE_BLOCK_GRACE)
+        .unwrap();
+    assert_eq!(reconciled.leases_recovered, vec![card.id.clone()]);
+    assert!(swept.is_empty());
+    assert_eq!(svc.get_card(&card.id).unwrap().status, CardStatus::InProgress);
+
+    // Terminate the child via Process #2 (verifying MID_CARD_ID guard).
+    assert!(!launcher2.terminate_for_card(&sid, "card-wrong", true).unwrap());
+    assert!(launcher2.terminate_for_card(&sid, &card.id, true).unwrap());
+
+    // Wait briefly for OS termination (reaped via launcher1 or observed as zombie/gone via /proc).
+    let mut exited = false;
+    for _ in 0..40 {
+        let _ = launcher1.session_state(&sid);
+        if launcher2.session_state_for_card(&sid, &card.id).unwrap() == SessionState::NotFound {
+            exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(exited, "terminated direct process should report NotFound on fresh launcher");
+
+    // Next stateless reconcile detects the vanished process and requeues the card cleanly.
+    let rec_after_exit = disp2.reconcile_active_sessions().unwrap();
+    assert_eq!(rec_after_exit.failed, vec![card.id.clone()]);
+    let final_card = svc.get_card(&card.id).unwrap();
+    assert_eq!(final_card.status, CardStatus::Todo);
+    assert_eq!(final_card.retry_count, 1);
+}
+
+#[test]
+fn cli_board_watch_once_reports_reconcile_and_sweep_json() {
+    let tmp = TempDir::new("cli-watch");
+    let state_str = tmp.path().join("state").to_string_lossy().to_string();
+
+    let out = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_str,
+        "--host-id",
+        "watch-host",
+        "--direct",
+        "board",
+        "watch",
+        "--once",
+        "--json",
+    ])
+    .unwrap();
+    let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(val["reconciled"]["heartbeated"].is_array());
+    assert!(val["reconciled"]["leases_recovered"].is_array());
+    assert!(val["swept"].is_array());
 }
