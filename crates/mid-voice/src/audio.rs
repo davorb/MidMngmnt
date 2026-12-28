@@ -416,6 +416,16 @@ impl AudioOutput {
             st.voice_queue.clear();
         }
     }
+
+    pub fn has_pending_voice(&self) -> bool {
+        if self._stream.is_none() {
+            return false;
+        }
+        self.state
+            .lock()
+            .map(|st| !st.voice_queue.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 fn fill_output_f32(
@@ -583,34 +593,6 @@ pub fn synth_tone_buffer(freqs_ms: &[(f32, u32)], volume: f32) -> Vec<f32> {
             };
             out.push(s);
         }
-    }
-    out
-}
-
-/// Synthesize deadpan 90s retro formant speech bursts matching the cadence of `text`.
-/// Used as a built-in zero-dependency local TTS fallback when Piper/Kokoro/espeak aren't installed.
-pub fn synth_retro_intercom_speech(text: &str) -> Vec<f32> {
-    let sr = 22_050.0f32;
-    let mut out = Vec::new();
-    let words: Vec<&str> = text.split_whitespace().take(18).collect();
-    for (w_idx, word) in words.iter().enumerate() {
-        let syllables = word.len().clamp(2, 7);
-        for s_idx in 0..syllables {
-            let b = word.as_bytes()[s_idx % word.len()] as f32;
-            let f0 = 118.0 + ((b + (w_idx as f32) * 7.0) % 28.0);
-            let f1 = 420.0 + (b % 5.0) * 95.0;
-            let dur_samples = (sr * 0.068) as usize;
-            for i in 0..dur_samples {
-                let t = i as f32 / sr;
-                let env = (std::f32::consts::PI * (i as f32 / dur_samples as f32)).sin();
-                let carrier = (t * f0 * std::f32::consts::TAU).sin()
-                    + 0.45 * (t * f0 * 2.0 * std::f32::consts::TAU).sin()
-                    + 0.25 * (t * f1 * std::f32::consts::TAU).sin();
-                out.push(carrier * env * 0.12);
-            }
-            out.resize(out.len() + (sr * 0.015) as usize, 0.0);
-        }
-        out.resize(out.len() + (sr * 0.055) as usize, 0.0);
     }
     out
 }

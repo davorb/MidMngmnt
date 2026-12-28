@@ -76,7 +76,7 @@ struct SpeechQueueState {
 }
 
 /// Non-blocking coordinator for local microphone capture, Whisper STT,
-/// local Piper/Kokoro/Retro TTS, local Ollama/rule text helper, and ambient office hum.
+/// local KittenTTS/Piper/Kokoro TTS, local Ollama/rule text helper, and ambient office hum.
 pub struct VoiceEngine {
     cmd_tx: Sender<VoiceCmd>,
     ev_rx: Receiver<VoiceEvent>,
@@ -90,7 +90,7 @@ pub struct VoiceEngine {
     active_mic: Option<MicCapture>,
     stt_backend: String,
     has_real_stt: bool,
-    tts_backend: String,
+    tts: Arc<AutoLocalTts>,
     helper_backend: String,
     hum_enabled: bool,
 }
@@ -128,6 +128,7 @@ impl VoiceEngine {
         let w_tts_enabled = Arc::clone(&tts_enabled);
         let w_speech_gen = Arc::clone(&speech_gen);
         let w_speech_queue = Arc::clone(&speech_queue);
+        let w_tts = Arc::clone(&tts);
         thread::Builder::new()
             .name("mid-voice-worker".into())
             .spawn(move || {
@@ -140,7 +141,7 @@ impl VoiceEngine {
                     w_speech_gen,
                     w_speech_queue,
                     stt,
-                    tts,
+                    w_tts,
                     helper,
                     enable_audio_output,
                 )
@@ -160,7 +161,7 @@ impl VoiceEngine {
             active_mic: None,
             stt_backend,
             has_real_stt,
-            tts_backend,
+            tts,
             helper_backend,
             hum_enabled: enable_audio_output,
         }
@@ -171,7 +172,7 @@ impl VoiceEngine {
     }
 
     pub fn tts_backend(&self) -> &str {
-        &self.tts_backend
+        self.tts.backend_name()
     }
 
     pub fn helper_backend(&self) -> &str {
@@ -394,6 +395,12 @@ fn run_voice_worker(
     enable_audio_output: bool,
 ) {
     let audio_out = if enable_audio_output {
+        if tts.uses_builtin_neural() {
+            let warmup_tts = Arc::clone(&tts);
+            let _ = thread::Builder::new()
+                .name("mid-tts-warmup".into())
+                .spawn(move || warmup_tts.prepare());
+        }
         Some(AudioOutput::open_with_controls(
             true,
             Arc::clone(&tts_enabled),
