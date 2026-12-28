@@ -2197,13 +2197,14 @@ fn draw_bottom_right_minimap(
                         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
                         let painter = ui.painter_at(rect);
 
-                        // Auto-scale diamond isometric projection dynamically to `layout.min_x..max_x`
-                        // and `layout.min_z..max_z` so expanded multi-host offices always fit neatly!
+                        // Auto-scale diamond isometric projection dynamically to encompass the Main
+                        // Office Building, Executive Corridor, and separate CFO Executive Building!
+                        let world_b = state.layout.world_bounds();
                         let raw_corners = [
-                            (state.layout.min_x, state.layout.min_z),
-                            (state.layout.max_x, state.layout.min_z),
-                            (state.layout.max_x, state.layout.max_z),
-                            (state.layout.min_x, state.layout.max_z),
+                            (world_b.min_x, world_b.min_z),
+                            (world_b.max_x, world_b.min_z),
+                            (world_b.max_x, world_b.max_z),
+                            (world_b.min_x, world_b.max_z),
                         ];
                         let mut min_u = f32::INFINITY;
                         let mut max_u = f32::NEG_INFINITY;
@@ -2259,7 +2260,21 @@ fn draw_bottom_right_minimap(
                             Stroke::new(0.8, Color32::from_rgb(138, 138, 128)),
                         ));
 
-                        // CFO Executive Office floor diamond + gold CFO marker
+                        // Executive Skybridge Corridor linking Main Building to CFO Building
+                        let corr_b = state.layout.cfo_corridor.bounds;
+                        let corr_pts = [
+                            project_iso(corr_b.min_x, corr_b.min_z),
+                            project_iso(corr_b.max_x, corr_b.min_z),
+                            project_iso(corr_b.max_x, corr_b.max_z),
+                            project_iso(corr_b.min_x, corr_b.max_z),
+                        ];
+                        painter.add(egui::Shape::convex_polygon(
+                            corr_pts.to_vec(),
+                            Color32::from_rgb(56, 68, 60),
+                            Stroke::new(0.9, Color32::from_rgb(174, 148, 86)),
+                        ));
+
+                        // Separate CFO Executive Building floor diamond + gold CFO marker
                         let cfo_b = state.layout.cfo_office.bounds;
                         let cfo_pts = [
                             project_iso(cfo_b.min_x, cfo_b.min_z),
@@ -2471,7 +2486,7 @@ fn draw_bottom_right_minimap(
                             );
                             if cfo_pos.distance(hover_pos) < 16.0 {
                                 resp.clone().on_hover_text(
-                                    "CFO Office [O] — Click to visit, double-click for Analytics Briefing",
+                                    "CFO Executive Building [O] — Click to cross corridor, double-click for Analytics Briefing",
                                 );
                             } else if kb_pos.distance(hover_pos) < 14.0 {
                                 resp.clone().on_hover_text(
