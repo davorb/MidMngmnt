@@ -14,6 +14,8 @@ const HEADER_BG: Color32 = Color32::from_rgb(13, 18, 24);
 const COLUMN_BG: Color32 = Color32::from_rgb(14, 19, 25);
 const CARD_BG: Color32 = Color32::from_rgb(20, 27, 35);
 const CARD_BG_SELECTED: Color32 = Color32::from_rgb(26, 40, 56);
+const CARD_BG_BLOCKED: Color32 = Color32::from_rgb(66, 20, 22);
+const CARD_BG_BLOCKED_SELECTED: Color32 = Color32::from_rgb(92, 26, 30);
 const INSPECTOR_BG: Color32 = Color32::from_rgb(13, 18, 24);
 const MODAL_BG: Color32 = Color32::from_rgb(12, 18, 24);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 50, 62);
@@ -26,6 +28,7 @@ const COL_PROG: Color32 = Color32::from_rgb(242, 194, 78);
 const COL_REV: Color32 = Color32::from_rgb(176, 132, 248);
 const COL_DONE: Color32 = Color32::from_rgb(82, 224, 134);
 const COL_RED: Color32 = Color32::from_rgb(244, 96, 86);
+const COL_RED_SOFT: Color32 = Color32::from_rgb(252, 178, 172);
 const COL_PHOSPHOR: Color32 = Color32::from_rgb(126, 246, 168);
 
 const HARNESS_PRESETS: [&str; 4] = ["agy", "claude", "codex", "mock"];
@@ -159,23 +162,28 @@ pub struct KanbanUiState {
     pub last_status_banner: Option<String>,
 }
 
-/// Find a live terminal session ID in `sessions` matching a card's `herdr_session_id`.
-pub fn match_live_terminal_session<'a>(
+/// Find a live `AgentSession` in `sessions` matching a card's `herdr_session_id`.
+pub fn find_live_terminal_session<'a>(
     card: &Card,
     sessions: &'a [AgentSession],
-) -> Option<&'a str> {
+) -> Option<&'a AgentSession> {
     let raw = card.herdr_session_id.as_deref()?.trim();
     if raw.is_empty() || raw.starts_with("direct:") {
         return None;
     }
     if let Some(exact) = sessions.iter().find(|s| s.id == raw) {
-        return Some(exact.id.as_str());
+        return Some(exact);
     }
     let suffix = format!("/{raw}");
-    if let Some(suff) = sessions.iter().find(|s| s.id.ends_with(&suffix)) {
-        return Some(suff.id.as_str());
-    }
-    None
+    sessions.iter().find(|s| s.id.ends_with(&suffix))
+}
+
+/// Find a live terminal session ID in `sessions` matching a card's `herdr_session_id`.
+pub fn match_live_terminal_session<'a>(
+    card: &Card,
+    sessions: &'a [AgentSession],
+) -> Option<&'a str> {
+    find_live_terminal_session(card, sessions).map(|s| s.id.as_str())
 }
 
 /// Render the full-screen retro corporate-slate Kanban Software Factory workspace.
@@ -243,7 +251,8 @@ pub fn draw_fullscreen_kanban_workspace(
                 let preferred = snap
                     .cards
                     .iter()
-                    .find(|c| c.status == CardStatus::InReview)
+                    .find(|c| c.is_blocked)
+                    .or_else(|| snap.cards.iter().find(|c| c.status == CardStatus::InReview))
                     .or_else(|| snap.cards.iter().find(|c| c.needs_human_attention))
                     .or_else(|| snap.cards.iter().find(|c| c.status == CardStatus::InProgress))
                     .or_else(|| snap.cards.first())
@@ -366,6 +375,13 @@ fn draw_kanban_header(
                         &format!("WIP: {}/{}", snap.summary.in_progress, snap.max_wip),
                         wip_col,
                     );
+                    if snap.summary.blocked > 0 {
+                        badge_pill(
+                            ui,
+                            &format!("! BLOCKED: {}", snap.summary.blocked),
+                            COL_RED,
+                        );
+                    }
                     if snap.summary.needs_attention > 0 {
                         badge_pill(
                             ui,
@@ -517,17 +533,29 @@ fn draw_kanban_column(
                     for card in col_cards {
                         let is_selected =
                             ui_state.selected_card_id.as_deref() == Some(card.id.as_str());
-                        let stroke_col = if card.needs_human_attention {
+                        let fill_col = match (card.is_blocked, is_selected) {
+                            (true, true) => CARD_BG_BLOCKED_SELECTED,
+                            (true, false) => CARD_BG_BLOCKED,
+                            (false, true) => CARD_BG_SELECTED,
+                            (false, false) => CARD_BG,
+                        };
+                        let stroke_col = if card.is_blocked || card.needs_human_attention {
                             COL_RED
                         } else if is_selected {
                             accent
                         } else {
                             BORDER_SUBTLE
                         };
-                        let stroke_w = if is_selected { 1.8 } else { 1.0 };
+                        let stroke_w = if card.is_blocked {
+                            if is_selected { 2.2 } else { 1.6 }
+                        } else if is_selected {
+                            1.8
+                        } else {
+                            1.0
+                        };
 
                         let resp = Frame::new()
-                            .fill(if is_selected { CARD_BG_SELECTED } else { CARD_BG })
+                            .fill(fill_col)
                             .stroke(Stroke::new(stroke_w, stroke_col))
                             .corner_radius(CornerRadius::same(3))
                             .inner_margin(Margin::symmetric(8, 7))
@@ -537,11 +565,27 @@ fn draw_kanban_column(
                                     ui.label(
                                         RichText::new(short_card_id(&card.id))
                                             .font(FontId::monospace(9.5))
-                                            .color(TEXT_MUTED),
+                                            .color(if card.is_blocked {
+                                                COL_RED_SOFT
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            if card.is_blocked {
+                                                let blk_tag = match card.blocked_kind.as_deref() {
+                                                    Some(k) if !k.is_empty() && k != "blocked" => {
+                                                        format!(
+                                                            "BLOCKED:{}",
+                                                            k.to_ascii_uppercase()
+                                                        )
+                                                    }
+                                                    _ => "BLOCKED".to_string(),
+                                                };
+                                                mini_tag(ui, &blk_tag, COL_RED);
+                                            }
                                             if card.needs_human_attention {
                                                 mini_tag(ui, "! ATTN", COL_RED);
                                             }
@@ -565,6 +609,19 @@ fn draw_kanban_column(
                                         .strong()
                                         .color(TEXT_BRIGHT),
                                 );
+                                if card.is_blocked
+                                    && let Some(reason) = card
+                                        .blocked_reason
+                                        .as_deref()
+                                        .filter(|r| !r.trim().is_empty())
+                                {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(truncate_right(reason, 68))
+                                            .font(FontId::monospace(9.5))
+                                            .color(COL_RED_SOFT),
+                                    );
+                                }
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     mini_tag(ui, &card.harness, COL_TODO);
@@ -646,9 +703,12 @@ fn draw_card_inspector(
                 .id_salt("kanban_inspector_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Header: Title + Status Badge + Attention Banner
+                    // Header: Title + Status Badge + Blocked / Attention Banners
                     ui.horizontal(|ui| {
                         badge_pill(ui, card.status.display_label(), accent);
+                        if card.is_blocked {
+                            badge_pill(ui, "BLOCKED", COL_RED);
+                        }
                         ui.label(
                             RichText::new(&card.id)
                                 .font(FontId::monospace(10.0))
@@ -662,6 +722,46 @@ fn draw_card_inspector(
                             .strong()
                             .color(TEXT_BRIGHT),
                     );
+
+                    if card.is_blocked {
+                        ui.add_space(4.0);
+                        Frame::new()
+                            .fill(CARD_BG_BLOCKED)
+                            .stroke(Stroke::new(1.4, COL_RED))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 2.0).max(100.0));
+                                let kind_lbl = card
+                                    .blocked_kind
+                                    .as_deref()
+                                    .filter(|k| !k.trim().is_empty())
+                                    .map(|k| format!(" [{}]", k.to_ascii_uppercase()))
+                                    .unwrap_or_default();
+                                let age_lbl = card
+                                    .blocked_at
+                                    .map(|ts| format!(" ({})", format_age(now_epoch, ts)))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(format!("! AGENT BLOCKED{kind_lbl}{age_lbl}"))
+                                        .font(FontId::monospace(10.5))
+                                        .strong()
+                                        .color(COL_RED),
+                                );
+                                if let Some(reason) = card
+                                    .blocked_reason
+                                    .as_deref()
+                                    .filter(|r| !r.trim().is_empty())
+                                {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(reason)
+                                            .font(FontId::monospace(10.0))
+                                            .color(COL_RED_SOFT),
+                                    );
+                                }
+                            });
+                    }
 
                     if card.needs_human_attention {
                         ui.add_space(4.0);
@@ -774,12 +874,34 @@ fn draw_card_inspector(
 
                     // Attach Live Terminal button when `herdr_session_id` matches a live session.
                     if let Some(live_sid) = match_live_terminal_session(card, sessions) {
-                        if action_btn(
-                            ui,
-                            &format!("[ATTACH LIVE TERMINAL: {live_sid}]"),
-                            COL_PHOSPHOR,
-                        ) {
+                        let attach_lbl = if card.is_blocked {
+                            format!("[ATTACH LIVE TERMINAL TO UNBLOCK: {live_sid}]")
+                        } else {
+                            format!("[ATTACH LIVE TERMINAL: {live_sid}]")
+                        };
+                        let attach_col = if card.is_blocked {
+                            COL_RED
+                        } else {
+                            COL_PHOSPHOR
+                        };
+                        if action_btn(ui, &attach_lbl, attach_col) {
                             actions.push(HudAction::KanbanAttachTerminal(live_sid.to_string()));
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    // Manual Block / Unblock toggle for IN_PROGRESS cards.
+                    if card.is_blocked {
+                        if action_btn(ui, "[CLEAR BLOCKED FLAG]", COL_DONE) {
+                            actions.push(HudAction::KanbanUnblockCard(card.id.clone()));
+                        }
+                        ui.add_space(4.0);
+                    } else if card.status == CardStatus::InProgress {
+                        if action_btn(ui, "[MARK BLOCKED]", COL_RED) {
+                            actions.push(HudAction::KanbanBlockCard {
+                                card_id: card.id.clone(),
+                                reason: "Marked blocked in Kanban UI".to_string(),
+                            });
                         }
                         ui.add_space(4.0);
                     }
@@ -833,7 +955,12 @@ fn draw_card_inspector(
                                         .hint_text("e.g. LGTM, tests verified"),
                                 );
                                 ui.add_space(4.0);
-                                if action_btn(ui, "[APPROVE -> DONE]", COL_DONE) {
+                                let approve_label = if card.branch_name.is_some() {
+                                    format!("[APPROVE & MERGE -> {}]", card.base_branch)
+                                } else {
+                                    "[APPROVE -> DONE]".to_string()
+                                };
+                                if action_btn(ui, &approve_label, COL_DONE) {
                                     let note = ui_state.approve_note.trim();
                                     actions.push(HudAction::KanbanApproveCard {
                                         card_id: card.id.clone(),
@@ -908,15 +1035,17 @@ fn draw_card_inspector(
                         for ev in card_events.iter().rev() {
                             let ev_col = match ev.event_type.as_str() {
                                 "approved"
+                                | "branch_merged"
                                 | "worktree_cleaned"
-                                | "session_closed"
-                                | "branch_merged" => COL_DONE,
+                                | "card_unblocked"
+                                | "session_closed" => COL_DONE,
                                 "rejected"
                                 | "failed"
                                 | "execution_failed"
                                 | "lease_expired"
                                 | "needs_human_attention"
                                 | "resume_attempt_failed"
+                                | "card_blocked"
                                 | "session_close_failed"
                                 | "merge_failed" => COL_RED,
                                 "submitted_for_review" | "review_submitted" => COL_REV,
@@ -1278,6 +1407,20 @@ fn truncate_left(s: &str, max_chars: usize) -> String {
         let skip = count.saturating_sub(max_chars.saturating_sub(3));
         let tail: String = s.chars().skip(skip).collect();
         format!("...{tail}")
+    }
+}
+
+fn truncate_right(s: &str, max_chars: usize) -> String {
+    let single_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        single_line
+    } else {
+        let head: String = single_line
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
+        format!("{head}...")
     }
 }
 

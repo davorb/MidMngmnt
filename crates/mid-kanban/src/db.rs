@@ -113,12 +113,14 @@ impl KanbanStore {
                 use_worktree, worktree_path, branch_name, weight, est_ram_gb, est_vram_gb,
                 herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
                 heartbeat_at, retry_count, max_retries, needs_human_attention,
+                is_blocked, blocked_reason, blocked_kind, blocked_at,
                 created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, 'TODO', ?7,
                 ?8, NULL, NULL, ?9, ?10, ?11,
                 NULL, NULL, NULL, NULL,
                 NULL, 0, ?12, 0,
+                0, NULL, NULL, NULL,
                 ?13, ?13
             )",
             params![
@@ -446,6 +448,10 @@ impl KanbanStore {
                 lease_owner = ?1,
                 lease_expires_at = ?2,
                 heartbeat_at = ?3,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
                 updated_at = ?3
              WHERE id = ?4 AND status = 'TODO'",
             params![owner, lease_expires_at, now, chosen.id],
@@ -706,6 +712,10 @@ impl KanbanStore {
                 status = 'IN_REVIEW',
                 lease_owner = NULL,
                 lease_expires_at = NULL,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
                 updated_at = ?1
              WHERE id = ?2",
             params![now, card_id],
@@ -767,6 +777,10 @@ impl KanbanStore {
                 lease_expires_at = NULL,
                 retry_count = ?1,
                 needs_human_attention = ?2,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
                 updated_at = ?3
              WHERE id = ?4",
             params![
@@ -787,6 +801,122 @@ impl KanbanStore {
                 "retry_count": new_retry_count,
                 "max_retries": card.max_retries,
                 "needs_human_attention": needs_attention,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Mark an `IN_PROGRESS` card as blocked (e.g., waiting for user input or permission).
+    /// Idempotent when already blocked with the same reason and kind so periodic monitors do
+    /// not spam `card_events`.
+    pub fn set_blocked(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        kind: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let trimmed_reason = reason.trim();
+        let effective_reason = if trimmed_reason.is_empty() {
+            "Agent is blocked waiting for input"
+        } else {
+            trimmed_reason
+        };
+        let effective_kind = kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "only IN_PROGRESS cards can be marked blocked".into(),
+            });
+        }
+
+        if card.is_blocked
+            && card.blocked_reason.as_deref() == Some(effective_reason)
+            && card.blocked_kind == effective_kind
+        {
+            return Ok(card);
+        }
+
+        let blocked_at = card.blocked_at.unwrap_or(now);
+        tx.execute(
+            "UPDATE cards SET
+                is_blocked = 1,
+                blocked_reason = ?1,
+                blocked_kind = ?2,
+                blocked_at = ?3,
+                updated_at = ?4
+             WHERE id = ?5",
+            params![effective_reason, effective_kind, blocked_at, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "card_blocked",
+            &json!({
+                "reason": effective_reason,
+                "kind": effective_kind,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Clear the blocked flag on a card. Idempotent when the card is not currently blocked.
+    pub fn clear_blocked(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if !card.is_blocked {
+            return Ok(card);
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "card_unblocked",
+            &json!({
+                "previous_reason": card.blocked_reason,
+                "previous_kind": card.blocked_kind,
+                "note": note.map(str::trim).filter(|s| !s.is_empty()),
             }),
             now,
         )?;
@@ -831,6 +961,10 @@ impl KanbanStore {
                 lease_owner = NULL,
                 lease_expires_at = NULL,
                 needs_human_attention = 0,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
                 updated_at = ?1
              WHERE id = ?2",
             params![now, card_id],
@@ -896,6 +1030,10 @@ impl KanbanStore {
             "UPDATE cards SET
                 status = 'IN_PROGRESS',
                 needs_human_attention = 0,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
                 lease_owner = ?1,
                 lease_expires_at = ?2,
                 heartbeat_at = ?3,
@@ -955,6 +1093,10 @@ impl KanbanStore {
             "UPDATE cards SET
                 status = 'TODO',
                 needs_human_attention = 0,
+                is_blocked = 0,
+                blocked_reason = NULL,
+                blocked_kind = NULL,
+                blocked_at = NULL,
                 retry_count = 0,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
@@ -1019,6 +1161,10 @@ impl KanbanStore {
                     lease_expires_at = NULL,
                     retry_count = ?1,
                     needs_human_attention = ?2,
+                    is_blocked = 0,
+                    blocked_reason = NULL,
+                    blocked_kind = NULL,
+                    blocked_at = NULL,
                     updated_at = ?3
                  WHERE id = ?4",
                 params![
@@ -1076,6 +1222,9 @@ impl KanbanStore {
                 CardStatus::InReview => s.in_review += 1,
                 CardStatus::Done => s.done += 1,
             }
+            if c.is_blocked {
+                s.blocked += 1;
+            }
             if c.needs_human_attention {
                 s.needs_attention += 1;
             }
@@ -1095,6 +1244,7 @@ const SELECT_CARD_COLS: &str = "SELECT
     use_worktree, worktree_path, branch_name, weight, est_ram_gb, est_vram_gb,
     herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
     heartbeat_at, retry_count, max_retries, needs_human_attention,
+    is_blocked, blocked_reason, blocked_kind, blocked_at,
     created_at, updated_at";
 
 fn get_card_in_tx(tx: &rusqlite::Transaction<'_>, card_id: &str) -> Result<Card, KanbanError> {
@@ -1159,8 +1309,12 @@ fn row_to_card(row: &Row<'_>) -> rusqlite::Result<Card> {
         retry_count: row.get::<_, i64>(19)?.max(0) as u32,
         max_retries: row.get::<_, i64>(20)?.max(0) as u32,
         needs_human_attention: row.get::<_, i64>(21)? != 0,
-        created_at: row.get(22)?,
-        updated_at: row.get(23)?,
+        is_blocked: row.get::<_, i64>(22)? != 0,
+        blocked_reason: row.get(23)?,
+        blocked_kind: row.get(24)?,
+        blocked_at: row.get(25)?,
+        created_at: row.get(26)?,
+        updated_at: row.get(27)?,
     })
 }
 
@@ -1240,6 +1394,19 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
+    if current < 2 {
+        tx.execute_batch(
+            "ALTER TABLE cards ADD COLUMN is_blocked INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE cards ADD COLUMN blocked_reason TEXT;
+             ALTER TABLE cards ADD COLUMN blocked_kind TEXT;
+             ALTER TABLE cards ADD COLUMN blocked_at INTEGER;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
             params![now_epoch_secs()],
         )?;
     }

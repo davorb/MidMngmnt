@@ -5,7 +5,7 @@ use crate::model::{
     NewCardRequest, PragmaStatus, SweepOutcome, UpdateCardRequest,
 };
 use crate::resources::{ResourceProbe, ResourceSnapshot, SystemResourceProbe};
-use crate::worktree::{MergeOutcome, WorktreeManager};
+use crate::worktree::{MergeResult, WorktreeManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -193,9 +193,58 @@ impl BoardService {
             .record_failure(card_id, actor, reason, now_epoch_secs())
     }
 
+    /// Mark an `IN_PROGRESS` card as blocked (e.g., waiting for user input or permission).
+    pub fn block_card(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        kind: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .set_blocked(card_id, actor, reason, kind, now_epoch_secs())
+    }
+
+    /// Deterministic-timestamp variant of `block_card` (primarily for tests).
+    pub fn block_card_at(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        kind: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .set_blocked(card_id, actor, reason, kind, now)
+    }
+
+    /// Clear the blocked state on a card (idempotent).
+    pub fn unblock_card(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .clear_blocked(card_id, actor, note, now_epoch_secs())
+    }
+
+    /// Deterministic-timestamp variant of `unblock_card` (primarily for tests).
+    pub fn unblock_card_at(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .clear_blocked(card_id, actor, note, now)
+    }
+
     /// **Mandatory human-only** approval (`IN_REVIEW -> DONE`).
-    /// When the card uses a git worktree/branch, commits any uncommitted worktree changes and
-    /// merges the card branch into `base_branch` BEFORE transitioning to `DONE`.
+    /// When the card ran on a dedicated branch (`branch_name`), merges that branch into
+    /// `card.base_branch` before marking the card `DONE`. Fails without transitioning if the
+    /// worktree has uncommitted changes or the merge into `base_branch` fails.
     /// Leaves git worktree intact unless `config.auto_cleanup_worktree_on_done` is `true`.
     pub fn approve(
         &self,
@@ -208,13 +257,13 @@ impl BoardService {
     }
 
     /// **Mandatory human-only** approval (`IN_REVIEW -> DONE`) returning both the updated card
-    /// and any git merge outcome performed before closing.
+    /// and any git merge result performed before closing.
     pub fn approve_with_merge_outcome(
         &self,
         card_id: &str,
         actor: &ActorKind,
         note: Option<&str>,
-    ) -> Result<(Card, Option<MergeOutcome>), KanbanError> {
+    ) -> Result<(Card, Option<MergeResult>), KanbanError> {
         if !actor.is_human() {
             return Err(KanbanError::HumanApprovalRequired {
                 actor: actor.as_db_string(),
@@ -222,42 +271,37 @@ impl BoardService {
             });
         }
 
-        let existing = self.store.get_card(card_id)?;
-        if existing.status != CardStatus::InReview {
+        let current = self.store.get_card(card_id)?;
+        if current.status != CardStatus::InReview {
             return Err(KanbanError::InvalidTransition {
-                card_id: existing.id,
-                from: existing.status,
+                card_id: current.id,
+                from: current.status,
                 to: CardStatus::Done,
                 reason: "only IN_REVIEW cards can be approved to DONE".into(),
             });
         }
 
-        // Before marking DONE (and before closing any session or removing the worktree),
-        // merge the card's worktree branch into its base branch (e.g. `main`).
-        let merge_outcome = if existing.use_worktree
-            && let Some(branch_name) = existing
-                .branch_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+        let merge_result = if let Some(branch) = current
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             match WorktreeManager::merge_into_base(
-                Path::new(&existing.repo_path),
-                &existing.base_branch,
-                branch_name,
-                existing.worktree_path.as_deref().map(Path::new),
-                &existing.id,
-                &existing.title,
+                Path::new(&current.repo_path),
+                current.worktree_path.as_deref().map(Path::new),
+                branch,
+                &current.base_branch,
             ) {
-                Ok(outcome) => outcome,
+                Ok(mr) => Some(mr),
                 Err(e) => {
                     let _ = self.store.append_event(
                         card_id,
                         &ActorKind::system("dispatcher"),
                         "merge_failed",
                         &json!({
-                            "branch_name": branch_name,
-                            "base_branch": existing.base_branch,
+                            "branch_name": branch,
+                            "base_branch": current.base_branch,
                             "error": e.to_string(),
                         }),
                         now_epoch_secs(),
@@ -270,30 +314,26 @@ impl BoardService {
         };
 
         let mut card = self.store.approve(card_id, actor, note, now_epoch_secs())?;
-        if let Some(ref m) = merge_outcome
-            && (m.merged || m.auto_committed)
-        {
+        if let Some(ref mr) = merge_result {
             let _ = self.store.append_event(
                 card_id,
-                &ActorKind::system("dispatcher"),
+                actor,
                 "branch_merged",
                 &json!({
-                    "branch_name": m.branch_name,
-                    "base_branch": m.base_branch,
-                    "auto_committed": m.auto_committed,
-                    "merged": m.merged,
-                    "fast_forward": m.fast_forward,
-                    "merged_sha": m.merged_sha,
+                    "branch_name": mr.branch_name,
+                    "base_branch": mr.base_branch,
+                    "target_commit": mr.target_commit,
+                    "already_merged": mr.already_merged,
+                    "fast_forward": mr.fast_forward,
                 }),
                 now_epoch_secs(),
             );
         }
-
         if self.config.auto_cleanup_worktree_on_done && card.worktree_path.is_some() {
             let _ = self.cleanup_worktree(card_id, actor)?;
             card = self.store.get_card(card_id)?;
         }
-        Ok((card, merge_outcome))
+        Ok((card, merge_result))
     }
 
     /// **Mandatory human-only** rejection (`IN_REVIEW -> IN_PROGRESS`), appending the review note.

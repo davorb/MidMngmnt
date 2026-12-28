@@ -10,7 +10,7 @@ pub enum PromptDelivery {
     /// Pass `<flag> <prompt_file_path>` to the executable (e.g. `--prompt-file /path/to/prompt.md`).
     FlagFile { flag: String },
     /// Pass optional `<flag>` followed by the prompt text inline as an argv element
-    /// (e.g. `agy --mode accept-edits -i "<prompt>"`).
+    /// (e.g. `agy --mode auto --dangerously-skip-permissions -i "<prompt>"`).
     ArgInline { flag: Option<String> },
     /// Pipe the generated prompt file into the executable's stdin.
     StdinFile,
@@ -209,8 +209,8 @@ impl HarnessAdapter for ConfigurableHarness {
     }
 }
 
-/// Built-in harness presets: `agy` (default, verified against `/usr/sbin/agy --help`),
-/// `claude`, `codex`, and `mock`.
+/// Built-in harness presets (running in auto mode by default): `agy` (default, verified against
+/// `agy --help`), `claude`, `codex`, and `mock`.
 pub fn default_harnesses() -> BTreeMap<String, HarnessConfig> {
     let mut map = BTreeMap::new();
 
@@ -219,7 +219,11 @@ pub fn default_harnesses() -> BTreeMap<String, HarnessConfig> {
         HarnessConfig {
             name: "agy".to_string(),
             executable: "agy".to_string(),
-            args_template: vec!["--mode".into(), "accept-edits".into()],
+            args_template: vec![
+                "--mode".into(),
+                "auto".into(),
+                "--dangerously-skip-permissions".into(),
+            ],
             prompt_delivery: PromptDelivery::ArgInline {
                 flag: Some("-i".into()),
             },
@@ -234,7 +238,7 @@ pub fn default_harnesses() -> BTreeMap<String, HarnessConfig> {
         HarnessConfig {
             name: "claude".to_string(),
             executable: "claude".to_string(),
-            args_template: vec!["--permission-mode".into(), "acceptEdits".into()],
+            args_template: vec!["--permission-mode".into(), "auto".into()],
             prompt_delivery: PromptDelivery::ArgInline { flag: None },
             resume_flag: Some("--resume".into()),
             cooldown_secs: 5,
@@ -247,7 +251,7 @@ pub fn default_harnesses() -> BTreeMap<String, HarnessConfig> {
         HarnessConfig {
             name: "codex".to_string(),
             executable: "codex".to_string(),
-            args_template: vec!["exec".into()],
+            args_template: vec!["exec".into(), "--approve-for-me".into()],
             prompt_delivery: PromptDelivery::StdinFile,
             resume_flag: None,
             cooldown_secs: 5,
@@ -336,6 +340,10 @@ pub fn render_card_prompt(
         card.host_id, card.id, owner
     ));
     out.push_str(&format!(
+        "# Mark card blocked if waiting on user input/approval (and clear once unblocked):\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board block {} --actor \"agent:{}\" --reason \"<why blocked>\"\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board unblock {} --actor \"agent:{}\"\n\n",
+        card.host_id, card.id, owner, card.host_id, card.id, owner
+    ));
+    out.push_str(&format!(
         "# Submit completed work for mandatory human review (IN_PROGRESS -> IN_REVIEW):\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board review {} --actor \"agent:{}\" --summary \"<concise summary of changes and verification>\"\n\n",
         card.host_id, card.id, owner
     ));
@@ -344,9 +352,10 @@ pub fn render_card_prompt(
         card.host_id, card.id, owner
     ));
     out.push_str("```\n\n");
-    out.push_str(
-        "**IMPORTANT:** Only a human operator may approve `IN_REVIEW -> DONE`. Do not attempt to approve your own card.\n",
-    );
+    out.push_str(&format!(
+        "**IMPORTANT:** Commit all changes on `{branch_line}` before submitting for review — approving `IN_REVIEW -> DONE` automatically merges `{branch_line}` into `{}`. Only a human operator may approve `IN_REVIEW -> DONE`; do not attempt to approve your own card.\n",
+        card.base_branch
+    ));
 
     out
 }

@@ -1,6 +1,6 @@
 use crate::camera::{CameraMode, OfficeCamera};
 use crate::hud::{HudAction, HudState, SpeechBubble, configure_retro_style, draw_hud};
-use crate::kanban_view::KanbanUiState;
+use crate::kanban_view::{KanbanUiState, find_live_terminal_session};
 use crate::renderer::{KanbanBoardVisual, OfficeRenderer, RenderParams, create_headless_device};
 use crate::terminal_view::{
     FullscreenTerminalUiState, TERM_FONT_SIZE_DEFAULT, TERM_FONT_SIZE_MAX, TERM_FONT_SIZE_MIN,
@@ -12,12 +12,14 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2 as E
 use glam::Vec2;
 use mid_core::dialogue;
 use mid_core::{
-    AgentSession, CompositeAdapter, HerdrAdapter, HostInfo, LiveHerdrAdapter, LiveHerdrConfig,
-    MockHerdrAdapter, OfficeLayout, PlayerState, WorkerBreakSim, WorkerSimEventKind,
+    AgentSession, AgentState, CompositeAdapter, HerdrAdapter, HostInfo, LiveHerdrAdapter,
+    LiveHerdrConfig, MockHerdrAdapter, OfficeLayout, PlayerState, WorkerBreakSim,
+    WorkerSimEventKind,
 };
 use mid_kanban::{
-    ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent, FactoryConfig,
-    FactoryDispatcher, HerdrLauncherConfig, MonitorHandle, NewCardRequest, SessionLauncher,
+    ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent,
+    DEFAULT_IDLE_BLOCK_GRACE, FactoryConfig, FactoryDispatcher, HerdrLauncherConfig,
+    MonitorHandle, NewCardRequest, SessionLauncher, format_blocked_reason, now_epoch_secs,
 };
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
@@ -275,6 +277,8 @@ pub struct MidMngmntCore {
     kanban_bg_rx: Receiver<KanbanBgMessage>,
     kanban_bg_in_flight: Arc<AtomicBool>,
     pub kanban_monitors: HashMap<String, MonitorHandle>,
+    kanban_idle_timers: HashMap<String, f32>,
+    kanban_auto_blocked_cards: HashSet<String>,
     pub terminal_view: Option<ActiveTerminalView>,
     pub term_ui: FullscreenTerminalUiState,
     pub last_viewport_logical: (f32, f32),
@@ -385,6 +389,8 @@ impl MidMngmntCore {
             kanban_bg_rx,
             kanban_bg_in_flight: Arc::new(AtomicBool::new(false)),
             kanban_monitors: HashMap::new(),
+            kanban_idle_timers: HashMap::new(),
+            kanban_auto_blocked_cards: HashSet::new(),
             terminal_view: None,
             term_ui: FullscreenTerminalUiState::default(),
             last_viewport_logical: init_viewport,
@@ -431,6 +437,7 @@ impl MidMngmntCore {
                 in_progress: snap.summary.in_progress,
                 in_review: snap.summary.in_review,
                 done: snap.summary.done,
+                blocked: snap.summary.blocked,
                 attention: snap.summary.needs_attention,
                 selected: self.selected_kanban_board,
             }
@@ -464,7 +471,8 @@ impl MidMngmntCore {
                 self.kanban_ui.selected_card_id = snap
                     .cards
                     .iter()
-                    .find(|c| c.status == mid_kanban::CardStatus::InReview)
+                    .find(|c| c.is_blocked)
+                    .or_else(|| snap.cards.iter().find(|c| c.status == mid_kanban::CardStatus::InReview))
                     .or_else(|| snap.cards.iter().find(|c| c.needs_human_attention))
                     .or_else(|| snap.cards.iter().find(|c| c.status == mid_kanban::CardStatus::InProgress))
                     .or_else(|| snap.cards.first())
@@ -816,6 +824,9 @@ impl MidMngmntCore {
                 self.set_toast(text, 5.0);
             }
         }
+
+        // Automatically sync blocked status on IN_PROGRESS cards from live agent sessions.
+        self.sync_kanban_blocked_states(dt);
 
         // Periodic background Kanban refresh (every 2.5s) & lease sweep (every 10s).
         if self.kanban_service.is_some() {
@@ -1218,6 +1229,12 @@ impl MidMngmntCore {
                 HudAction::KanbanClearAttention(card_id) => {
                     self.kanban_clear_attention(&card_id);
                 }
+                HudAction::KanbanBlockCard { card_id, reason } => {
+                    self.kanban_block_card(&card_id, &reason);
+                }
+                HudAction::KanbanUnblockCard(card_id) => {
+                    self.kanban_unblock_card(&card_id);
+                }
                 HudAction::KanbanCleanupWorktree(card_id) => {
                     self.kanban_cleanup_worktree(&card_id);
                 }
@@ -1374,9 +1391,9 @@ impl MidMngmntCore {
                 self.refresh_kanban_now();
                 let mut details = Vec::new();
                 if let Some(m) = &outcome.merge
-                    && m.merged
+                    && !m.already_merged
                 {
-                    details.push(format!("merged into {}", m.base_branch));
+                    details.push(format!("merged -> {}", m.base_branch));
                 }
                 if let Some(err) = &outcome.session_close_error {
                     details.push(format!("session close warning: {err}"));
@@ -1445,6 +1462,177 @@ impl MidMngmntCore {
                 );
             }
             Err(e) => self.kanban_status_feedback(format!("Requeue failed: {e}"), true),
+        }
+    }
+
+    fn kanban_block_card(&mut self, card_id: &str, reason: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.block_card(card_id, &actor, reason, Some("manual")) {
+            Ok(card) => {
+                self.kanban_auto_blocked_cards.remove(card_id);
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("MARKED {} [BLOCKED]", card.id), true);
+            }
+            Err(e) => self.kanban_status_feedback(format!("Block failed: {e}"), true),
+        }
+    }
+
+    fn kanban_unblock_card(&mut self, card_id: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.unblock_card(card_id, &actor, Some("Cleared via Wall Kanban UI")) {
+            Ok(card) => {
+                self.kanban_auto_blocked_cards.remove(card_id);
+                self.kanban_idle_timers.remove(card_id);
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("UNBLOCKED {}", card.id), false);
+            }
+            Err(e) => self.kanban_status_feedback(format!("Unblock failed: {e}"), true),
+        }
+    }
+
+    /// Automatically reflect live agent blocked / waiting-for-input states on linked `IN_PROGRESS`
+    /// Kanban cards (and auto-clear once the agent resumes working).
+    pub fn sync_kanban_blocked_states(&mut self, dt: f32) {
+        let (Some(svc), Some(snap)) = (&self.kanban_service, &self.kanban_snapshot) else {
+            return;
+        };
+
+        let mut active_in_progress_ids: HashSet<String> = HashSet::new();
+        let mut to_block: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut to_unblock: Vec<String> = Vec::new();
+        let idle_grace_secs = DEFAULT_IDLE_BLOCK_GRACE.as_secs_f32();
+        let now_epoch = now_epoch_secs();
+
+        for card in &snap.cards {
+            if card.status != mid_kanban::CardStatus::InProgress {
+                continue;
+            }
+            active_in_progress_ids.insert(card.id.clone());
+
+            let Some(sess) = find_live_terminal_session(card, &self.sessions) else {
+                self.kanban_idle_timers.remove(&card.id);
+                continue;
+            };
+
+            match sess.state {
+                AgentState::Blocked => {
+                    self.kanban_idle_timers.remove(&card.id);
+                    let kind = sess
+                        .blocked_kind
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            sess.raw_status
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("blocked")
+                        .to_ascii_lowercase();
+                    let fallback_msg = format!("{} in {}", sess.foreground_app, sess.cwd);
+                    let raw_msg = sess.status_msg.trim();
+                    let detail = (!raw_msg.is_empty() && raw_msg != fallback_msg).then_some(raw_msg);
+                    let reason = format_blocked_reason(Some(&kind), detail);
+                    if !card.is_blocked
+                        || card.blocked_reason.as_deref() != Some(reason.as_str())
+                        || card.blocked_kind.as_deref() != Some(kind.as_str())
+                    {
+                        to_block.push((card.id.clone(), reason, Some(kind)));
+                    }
+                }
+                AgentState::Idle => {
+                    let raw_idle = sess
+                        .raw_status
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase());
+                    let post_turn_idle = sess.turn >= 1
+                        && matches!(raw_idle.as_deref(), Some("idle" | "done"));
+                    if post_turn_idle {
+                        let elapsed = self
+                            .kanban_idle_timers
+                            .entry(card.id.clone())
+                            .or_insert(0.0);
+                        *elapsed += dt;
+                        if *elapsed >= idle_grace_secs && !card.is_blocked {
+                            let reason = format!(
+                                "Waiting for user input (agent idle after turn {})",
+                                sess.turn
+                            );
+                            to_block.push((
+                                card.id.clone(),
+                                reason,
+                                Some("waiting_input".to_string()),
+                            ));
+                        }
+                    } else {
+                        self.kanban_idle_timers.remove(&card.id);
+                    }
+                }
+                AgentState::Working => {
+                    self.kanban_idle_timers.remove(&card.id);
+                    let stale_auto_block = card.is_blocked
+                        && card.blocked_kind.as_deref() != Some("manual")
+                        && card
+                            .blocked_at
+                            .is_some_and(|ts| now_epoch.saturating_sub(ts) >= 5);
+                    if card.is_blocked
+                        && (self.kanban_auto_blocked_cards.contains(&card.id) || stale_auto_block)
+                    {
+                        to_unblock.push(card.id.clone());
+                    }
+                }
+            }
+        }
+
+        self.kanban_idle_timers
+            .retain(|id, _| active_in_progress_ids.contains(id));
+        self.kanban_auto_blocked_cards
+            .retain(|id| active_in_progress_ids.contains(id));
+
+        if to_block.is_empty() && to_unblock.is_empty() {
+            return;
+        }
+
+        let svc = Arc::clone(svc);
+        let sys = ActorKind::system("midmngmnt-ui");
+        let mut changed = false;
+        let mut newly_blocked_count = 0usize;
+
+        for (cid, reason, kind) in to_block {
+            if svc
+                .block_card(&cid, &sys, &reason, kind.as_deref())
+                .is_ok()
+            {
+                if self.kanban_auto_blocked_cards.insert(cid) {
+                    newly_blocked_count += 1;
+                }
+                changed = true;
+            }
+        }
+        for cid in to_unblock {
+            if svc
+                .unblock_card(&cid, &sys, Some("Agent resumed working"))
+                .is_ok()
+            {
+                self.kanban_auto_blocked_cards.remove(&cid);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.refresh_kanban_now();
+            if newly_blocked_count > 0 {
+                self.voice.play_chime(ChimeKind::Alert);
+            }
         }
     }
 
@@ -3874,5 +4062,80 @@ mod tests {
                 .as_deref()
                 .is_some_and(|b| b.contains("closed session") && b.contains(&sid))
         );
+    }
+
+    #[test]
+    fn kanban_ui_auto_detects_blocked_agent_and_renders_red_ticket() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        let svc = core.kanban_service.clone().unwrap();
+
+        // Find the mock blocked agent session (mock workforce includes a Blocked agent!).
+        let blocked_sess = core
+            .sessions
+            .iter()
+            .find(|s| s.state == AgentState::Blocked)
+            .expect("mock workforce includes a blocked agent")
+            .clone();
+        let working_sess = core
+            .sessions
+            .iter()
+            .find(|s| s.state == AgentState::Working)
+            .expect("mock workforce includes a working agent")
+            .clone();
+
+        // Create and claim an IN_PROGRESS card linked to the blocked agent session.
+        let mut req = NewCardRequest::new("Needs Permission", "Waiting on approval", "/tmp");
+        req.use_worktree = Some(false);
+        let card = svc
+            .create_card(req, &ActorKind::human("davor"))
+            .unwrap();
+        svc.claim_card(&card.id, "midmngmnt-ui", &ActorKind::agent("midmngmnt-ui"))
+            .unwrap();
+        svc.set_session_ids(
+            &card.id,
+            Some(Some(blocked_sess.id.clone())),
+            None,
+            &ActorKind::system("dispatcher"),
+        )
+        .unwrap();
+        core.refresh_kanban_now();
+        assert_eq!(core.kanban_board_visual().blocked, 0);
+
+        // UI sync automatically detects the linked blocked session and turns the card blocked!
+        core.sync_kanban_blocked_states(0.1);
+        let updated = svc.get_card(&card.id).unwrap();
+        assert!(updated.is_blocked);
+        assert_eq!(updated.status, mid_kanban::CardStatus::InProgress);
+        assert!(updated.blocked_reason.is_some());
+        assert_eq!(core.kanban_board_visual().blocked, 1);
+
+        // Open full-screen Kanban workspace and render a frame with the red blocked ticket.
+        core.open_kanban_board(false);
+        let (mut d1, _) = core.run_egui_frame(1280, 720, 1.0);
+        d1.clear();
+
+        // Re-link card to a Working session -> UI sync automatically clears the blocked state!
+        svc.set_session_ids(
+            &card.id,
+            Some(Some(working_sess.id.clone())),
+            None,
+            &ActorKind::system("dispatcher"),
+        )
+        .unwrap();
+        core.refresh_kanban_now();
+        core.sync_kanban_blocked_states(0.1);
+        assert!(!svc.get_card(&card.id).unwrap().is_blocked);
+        assert_eq!(core.kanban_board_visual().blocked, 0);
+
+        // Manual UI block & unblock actions work cleanly too.
+        core.handle_hud_actions(vec![HudAction::KanbanBlockCard {
+            card_id: card.id.clone(),
+            reason: "Waiting on external vendor".to_string(),
+        }]);
+        assert!(svc.get_card(&card.id).unwrap().is_blocked);
+        assert_eq!(core.kanban_board_visual().blocked, 1);
+        core.handle_hud_actions(vec![HudAction::KanbanUnblockCard(card.id.clone())]);
+        assert!(!svc.get_card(&card.id).unwrap().is_blocked);
+        assert_eq!(core.kanban_board_visual().blocked, 0);
     }
 }

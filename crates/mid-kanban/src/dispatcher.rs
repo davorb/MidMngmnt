@@ -1,7 +1,8 @@
+use crate::db::now_epoch_secs;
 use crate::harness::{ConfigurableHarness, DispatchCommand, HarnessAdapter, render_card_prompt};
 use crate::model::{ActorKind, Card, CardStatus, KanbanError, SweepOutcome};
 use crate::service::BoardService;
-use crate::worktree::MergeOutcome;
+use crate::worktree::MergeResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -14,12 +15,121 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// Default grace window before an `IN_PROGRESS` agent sitting `Idle` (with `turn >= 1`)
+/// is automatically flagged as blocked waiting for user input.
+pub const DEFAULT_IDLE_BLOCK_GRACE: Duration = Duration::from_secs(3);
+
 /// Runtime state of a launched factory session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionState {
     Running,
+    Blocked {
+        kind: Option<String>,
+        reason: Option<String>,
+    },
+    /// Live interactive agent session that completed at least one turn (`turn >= 1`) and is now
+    /// idle/done while the Kanban card is still `IN_PROGRESS`.
+    Idle {
+        turn: u64,
+        reason: Option<String>,
+    },
     Exited { code: Option<i32> },
     NotFound,
+}
+
+impl SessionState {
+    /// Returns `true` while the underlying terminal/process is still alive.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self,
+            SessionState::Running | SessionState::Blocked { .. } | SessionState::Idle { .. }
+        )
+    }
+}
+
+/// Format a clear, human-readable blocked reason from an optional category (`kind`) and detail message.
+pub fn format_blocked_reason(kind: Option<&str>, detail: Option<&str>) -> String {
+    if let Some(msg) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+        return msg.to_string();
+    }
+    match kind
+        .map(|k| k.trim().to_ascii_lowercase())
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some("permission") => "Waiting for user permission approval".to_string(),
+        Some("question") => "Waiting for user answer".to_string(),
+        Some("waiting_input") | Some("needs_input") => "Waiting for user input".to_string(),
+        Some("auth") => "Waiting for authentication".to_string(),
+        Some("quota") => "Blocked on quota limit".to_string(),
+        Some("stalled") => "Agent appears stalled".to_string(),
+        Some("error") => "Agent encountered an error and needs attention".to_string(),
+        Some(other) => format!("Agent is blocked ({other})"),
+        None => "Agent is blocked waiting for input".to_string(),
+    }
+}
+
+/// Classify a `herdr-core` `terminal.get` JSON payload into a typed `SessionState`,
+/// automatically surfacing OSC 7501 `blocked`/`error` prompts and post-turn `idle` waits.
+pub fn classify_herdr_terminal_get(val: &Value) -> SessionState {
+    let state = val
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("finished");
+    if state != "live" {
+        let code = val
+            .get("exit_code")
+            .and_then(|v| v.as_i64())
+            .map(|c| c as i32);
+        return SessionState::Exited { code };
+    }
+
+    let turn = val.get("turn").and_then(|v| v.as_u64()).unwrap_or(0);
+    let status_val = val.get("status");
+    let (status_state, status_kind, status_msg) = match status_val {
+        Some(Value::Object(map)) => {
+            let st = map
+                .get("state")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            let kind = map
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let msg = map
+                .get("msg")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (st, kind, msg)
+        }
+        Some(Value::String(s)) => (Some(s.trim().to_ascii_lowercase()), None, None),
+        _ => (None, None, None),
+    };
+
+    match status_state.as_deref() {
+        Some("blocked" | "error" | "stalled" | "quota" | "waiting_input" | "needs_input") => {
+            let effective_kind = status_kind.or_else(|| status_state.clone());
+            let reason = format_blocked_reason(effective_kind.as_deref(), status_msg.as_deref());
+            SessionState::Blocked {
+                kind: effective_kind,
+                reason: Some(reason),
+            }
+        }
+        Some("idle" | "done") if turn >= 1 => {
+            let reason = status_msg.unwrap_or_else(|| {
+                format!("Waiting for user input (agent idle after turn {turn})")
+            });
+            SessionState::Idle {
+                turn,
+                reason: Some(reason),
+            }
+        }
+        _ => SessionState::Running,
+    }
 }
 
 /// Identifiers returned by a `SessionLauncher` when a worker session starts.
@@ -224,21 +334,7 @@ impl SessionLauncher for HerdrSessionLauncher {
             "terminal.get",
             json!({ "terminal": console_session_id }),
         ) {
-            Ok(val) => {
-                let state = val
-                    .get("state")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("finished");
-                if state == "live" {
-                    Ok(SessionState::Running)
-                } else {
-                    let code = val
-                        .get("exit_code")
-                        .and_then(|v| v.as_i64())
-                        .map(|c| c as i32);
-                    Ok(SessionState::Exited { code })
-                }
-            }
+            Ok(val) => Ok(classify_herdr_terminal_get(&val)),
             Err(KanbanError::Harness(msg)) if msg.contains("not_found") => {
                 Ok(SessionState::NotFound)
             }
@@ -247,7 +343,7 @@ impl SessionLauncher for HerdrSessionLauncher {
     }
 
     fn send_followup(&self, console_session_id: &str, message: &str) -> Result<bool, KanbanError> {
-        if self.session_state(console_session_id)? != SessionState::Running {
+        if !self.session_state(console_session_id)?.is_live() {
             return Ok(false);
         }
         match self.call_rpc(
@@ -631,7 +727,7 @@ impl SessionLauncher for AutoSessionLauncher {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApproveOutcome {
     pub card: Card,
-    pub merge: Option<MergeOutcome>,
+    pub merge: Option<MergeResult>,
     pub closed_session_id: Option<String>,
     pub session_close_error: Option<String>,
 }
@@ -781,7 +877,10 @@ impl FactoryDispatcher {
 
         // Strategy 1: Reuse still-live interactive console session.
         if let Some(console_id) = card.herdr_session_id.clone()
-            && let Ok(SessionState::Running) = self.launcher.session_state(&console_id)
+            && self
+                .launcher
+                .session_state(&console_id)
+                .is_ok_and(|st| st.is_live())
         {
             let followup = format!(
                 "HUMAN REVIEW REJECTED card {}: {}\nPlease address this feedback, re-verify, and re-submit via `mid-factory board review {}`.",
@@ -978,15 +1077,35 @@ impl FactoryDispatcher {
         Err(err)
     }
 
-    /// Spawn a background heartbeat & exit-code monitor for an active session.
-    /// Extends the lease every `heartbeat_interval` while running, and records a failure if the
-    /// process exits non-zero or exits without transitioning the card out of `IN_PROGRESS`.
+    /// Spawn a background heartbeat, blocked-state sync, & exit-code monitor for an active session.
+    /// Extends the lease every `heartbeat_interval` while live (including when blocked waiting for
+    /// user input), automatically updates the card's blocked state from live session telemetry, and
+    /// records a failure if the process exits non-zero or exits without transitioning out of `IN_PROGRESS`.
     pub fn spawn_monitor(
         &self,
         card_id: String,
         owner: String,
         console_session_id: String,
         heartbeat_interval: Option<Duration>,
+    ) -> MonitorHandle {
+        self.spawn_monitor_with_grace(
+            card_id,
+            owner,
+            console_session_id,
+            heartbeat_interval,
+            DEFAULT_IDLE_BLOCK_GRACE,
+        )
+    }
+
+    /// Variant of `spawn_monitor` with a configurable grace duration before post-turn `Idle`
+    /// sessions are automatically marked blocked (useful for deterministic tests).
+    pub fn spawn_monitor_with_grace(
+        &self,
+        card_id: String,
+        owner: String,
+        console_session_id: String,
+        heartbeat_interval: Option<Duration>,
+        idle_block_grace: Duration,
     ) -> MonitorHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
@@ -1003,6 +1122,7 @@ impl FactoryDispatcher {
                 &owner,
                 &console_session_id,
                 hb_interval,
+                idle_block_grace,
                 &stop_clone,
             )
         });
@@ -1158,7 +1278,7 @@ impl FactoryDispatcher {
         let outcomes = self.service.sweep_expired_leases()?;
         for outcome in &outcomes {
             if let Some(sid) = &outcome.previous_herdr_session_id
-                && matches!(self.launcher.session_state(sid), Ok(SessionState::Running))
+                && self.launcher.session_state(sid).is_ok_and(|st| st.is_live())
             {
                 let _ = self.launcher.terminate(sid);
             }
@@ -1292,6 +1412,7 @@ impl FactoryDispatcher {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn monitor_loop(
     service: &BoardService,
     launcher: &Arc<dyn SessionLauncher>,
@@ -1299,10 +1420,13 @@ fn monitor_loop(
     owner: &str,
     console_session_id: &str,
     hb_interval: Duration,
+    idle_block_grace: Duration,
     stop: &AtomicBool,
 ) -> Result<(), KanbanError> {
     let poll_step = hb_interval.min(Duration::from_millis(50));
     let mut last_hb = Instant::now();
+    let mut idle_since: Option<Instant> = None;
+    let mut auto_blocked = false;
     let sys = ActorKind::system("dispatcher");
 
     while !stop.load(Ordering::Relaxed) {
@@ -1313,6 +1437,41 @@ fn monitor_loop(
 
         match launcher.session_state(console_session_id)? {
             SessionState::Running => {
+                idle_since = None;
+                let stale_auto_block = card.is_blocked
+                    && card.blocked_kind.as_deref() != Some("manual")
+                    && card
+                        .blocked_at
+                        .is_some_and(|ts| now_epoch_secs().saturating_sub(ts) >= 5);
+                if auto_blocked || stale_auto_block {
+                    let _ = service.unblock_card(card_id, &sys, Some("Agent resumed working"));
+                    auto_blocked = false;
+                }
+                if last_hb.elapsed() >= hb_interval {
+                    let _ = service.heartbeat(card_id, owner);
+                    last_hb = Instant::now();
+                }
+            }
+            SessionState::Blocked { kind, reason } => {
+                idle_since = None;
+                let msg = reason
+                    .unwrap_or_else(|| format_blocked_reason(kind.as_deref(), None));
+                let _ = service.block_card(card_id, &sys, &msg, kind.as_deref());
+                auto_blocked = true;
+                if last_hb.elapsed() >= hb_interval {
+                    let _ = service.heartbeat(card_id, owner);
+                    last_hb = Instant::now();
+                }
+            }
+            SessionState::Idle { turn, reason } => {
+                let started = *idle_since.get_or_insert_with(Instant::now);
+                if started.elapsed() >= idle_block_grace {
+                    let msg = reason.unwrap_or_else(|| {
+                        format!("Waiting for user input (agent idle after turn {turn})")
+                    });
+                    let _ = service.block_card(card_id, &sys, &msg, Some("waiting_input"));
+                    auto_blocked = true;
+                }
                 if last_hb.elapsed() >= hb_interval {
                     let _ = service.heartbeat(card_id, owner);
                     last_hb = Instant::now();

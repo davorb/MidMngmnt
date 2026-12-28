@@ -14,6 +14,7 @@ pub struct KanbanBoardVisual {
     pub in_progress: usize,
     pub in_review: usize,
     pub done: usize,
+    pub blocked: usize,
     pub attention: usize,
     pub selected: bool,
 }
@@ -1332,7 +1333,13 @@ pub fn build_decal_mesh_with_kanban(
             .unwrap_or([0.49, 0.96, 0.66, 1.0]);
         build_vacant_selection_ring(mb, slot.center, accent, time);
     } else if kanban.selected {
-        build_kanban_selection_ring(mb, layout.min_z, &layout.kanban_board, kanban.attention > 0, time);
+        build_kanban_selection_ring(
+            mb,
+            layout.min_z,
+            &layout.kanban_board,
+            kanban.attention > 0 || kanban.blocked > 0,
+            time,
+        );
     }
 
     // 6. Subtle rising coffee steam wisps from the coffee maker, carried mugs, and desk mugs.
@@ -1707,6 +1714,8 @@ fn build_wall_kanban_dynamic(
     let row_pitch = 0.132f32;
     let first_card_top_y = top - (44.0 / 128.0) * board.height;
 
+    let blocked_pulse = 0.72 + 0.28 * (time * 5.5).sin().abs();
+
     for (col_idx, &(count, card_col, stripe_col, emissive)) in counts.iter().enumerate() {
         let tx_center = 8.0 + (col_idx as f32) * 60.0 + 30.0;
         let cx = left + (tx_center / 256.0) * board.width;
@@ -1715,21 +1724,31 @@ fn build_wall_kanban_dynamic(
         for slot_i in 0..visible {
             let cy_top = first_card_top_y - (slot_i as f32) * row_pitch;
             let cy_bot = cy_top - card_h;
+            let is_blocked_pin = col_idx == 1 && slot_i < kanban.blocked;
+            let (pin_card_col, pin_stripe_col, pin_emissive) = if is_blocked_pin {
+                (
+                    [0.94, 0.22 * blocked_pulse, 0.20 * blocked_pulse, 1.0],
+                    [1.0, 0.48, 0.44, 1.0],
+                    0.95,
+                )
+            } else {
+                (card_col, stripe_col, emissive)
+            };
             // Card body standing slightly proud of the whiteboard face.
             mb.push_box(
                 Vec3::new(cx - card_half_w, cy_bot, z_pin0),
                 Vec3::new(cx + card_half_w, cy_top, z_pin1),
                 tiles::SOLID_WHITE,
-                card_col,
-                emissive,
+                pin_card_col,
+                pin_emissive,
             );
             // Crisp colored top accent header bar + magnetic pin dot on the card.
             mb.push_box(
                 Vec3::new(cx - card_half_w, cy_top - 0.022, z_pin1),
                 Vec3::new(cx + card_half_w, cy_top, z_pin1 + 0.005),
                 tiles::SOLID_WHITE,
-                stripe_col,
-                emissive,
+                pin_stripe_col,
+                pin_emissive,
             );
         }
 
@@ -1749,9 +1768,9 @@ fn build_wall_kanban_dynamic(
         }
     }
 
-    // Pulsing crimson attention beacon mounted on the top-right corner of the board frame
-    // whenever one or more cards require human attention.
-    if kanban.attention > 0 {
+    // Pulsing crimson beacon mounted on the top-right corner of the board frame
+    // whenever one or more cards are blocked or require human attention.
+    if kanban.attention > 0 || kanban.blocked > 0 {
         let pulse = 0.55 + 0.45 * (time * 6.5).sin().abs();
         let bx = board.center.x + hw - 0.16;
         let by = top + 0.065;
@@ -2386,6 +2405,7 @@ mod tests {
                 in_progress: 2,
                 in_review: 1,
                 done: 3,
+                blocked: 1,
                 attention: 1,
                 selected: true,
             },

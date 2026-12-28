@@ -4,7 +4,7 @@ use mid_kanban::{
     DispatchCommand, FactoryConfig, FactoryDispatcher, GateDecision, HarnessAdapter, HarnessConfig,
     HerdrLauncherConfig, HerdrSessionLauncher, KanbanError, LaunchedSession, NewCardRequest,
     PromptDelivery, ResourceProfile, ResourceSnapshot, SessionLauncher, SessionState,
-    StaticResourceProbe, WorktreeManager, evaluate_resource_gate,
+    StaticResourceProbe, WorktreeManager, classify_herdr_terminal_get, evaluate_resource_gate,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -423,7 +423,11 @@ impl SessionLauncher for MockSessionLauncher {
 
     fn send_followup(&self, console_session_id: &str, message: &str) -> Result<bool, KanbanError> {
         let mut st = self.state.lock().unwrap();
-        if st.sessions.get(console_session_id) != Some(&SessionState::Running) {
+        if !st
+            .sessions
+            .get(console_session_id)
+            .is_some_and(SessionState::is_live)
+        {
             return Ok(false);
         }
         st.followups
@@ -683,6 +687,10 @@ fn harness_presets_and_herdr_structured_params() {
         retry_count: 0,
         max_retries: 2,
         needs_human_attention: false,
+        is_blocked: false,
+        blocked_reason: None,
+        blocked_kind: None,
+        blocked_at: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -693,15 +701,88 @@ fn harness_presets_and_herdr_structured_params() {
     assert_eq!(start_cmd.program, "agy");
     assert_eq!(
         start_cmd.args,
-        vec!["--mode", "accept-edits", "-i", "PROMPT"]
+        vec![
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "-i",
+            "PROMPT"
+        ]
     );
+
+    let agy_resume = agy
+        .build_resume_command(
+            &card,
+            Path::new("/tmp/wt"),
+            "conv-1",
+            Path::new("/tmp/p.md"),
+            "PROMPT",
+        )
+        .unwrap()
+        .expect("agy supports resume");
+    assert_eq!(
+        agy_resume.args,
+        vec![
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "--resume",
+            "conv-1",
+            "-i",
+            "PROMPT"
+        ]
+    );
+
+    let claude_cfg = cfg.harness_config("claude").expect("claude preset must exist");
+    let claude = ConfigurableHarness::new(claude_cfg.clone());
+    let claude_start = claude
+        .build_start_command(&card, Path::new("/tmp/wt"), Path::new("/tmp/p.md"), "PROMPT")
+        .unwrap();
+    assert_eq!(claude_start.program, "claude");
+    assert_eq!(
+        claude_start.args,
+        vec!["--permission-mode", "auto", "PROMPT"]
+    );
+    let claude_resume = claude
+        .build_resume_command(
+            &card,
+            Path::new("/tmp/wt"),
+            "sess-1",
+            Path::new("/tmp/p.md"),
+            "PROMPT",
+        )
+        .unwrap()
+        .expect("claude supports resume");
+    assert_eq!(
+        claude_resume.args,
+        vec!["--permission-mode", "auto", "--resume", "sess-1", "PROMPT"]
+    );
+
+    let codex_cfg = cfg.harness_config("codex").expect("codex preset must exist");
+    let codex = ConfigurableHarness::new(codex_cfg.clone());
+    let codex_start = codex
+        .build_start_command(&card, Path::new("/tmp/wt"), Path::new("/tmp/p.md"), "PROMPT")
+        .unwrap();
+    assert_eq!(codex_start.program, "codex");
+    assert_eq!(codex_start.args, vec!["exec", "--approve-for-me"]);
+    assert_eq!(codex_start.stdin_file, Some(PathBuf::from("/tmp/p.md")));
 
     let params = HerdrSessionLauncher::build_terminal_run_params("factory-123456", &card.id, &start_cmd);
     assert_eq!(params["name"], "factory-123456");
     assert_eq!(params["cwd"], "/tmp/wt");
     assert_eq!(params["no_parent"], true);
     assert_eq!(params["outlive_parent"], true);
-    assert_eq!(params["argv"][0], "agy");
+    assert_eq!(
+        params["argv"],
+        serde_json::json!([
+            "agy",
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "-i",
+            "PROMPT"
+        ])
+    );
     assert_eq!(params["labels"]["mid_card_id"], "card-123456");
 }
 
@@ -1392,8 +1473,8 @@ fn live_herdr_approve_closes_and_removes_terminal_and_protects_unlabeled_on_reco
 }
 
 #[test]
-fn approve_merges_committed_and_uncommitted_worktree_changes_into_main_before_closing_session() {
-    let tmp = TempDir::new("approve-merge-main");
+fn approve_merges_worktree_branch_into_main_before_closing_session_and_keeps_open_on_conflict() {
+    let tmp = TempDir::new("approve-merge-close");
     let repo = init_temp_git_repo(tmp.path());
     let cfg = test_config(tmp.path());
     let svc = Arc::new(
@@ -1402,133 +1483,47 @@ fn approve_merges_committed_and_uncommitted_worktree_changes_into_main_before_cl
     let launcher = Arc::new(MockSessionLauncher::default());
     let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
 
-    let mut req = NewCardRequest::new(
-        "Ship Feature",
-        "Merge committed + uncommitted files into main",
-        repo.to_string_lossy(),
-    );
-    req.harness = Some("mock".into());
-    req.use_worktree = Some(true);
-    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
-
-    let out = dispatcher.dispatch_card(&card.id, "w-merge").unwrap();
-    let sid = out.session.herdr_session_id.clone().unwrap();
-    assert_eq!(launcher.session_state(&sid).unwrap(), SessionState::Running);
-
-    // 1. Agent commits one file in the worktree...
-    std::fs::write(out.workdir.join("committed.txt"), "committed work\n").unwrap();
-    let git_wt = |args: &[&str]| {
-        let res = Command::new("git")
-            .arg("-C")
-            .arg(&out.workdir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(res.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&res.stderr));
-    };
-    git_wt(&["add", "committed.txt"]);
-    git_wt(&["commit", "-m", "Add committed.txt"]);
-
-    // 2. ...and leaves an uncommitted + untracked file in the worktree too.
-    std::fs::write(out.workdir.join("uncommitted.txt"), "uncommitted work\n").unwrap();
-
-    svc.submit_review(&card.id, &ActorKind::agent("w-merge"), "Ready", None)
-        .unwrap();
-
-    // Main does NOT have the files yet before approval.
-    assert!(!repo.join("committed.txt").exists());
-    assert!(!repo.join("uncommitted.txt").exists());
-
-    // Approve -> auto-commits uncommitted.txt, merges branch into main, marks DONE, closes session.
-    let approved = dispatcher
-        .approve(&card.id, &ActorKind::human("davor"), Some("Ship it"))
-        .unwrap();
-    assert_eq!(approved.card.status, CardStatus::Done);
-    assert_eq!(approved.closed_session_id.as_deref(), Some(sid.as_str()));
-    assert!(approved.card.herdr_session_id.is_none());
-    assert!(matches!(
-        launcher.session_state(&sid).unwrap(),
-        SessionState::Exited { .. }
-    ));
-
-    let merge = approved.merge.expect("merge outcome returned");
-    assert_eq!(merge.base_branch, "main");
-    assert!(merge.auto_committed);
-    assert!(merge.merged);
-    assert!(merge.fast_forward);
-    assert!(merge.merged_sha.is_some());
-
-    // Both files are now present on `main`!
-    assert_eq!(
-        std::fs::read_to_string(repo.join("committed.txt")).unwrap(),
-        "committed work\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(repo.join("uncommitted.txt")).unwrap(),
-        "uncommitted work\n"
-    );
-
-    let events = svc.list_card_events(&card.id).unwrap();
-    assert!(events.iter().any(|e| e.event_type == "branch_merged"));
-    assert!(events.iter().any(|e| e.event_type == "session_closed"));
-}
-
-#[test]
-fn approve_merges_diverged_worktree_branch_with_merge_commit_and_handles_conflict_safely() {
-    let tmp = TempDir::new("approve-merge-conflict");
-    let repo = init_temp_git_repo(tmp.path());
-    let cfg = test_config(tmp.path());
-    let svc = Arc::new(
-        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
-    );
-    let launcher = Arc::new(MockSessionLauncher::default());
-    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
-
-    let git_in = |dir: &Path, args: &[&str]| {
-        let res = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(res.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&res.stderr));
-    };
-
-    // Case A: Non-conflicting diverged branches -> clean 3-way merge commit into main.
-    let mut req1 = NewCardRequest::new("Diverged OK", "Merge without conflict", repo.to_string_lossy());
+    // 1. Committed worktree changes merge into main and close the live session on approve.
+    let mut req1 = NewCardRequest::new("Ship Feature", "Merge then close", repo.to_string_lossy());
     req1.harness = Some("mock".into());
+    req1.use_worktree = Some(true);
     let card1 = svc.create_card(req1, &ActorKind::human("davor")).unwrap();
-    let out1 = dispatcher.dispatch_card(&card1.id, "w-div1").unwrap();
+    let out1 = dispatcher.dispatch_card(&card1.id, "w-merge").unwrap();
     let sid1 = out1.session.herdr_session_id.clone().unwrap();
+    assert_eq!(launcher.session_state(&sid1).unwrap(), SessionState::Running);
 
-    // Advance main with a different file.
-    std::fs::write(repo.join("main_only.txt"), "from main\n").unwrap();
-    git_in(&repo, &["add", "main_only.txt"]);
-    git_in(&repo, &["commit", "-m", "Advance main"]);
+    std::fs::write(out1.workdir.join("committed.txt"), "committed work\n").unwrap();
+    run_git_ok(&out1.workdir, &["add", "committed.txt"]);
+    run_git_ok(&out1.workdir, &["commit", "-m", "Add committed.txt"]);
 
-    // Advance worktree with its own file.
-    std::fs::write(out1.workdir.join("agent_only.txt"), "from agent\n").unwrap();
-    git_in(&out1.workdir, &["add", "agent_only.txt"]);
-    git_in(&out1.workdir, &["commit", "-m", "Agent work"]);
-
-    svc.submit_review(&card1.id, &ActorKind::agent("w-div1"), "Done", None)
+    svc.submit_review(&card1.id, &ActorKind::agent("w-merge"), "Ready", None)
         .unwrap();
+    assert!(!repo.join("committed.txt").exists());
+
     let approved1 = dispatcher
-        .approve(&card1.id, &ActorKind::human("davor"), None)
+        .approve(&card1.id, &ActorKind::human("davor"), Some("Ship it"))
         .unwrap();
     assert_eq!(approved1.card.status, CardStatus::Done);
-    let m1 = approved1.merge.unwrap();
-    assert!(m1.merged);
-    assert!(!m1.fast_forward);
-    assert!(repo.join("main_only.txt").exists());
-    assert!(repo.join("agent_only.txt").exists());
+    assert_eq!(approved1.closed_session_id.as_deref(), Some(sid1.as_str()));
+    assert!(approved1.card.herdr_session_id.is_none());
     assert!(matches!(
         launcher.session_state(&sid1).unwrap(),
         SessionState::Exited { .. }
     ));
+    let merge1 = approved1.merge.expect("merge result returned");
+    assert_eq!(merge1.base_branch, "main");
+    assert!(!merge1.already_merged);
+    assert!(merge1.fast_forward);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("committed.txt")).unwrap(),
+        "committed work\n"
+    );
 
-    // Case B: Conflicting edit on README.md -> merge aborts cleanly, card stays IN_REVIEW,
-    //         and agent session stays RUNNING so human can reject & resume!
+    let events1 = svc.list_card_events(&card1.id).unwrap();
+    assert!(events1.iter().any(|e| e.event_type == "branch_merged"));
+    assert!(events1.iter().any(|e| e.event_type == "session_closed"));
+
+    // 2. Merge conflict aborts cleanly, keeps card IN_REVIEW, and keeps the session RUNNING!
     let mut req2 = NewCardRequest::new("Conflict Card", "Edits README", repo.to_string_lossy());
     req2.harness = Some("mock".into());
     let card2 = svc.create_card(req2, &ActorKind::human("davor")).unwrap();
@@ -1536,43 +1531,26 @@ fn approve_merges_diverged_worktree_branch_with_merge_commit_and_handles_conflic
     let sid2 = out2.session.herdr_session_id.clone().unwrap();
 
     std::fs::write(repo.join("README.md"), "# Main Version\n").unwrap();
-    git_in(&repo, &["add", "README.md"]);
-    git_in(&repo, &["commit", "-m", "Main edits README"]);
+    run_git_ok(&repo, &["add", "README.md"]);
+    run_git_ok(&repo, &["commit", "-m", "Main edits README"]);
 
     std::fs::write(out2.workdir.join("README.md"), "# Agent Version\n").unwrap();
-    git_in(&out2.workdir, &["add", "README.md"]);
-    git_in(&out2.workdir, &["commit", "-m", "Agent edits README"]);
+    run_git_ok(&out2.workdir, &["add", "README.md"]);
+    run_git_ok(&out2.workdir, &["commit", "-m", "Agent edits README"]);
 
     svc.submit_review(&card2.id, &ActorKind::agent("w-conf"), "Updated README", None)
         .unwrap();
-
     let err = dispatcher
         .approve(&card2.id, &ActorKind::human("davor"), None)
         .unwrap_err();
     assert!(matches!(err, KanbanError::Worktree(_)));
-
-    // Card MUST remain IN_REVIEW and session MUST stay Running!
     assert_eq!(svc.get_card(&card2.id).unwrap().status, CardStatus::InReview);
     assert_eq!(launcher.session_state(&sid2).unwrap(), SessionState::Running);
-
-    // Main repo MUST be clean (no left-over conflict markers / MERGE_HEAD).
-    let main_status = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["status", "--porcelain"])
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8_lossy(&main_status.stdout).trim().is_empty(),
-        "main worktree must remain clean after aborted merge conflict"
-    );
-    assert_eq!(
-        std::fs::read_to_string(repo.join("README.md")).unwrap(),
-        "# Main Version\n"
-    );
-
-    let events = svc.list_card_events(&card2.id).unwrap();
-    assert!(events.iter().any(|e| e.event_type == "merge_failed"));
+    assert!(svc
+        .list_card_events(&card2.id)
+        .unwrap()
+        .iter()
+        .any(|e| e.event_type == "merge_failed"));
 }
 
 #[test]
@@ -1586,26 +1564,21 @@ fn approve_merges_into_main_even_when_repo_is_checked_out_on_another_branch() {
     let launcher = Arc::new(MockSessionLauncher::default());
     let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
 
-    let git_in = |dir: &Path, args: &[&str]| {
-        let res = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(res.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&res.stderr));
-    };
+    run_git_ok(&repo, &["checkout", "-b", "wip-other"]);
 
-    // Switch main repo away from `main` onto a separate branch.
-    git_in(&repo, &["checkout", "-b", "wip-other"]);
-
-    let mut req = NewCardRequest::new("Other Branch Merge", "FF main without checkout", repo.to_string_lossy());
+    let mut req = NewCardRequest::new(
+        "Other Branch Merge",
+        "FF main without checkout",
+        repo.to_string_lossy(),
+    );
     req.harness = Some("mock".into());
     let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
     let out = dispatcher.dispatch_card(&card.id, "w-ob").unwrap();
     let sid = out.session.herdr_session_id.clone().unwrap();
 
     std::fs::write(out.workdir.join("new_feature.rs"), "// hello\n").unwrap();
+    run_git_ok(&out.workdir, &["add", "new_feature.rs"]);
+    run_git_ok(&out.workdir, &["commit", "-m", "Add new_feature.rs"]);
     svc.submit_review(&card.id, &ActorKind::agent("w-ob"), "Done", None)
         .unwrap();
 
@@ -1613,27 +1586,457 @@ fn approve_merges_into_main_even_when_repo_is_checked_out_on_another_branch() {
         .approve(&card.id, &ActorKind::human("davor"), None)
         .unwrap();
     assert_eq!(approved.card.status, CardStatus::Done);
-    assert!(approved.merge.as_ref().is_some_and(|m| m.merged && m.fast_forward));
+    assert!(
+        approved
+            .merge
+            .as_ref()
+            .is_some_and(|m| !m.already_merged && m.fast_forward)
+    );
     assert!(matches!(
         launcher.session_state(&sid).unwrap(),
         SessionState::Exited { .. }
     ));
 
-    // Main repo stayed on `wip-other`, while `refs/heads/main` now contains `new_feature.rs`!
-    let cur_branch = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&cur_branch.stdout).trim(), "wip-other");
+    assert_eq!(
+        run_git_ok(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "wip-other"
+    );
+    assert_eq!(run_git_ok(&repo, &["show", "main:new_feature.rs"]), "// hello");
+}
 
-    let show_file = Command::new("git")
+fn run_git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
         .arg("-C")
-        .arg(&repo)
-        .args(["show", "main:new_feature.rs"])
+        .arg(dir)
+        .args(args)
         .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} in {} failed: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn approve_merges_card_branch_into_base_branch_and_guards_dirty_and_conflicts() {
+    let tmp = TempDir::new("approve-merge");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+
+    // 1. Fast-forward merge into main on approve -> DONE.
+    let c1 = svc
+        .create_card(
+            NewCardRequest::new("Feature FF", "Add feature_a.txt", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
         .unwrap();
-    assert!(show_file.status.success());
-    assert_eq!(String::from_utf8_lossy(&show_file.stdout), "// hello\n");
+    svc.claim_card(&c1.id, "w1", &ActorKind::agent("w1")).unwrap();
+    let wt1 = svc.prepare_workdir(&c1.id, &ActorKind::agent("w1")).unwrap();
+
+    // Uncommitted change in worktree blocks approval and leaves card in IN_REVIEW.
+    std::fs::write(wt1.join("feature_a.txt"), "hello from card 1\n").unwrap();
+    svc.submit_review(&c1.id, &ActorKind::agent("w1"), "Added feature_a", None)
+        .unwrap();
+    let dirty_err = svc
+        .approve(&c1.id, &ActorKind::human("davor"), None)
+        .unwrap_err();
+    assert!(matches!(dirty_err, KanbanError::Worktree(_)));
+    assert_eq!(svc.get_card(&c1.id).unwrap().status, CardStatus::InReview);
+    assert!(!repo.join("feature_a.txt").exists());
+
+    // Commit in worktree, then approve -> fast-forwards main and marks DONE.
+    run_git_ok(&wt1, &["add", "feature_a.txt"]);
+    run_git_ok(&wt1, &["commit", "-m", "Add feature_a.txt"]);
+    let done1 = svc
+        .approve(&c1.id, &ActorKind::human("davor"), Some("LGTM"))
+        .unwrap();
+    assert_eq!(done1.status, CardStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("feature_a.txt")).unwrap(),
+        "hello from card 1\n"
+    );
+    let evs1 = svc.list_card_events(&c1.id).unwrap();
+    assert!(evs1.iter().any(|e| e.event_type == "branch_merged"));
+
+    // 2. Non-FF merge when main has advanced with a non-conflicting commit.
+    let c2 = svc
+        .create_card(
+            NewCardRequest::new("Feature Non-FF", "Add feature_b.txt", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&c2.id, "w2", &ActorKind::agent("w2")).unwrap();
+    let wt2 = svc.prepare_workdir(&c2.id, &ActorKind::agent("w2")).unwrap();
+
+    std::fs::write(wt2.join("feature_b.txt"), "hello from card 2\n").unwrap();
+    run_git_ok(&wt2, &["add", "feature_b.txt"]);
+    run_git_ok(&wt2, &["commit", "-m", "Add feature_b.txt"]);
+
+    // Advance main independently with another file.
+    std::fs::write(repo.join("main_change.txt"), "from main\n").unwrap();
+    run_git_ok(&repo, &["add", "main_change.txt"]);
+    run_git_ok(&repo, &["commit", "-m", "Independent main commit"]);
+
+    svc.submit_review(&c2.id, &ActorKind::agent("w2"), "Added feature_b", None)
+        .unwrap();
+    let done2 = svc
+        .approve(&c2.id, &ActorKind::human("davor"), None)
+        .unwrap();
+    assert_eq!(done2.status, CardStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("feature_b.txt")).unwrap(),
+        "hello from card 2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("main_change.txt")).unwrap(),
+        "from main\n"
+    );
+
+    // 3. Merge conflict keeps card in IN_REVIEW and aborts merge cleanly on main.
+    let c3 = svc
+        .create_card(
+            NewCardRequest::new("Conflicting Card", "Edit README.md", repo.to_string_lossy()),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    svc.claim_card(&c3.id, "w3", &ActorKind::agent("w3")).unwrap();
+    let wt3 = svc.prepare_workdir(&c3.id, &ActorKind::agent("w3")).unwrap();
+
+    std::fs::write(wt3.join("README.md"), "# Branch version\n").unwrap();
+    run_git_ok(&wt3, &["add", "README.md"]);
+    run_git_ok(&wt3, &["commit", "-m", "Branch README edit"]);
+
+    std::fs::write(repo.join("README.md"), "# Main version\n").unwrap();
+    run_git_ok(&repo, &["add", "README.md"]);
+    run_git_ok(&repo, &["commit", "-m", "Main README edit"]);
+
+    svc.submit_review(&c3.id, &ActorKind::agent("w3"), "Updated README", None)
+        .unwrap();
+    let conflict_err = svc
+        .approve(&c3.id, &ActorKind::human("davor"), None)
+        .unwrap_err();
+    assert!(matches!(conflict_err, KanbanError::Worktree(_)));
+    assert_eq!(svc.get_card(&c3.id).unwrap().status, CardStatus::InReview);
+    assert!(
+        run_git_ok(&repo, &["status", "--porcelain"]).is_empty(),
+        "repo must remain clean after aborted merge conflict"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# Main version\n"
+    );
+}
+
+#[test]
+fn blocked_state_lifecycle_idempotency_cli_and_schema_v1_upgrade() {
+    let tmp = TempDir::new("blocked-lifecycle");
+    let state_dir = tmp.path().join("state");
+    let repo = init_temp_git_repo(tmp.path());
+    let state_s = state_dir.to_string_lossy().to_string();
+    let repo_s = repo.to_string_lossy().to_string();
+
+    // 1. Verify v1 -> v2 schema migration preserves existing rows cleanly.
+    let cfg = FactoryConfig::for_dir(state_dir.clone(), "mig-box");
+    std::fs::create_dir_all(cfg.db_path().parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE cards (
+                id TEXT PRIMARY KEY, host_id TEXT NOT NULL, title TEXT NOT NULL,
+                spec TEXT NOT NULL, repo_path TEXT NOT NULL, base_branch TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE')),
+                harness TEXT NOT NULL DEFAULT 'agy', use_worktree INTEGER NOT NULL DEFAULT 1,
+                worktree_path TEXT, branch_name TEXT, weight INTEGER NOT NULL DEFAULT 1,
+                est_ram_gb REAL, est_vram_gb REAL, herdr_session_id TEXT,
+                harness_session_id TEXT, lease_owner TEXT, lease_expires_at INTEGER,
+                heartbeat_at INTEGER, retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 2,
+                needs_human_attention INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE card_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                actor TEXT NOT NULL, event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
+             );
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1000);
+             INSERT INTO cards (
+                id, host_id, title, spec, repo_path, base_branch, status, created_at, updated_at
+             ) VALUES (
+                'card-legacy01', 'mig-box', 'Legacy Card', 'Existing spec', '/tmp', 'main', 'IN_PROGRESS', 1000, 1000
+             );",
+        )
+        .unwrap();
+    }
+    let mig_svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let legacy = mig_svc.get_card("card-legacy01").unwrap();
+    assert!(!legacy.is_blocked);
+    assert!(legacy.blocked_reason.is_none());
+    assert!(legacy.blocked_kind.is_none());
+    assert!(legacy.blocked_at.is_none());
+
+    // 2. Only IN_PROGRESS cards may be blocked; TODO cards are rejected.
+    let svc = BoardService::with_probe(
+        FactoryConfig::for_dir(state_dir.clone(), "blk-box"),
+        Arc::new(StaticResourceProbe::healthy()),
+    )
+    .unwrap();
+    let card = svc
+        .create_card(
+            NewCardRequest::new("Blocked Flow", "Needs input", &repo_s),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    assert!(matches!(
+        svc.block_card(&card.id, &ActorKind::agent("w1"), "Waiting", Some("question")),
+        Err(KanbanError::InvalidTransition { .. })
+    ));
+
+    // Claim -> block (idempotent!) -> summary reflects blocked -> unblock -> re-block -> review clears blocked.
+    svc.claim_card(&card.id, "w1", &ActorKind::agent("w1")).unwrap();
+    let b1 = svc
+        .block_card_at(
+            &card.id,
+            &ActorKind::system("dispatcher"),
+            "Approve Bash: cargo test",
+            Some("permission"),
+            2000,
+        )
+        .unwrap();
+    assert!(b1.is_blocked);
+    assert_eq!(b1.status, CardStatus::InProgress, "blocked stays in IN_PROGRESS column");
+    assert_eq!(b1.blocked_reason.as_deref(), Some("Approve Bash: cargo test"));
+    assert_eq!(b1.blocked_kind.as_deref(), Some("permission"));
+    assert_eq!(b1.blocked_at, Some(2000));
+    assert_eq!(svc.summary().unwrap().blocked, 1);
+
+    // Repeating same block reason/kind is a no-op (no duplicate card_blocked events).
+    let _ = svc
+        .block_card_at(
+            &card.id,
+            &ActorKind::system("dispatcher"),
+            "Approve Bash: cargo test",
+            Some("permission"),
+            2005,
+        )
+        .unwrap();
+    let blocked_ev_count = svc
+        .list_card_events(&card.id)
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "card_blocked")
+        .count();
+    assert_eq!(blocked_ev_count, 1, "idempotent block must not spam card_events");
+
+    // Unblock clears fields and summary count.
+    let u1 = svc
+        .unblock_card(&card.id, &ActorKind::system("dispatcher"), Some("User approved"))
+        .unwrap();
+    assert!(!u1.is_blocked);
+    assert!(u1.blocked_reason.is_none());
+    assert!(u1.blocked_kind.is_none());
+    assert!(u1.blocked_at.is_none());
+    assert_eq!(svc.summary().unwrap().blocked, 0);
+
+    // CLI block / list / status / unblock round-trip.
+    let cli_blk = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "blk-box",
+        "board",
+        "block",
+        &card.id,
+        "--actor",
+        "agent:w1",
+        "--reason",
+        "Need API key from user",
+        "--kind",
+        "question",
+    ])
+    .unwrap();
+    assert!(cli_blk.contains("[BLOCKED]"));
+
+    let cli_list = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "blk-box",
+        "board",
+        "list",
+    ])
+    .unwrap();
+    assert!(cli_list.contains("[BLOCKED: Need API key from user]"));
+
+    let cli_status = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "blk-box",
+        "board",
+        "status",
+    ])
+    .unwrap();
+    assert!(cli_status.contains("BLOCKED=1"));
+
+    // Submitting for review automatically clears blocked state.
+    let rev = svc
+        .submit_review(&card.id, &ActorKind::agent("w1"), "Finished after input", None)
+        .unwrap();
+    assert_eq!(rev.status, CardStatus::InReview);
+    assert!(!rev.is_blocked);
+    assert!(rev.blocked_reason.is_none());
+    assert_eq!(svc.summary().unwrap().blocked, 0);
+}
+
+#[test]
+fn herdr_terminal_classification_and_monitor_auto_block_unblock() {
+    // 1. Unit-check herdr-core terminal.get classification across live/blocked/idle/exited states.
+    let perm_blocked = serde_json::json!({
+        "state": "live",
+        "turn": 2,
+        "status": {
+            "app": "antigravity",
+            "state": "blocked",
+            "kind": "permission",
+            "msg": "Approve Bash: git status"
+        }
+    });
+    assert_eq!(
+        classify_herdr_terminal_get(&perm_blocked),
+        SessionState::Blocked {
+            kind: Some("permission".to_string()),
+            reason: Some("Approve Bash: git status".to_string()),
+        }
+    );
+
+    let post_turn_idle = serde_json::json!({
+        "state": "live",
+        "turn": 1,
+        "status": {
+            "app": "antigravity",
+            "state": "idle"
+        }
+    });
+    assert!(matches!(
+        classify_herdr_terminal_get(&post_turn_idle),
+        SessionState::Idle { turn: 1, .. }
+    ));
+
+    let startup_idle = serde_json::json!({
+        "state": "live",
+        "turn": 0,
+        "status": {
+            "app": "antigravity",
+            "state": "idle"
+        }
+    });
+    assert_eq!(classify_herdr_terminal_get(&startup_idle), SessionState::Running);
+
+    let working = serde_json::json!({
+        "state": "live",
+        "turn": 3,
+        "status": {
+            "app": "antigravity",
+            "state": "working"
+        }
+    });
+    assert_eq!(classify_herdr_terminal_get(&working), SessionState::Running);
+
+    // 2. End-to-end dispatcher monitor automatically marks card blocked, keeps heartbeating,
+    //    and auto-unblocks once session resumes Running (for both Blocked and Idle->grace).
+    let tmp = TempDir::new("monitor-auto-block");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new("Auto Block Card", "Monitor watches session", repo.to_string_lossy());
+    req.use_worktree = Some(false);
+    req.harness = Some("agy".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "worker-mon").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+
+    let handle = dispatcher.spawn_monitor_with_grace(
+        card.id.clone(),
+        "worker-mon".into(),
+        sid.clone(),
+        Some(Duration::from_millis(25)),
+        Duration::from_millis(60),
+    );
+
+    // Transition session -> Blocked (permission prompt)
+    launcher.set_state(
+        &sid,
+        SessionState::Blocked {
+            kind: Some("permission".into()),
+            reason: Some("Approve Bash: cargo test".into()),
+        },
+    );
+    let mut observed_blocked = false;
+    for _ in 0..40 {
+        let c = svc.get_card(&card.id).unwrap();
+        if c.is_blocked && c.blocked_kind.as_deref() == Some("permission") {
+            observed_blocked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(observed_blocked, "monitor must auto-mark card blocked on SessionState::Blocked");
+
+    // Transition session back -> Running -> monitor must auto-unblock!
+    launcher.set_state(&sid, SessionState::Running);
+    let mut observed_unblocked = false;
+    for _ in 0..40 {
+        if !svc.get_card(&card.id).unwrap().is_blocked {
+            observed_unblocked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(observed_unblocked, "monitor must auto-unblock card when session resumes Running");
+
+    // Transition session -> post-turn Idle -> after 60ms grace, monitor marks blocked as waiting_input!
+    launcher.set_state(
+        &sid,
+        SessionState::Idle {
+            turn: 2,
+            reason: Some("Waiting for user input (agent idle after turn 2)".into()),
+        },
+    );
+    let mut observed_idle_block = false;
+    for _ in 0..40 {
+        let c = svc.get_card(&card.id).unwrap();
+        if c.is_blocked && c.blocked_kind.as_deref() == Some("waiting_input") {
+            observed_idle_block = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        observed_idle_block,
+        "monitor must auto-mark card blocked after post-turn Idle grace"
+    );
+
+    // Ensure heartbeats continued while blocked so lease never expired.
+    let events = svc.list_card_events(&card.id).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "heartbeat"));
+    assert!(events.iter().any(|e| e.event_type == "card_blocked"));
+    assert!(events.iter().any(|e| e.event_type == "card_unblocked"));
+
+    handle.stop();
 }

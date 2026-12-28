@@ -11,9 +11,10 @@ pub mod worktree;
 pub use config::{FactoryConfig, sanitize_host_id};
 pub use db::{KanbanStore, now_epoch_secs};
 pub use dispatcher::{
-    ApproveOutcome, AutoSessionLauncher, DirectProcessLauncher, DispatchOutcome, FactoryDispatcher,
-    HerdrLauncherConfig, HerdrSessionLauncher, LaunchedSession, MonitorHandle, SessionLauncher,
-    SessionState,
+    ApproveOutcome, AutoSessionLauncher, DEFAULT_IDLE_BLOCK_GRACE, DirectProcessLauncher,
+    DispatchOutcome, FactoryDispatcher, HerdrLauncherConfig, HerdrSessionLauncher, LaunchedSession,
+    MonitorHandle, SessionLauncher, SessionState, classify_herdr_terminal_get,
+    format_blocked_reason,
 };
 pub use harness::{
     ConfigurableHarness, DispatchCommand, HarnessAdapter, HarnessConfig, PromptDelivery,
@@ -28,4 +29,4 @@ pub use resources::{
     evaluate_resource_gate,
 };
 pub use service::BoardService;
-pub use worktree::{MergeOutcome, WorktreeInfo, WorktreeManager};
+pub use worktree::{MergeResult, WorktreeInfo, WorktreeManager};
