@@ -1,7 +1,11 @@
 use crate::camera::{CameraMode, OfficeCamera};
+use crate::cfo_metrics::{CfoReport, collect_cfo_report};
+use crate::cfo_view::{CfoTab, CfoUiState};
 use crate::hud::{HudAction, HudState, SpeechBubble, configure_retro_style, draw_hud};
 use crate::kanban_view::{KanbanUiState, find_live_terminal_session};
-use crate::renderer::{KanbanBoardVisual, OfficeRenderer, RenderParams, create_headless_device};
+use crate::renderer::{
+    CfoOfficeVisual, KanbanBoardVisual, OfficeRenderer, RenderParams, create_headless_device,
+};
 use crate::terminal_view::{
     FullscreenTerminalUiState, TERM_FONT_SIZE_DEFAULT, TERM_FONT_SIZE_MAX, TERM_FONT_SIZE_MIN,
     TerminalRenderSnapshot, copy_to_clipboard, encode_terminal_key, estimate_fullscreen_grid,
@@ -49,6 +53,9 @@ pub struct AppConfig {
     pub start_inspect: bool,
     pub start_kanban: bool,
     pub select_kanban: bool,
+    pub start_cfo: bool,
+    pub select_cfo: bool,
+    pub initial_cfo_tab: CfoTab,
     pub kanban_state_dir: Option<PathBuf>,
     pub enable_swarm: bool,
     pub select_swarm: bool,
@@ -268,8 +275,16 @@ pub struct MidMngmntCore {
     pub selected_host: Option<String>,
     pub selected_cubicle_slot: Option<usize>,
     pub selected_kanban_board: bool,
+    pub selected_cfo_office: bool,
     pub inspect_open: bool,
     pub kanban_open: bool,
+    pub cfo_open: bool,
+    pub cfo_report: Option<CfoReport>,
+    pub cfo_ui: CfoUiState,
+    cfo_refresh_timer: f32,
+    cfo_bg_tx: Sender<CfoReport>,
+    cfo_bg_rx: Receiver<CfoReport>,
+    cfo_bg_in_flight: Arc<AtomicBool>,
     pub kanban_service: Option<Arc<BoardService>>,
     pub kanban_dispatcher: Option<Arc<FactoryDispatcher>>,
     pub kanban_snapshot: Option<BoardSnapshot>,
@@ -366,6 +381,8 @@ impl MidMngmntCore {
             }
         };
         let (kanban_bg_tx, kanban_bg_rx) = mpsc::channel();
+        let (cfo_bg_tx, cfo_bg_rx) = mpsc::channel();
+        let initial_cfo_tab = cfg.initial_cfo_tab;
 
         let mut core = Self {
             ps1_mode: cfg.ps1_mode,
@@ -383,8 +400,19 @@ impl MidMngmntCore {
             selected_host: None,
             selected_cubicle_slot: None,
             selected_kanban_board: false,
+            selected_cfo_office: false,
             inspect_open: false,
             kanban_open: false,
+            cfo_open: false,
+            cfo_report: None,
+            cfo_ui: CfoUiState {
+                active_tab: initial_cfo_tab,
+                ..CfoUiState::default()
+            },
+            cfo_refresh_timer: 0.0,
+            cfo_bg_tx,
+            cfo_bg_rx,
+            cfo_bg_in_flight: Arc::new(AtomicBool::new(false)),
             kanban_service,
             kanban_dispatcher,
             kanban_snapshot: None,
@@ -427,11 +455,20 @@ impl MidMngmntCore {
         };
 
         core.refresh_kanban_now();
+        if core.cfg.start_cfo || core.cfg.select_cfo {
+            core.refresh_cfo_now();
+        } else {
+            core.spawn_cfo_bg_refresh();
+        }
         if core.adapter.status().is_live() {
             core.spawn_kanban_bg_refresh(true, false);
         }
 
-        if core.cfg.start_kanban {
+        if core.cfg.start_cfo {
+            core.open_cfo_office();
+        } else if core.cfg.select_cfo {
+            core.select_cfo_office_and_walk();
+        } else if core.cfg.start_kanban {
             core.open_kanban_board(false);
         } else if core.cfg.select_kanban {
             core.select_kanban_board_and_walk();
@@ -441,6 +478,138 @@ impl MidMngmntCore {
             core.open_inspect(&id);
         }
         core
+    }
+
+    pub fn cfo_office_visual(&self) -> CfoOfficeVisual {
+        let has_alerts = self
+            .kanban_snapshot
+            .as_ref()
+            .is_some_and(|s| s.summary.blocked > 0 || s.summary.needs_attention > 0);
+        CfoOfficeVisual {
+            selected: self.selected_cfo_office,
+            has_alerts,
+        }
+    }
+
+    /// Synchronously compute the CFO analytics report (used on `--cfo` launch & headless screenshots).
+    pub fn refresh_cfo_now(&mut self) {
+        let now_epoch = now_epoch_secs();
+        let fallback = std::env::current_dir().ok();
+        let (host_id, cards, events) = if let Some(svc) = &self.kanban_service {
+            let cards = svc.list_cards(None).unwrap_or_default();
+            let events = svc.list_lifecycle_events().unwrap_or_default();
+            (svc.config().host_id.clone(), cards, events)
+        } else {
+            ("local".to_string(), Vec::new(), Vec::new())
+        };
+        self.cfo_report = Some(collect_cfo_report(
+            &host_id,
+            &cards,
+            &events,
+            fallback.as_deref(),
+            now_epoch,
+        ));
+        self.cfo_ui.refreshing = false;
+        self.cfo_refresh_timer = 0.0;
+    }
+
+    /// Spawn a non-blocking background computation of CFO ticket & git analytics.
+    pub fn spawn_cfo_bg_refresh(&mut self) -> bool {
+        if self.cfo_bg_in_flight.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.cfo_ui.refreshing = true;
+        let svc = self.kanban_service.clone();
+        let tx = self.cfo_bg_tx.clone();
+        let flag = Arc::clone(&self.cfo_bg_in_flight);
+        let fallback = std::env::current_dir().ok();
+        std::thread::spawn(move || {
+            let now_epoch = now_epoch_secs();
+            let (host_id, cards, events) = if let Some(svc) = svc {
+                let cards = svc.list_cards(None).unwrap_or_default();
+                let events = svc.list_lifecycle_events().unwrap_or_default();
+                (svc.config().host_id.clone(), cards, events)
+            } else {
+                ("local".to_string(), Vec::new(), Vec::new())
+            };
+            let report = collect_cfo_report(
+                &host_id,
+                &cards,
+                &events,
+                fallback.as_deref(),
+                now_epoch,
+            );
+            let _ = tx.send(report);
+            flag.store(false, Ordering::Release);
+        });
+        true
+    }
+
+    /// Walk the manager into the CFO Executive Office and select the CFO NPC.
+    pub fn select_cfo_office_and_walk(&mut self) {
+        self.selected_agent_id = None;
+        self.selected_host = None;
+        self.selected_cubicle_slot = None;
+        self.selected_kanban_board = false;
+        if self.inspect_open {
+            self.close_inspect();
+        }
+        if self.kanban_open {
+            self.close_kanban_board();
+        }
+        self.cfo_open = false;
+        self.selected_cfo_office = true;
+        self.voice.play_chime(ChimeKind::Select);
+        let stand = self.layout.cfo_office.stand_pos;
+        self.player
+            .set_walk_destination(Vec2::new(stand.x, stand.z), &self.layout);
+        self.nudge_counter += 1;
+        let line = dialogue::pick_cfo_greeting(self.nudge_counter);
+        self.speech_bubbles.insert(
+            "cfo".to_string(),
+            SpeechBubble {
+                text: line.to_string(),
+                ttl: 6.0,
+            },
+        );
+        let stale = self.cfo_report.as_ref().is_none_or(|r| {
+            now_epoch_secs().saturating_sub(r.computed_at_epoch) >= 5
+        });
+        if stale {
+            self.spawn_cfo_bg_refresh();
+        }
+    }
+
+    /// Open the full-screen CFO Executive Analytics Briefing overlay.
+    pub fn open_cfo_office(&mut self) {
+        if self.inspect_open {
+            self.close_inspect();
+        }
+        if self.kanban_open {
+            self.close_kanban_board();
+        }
+        self.selected_agent_id = None;
+        self.selected_host = None;
+        self.selected_cubicle_slot = None;
+        self.selected_kanban_board = false;
+        self.selected_cfo_office = true;
+        self.cfo_open = true;
+        self.voice.play_chime(ChimeKind::Select);
+        if self.cfo_report.is_none() {
+            self.refresh_cfo_now();
+        } else {
+            let stale = self.cfo_report.as_ref().is_none_or(|r| {
+                now_epoch_secs().saturating_sub(r.computed_at_epoch) >= 5
+            });
+            if stale {
+                self.spawn_cfo_bg_refresh();
+            }
+        }
+    }
+
+    /// Close the full-screen CFO Analytics Briefing back to the 3D floor.
+    pub fn close_cfo_office(&mut self) {
+        self.cfo_open = false;
     }
 
     pub fn kanban_board_visual(&self) -> KanbanBoardVisual {
@@ -599,8 +768,12 @@ impl MidMngmntCore {
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
+        self.selected_cfo_office = false;
         if self.inspect_open {
             self.close_inspect();
+        }
+        if self.cfo_open {
+            self.close_cfo_office();
         }
         self.kanban_open = false;
         self.selected_kanban_board = true;
@@ -615,9 +788,13 @@ impl MidMngmntCore {
         if self.inspect_open {
             self.close_inspect();
         }
+        if self.cfo_open {
+            self.close_cfo_office();
+        }
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
+        self.selected_cfo_office = false;
         self.selected_kanban_board = true;
         self.kanban_open = true;
         self.kanban_ui.create_modal_open = open_create_modal;
@@ -698,17 +875,21 @@ impl MidMngmntCore {
                 .any(|h| h.name == host_name && h.connected)
     }
 
-    /// Clear all agent, host/cubicle, and wall-board selections and close any open inspect overlay.
+    /// Clear all agent, host/cubicle, CFO office, and wall-board selections and close any open overlay.
     pub fn clear_selection(&mut self) {
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
         self.selected_kanban_board = false;
+        self.selected_cfo_office = false;
         if self.inspect_open {
             self.close_inspect();
         }
         if self.kanban_open {
             self.close_kanban_board();
+        }
+        if self.cfo_open {
+            self.close_cfo_office();
         }
     }
 
@@ -716,11 +897,15 @@ impl MidMngmntCore {
     pub fn select_host_and_walk(&mut self, host_name: &str, cubicle_slot: Option<usize>) {
         self.selected_agent_id = None;
         self.selected_kanban_board = false;
+        self.selected_cfo_office = false;
         if self.inspect_open {
             self.close_inspect();
         }
         if self.kanban_open {
             self.close_kanban_board();
+        }
+        if self.cfo_open {
+            self.close_cfo_office();
         }
 
         let target_slot = cubicle_slot
@@ -909,6 +1094,17 @@ impl MidMngmntCore {
             }
         }
 
+        // Apply any completed background CFO analytics computation without blocking frames.
+        while let Ok(report) = self.cfo_bg_rx.try_recv() {
+            self.cfo_report = Some(report);
+            self.cfo_ui.refreshing = false;
+        }
+        self.cfo_refresh_timer += dt;
+        let cfo_interval = if self.cfo_open { 10.0 } else { 30.0 };
+        if self.cfo_refresh_timer >= cfo_interval && self.spawn_cfo_bg_refresh() {
+            self.cfo_refresh_timer = 0.0;
+        }
+
         // Automatically sync blocked status on IN_PROGRESS cards from live agent sessions.
         self.sync_kanban_blocked_states(dt);
 
@@ -957,6 +1153,7 @@ impl MidMngmntCore {
         // Player WASD movement (disabled while typing into egui text fields or when inspecting).
         let kb_captured = self.inspect_open
             || self.kanban_open
+            || self.cfo_open
             || self.egui_ctx.egui_wants_keyboard_input()
             || self.is_terminal_focused();
         let move_dir = if kb_captured {
@@ -988,6 +1185,36 @@ impl MidMngmntCore {
         };
 
         self.player.update(dt, move_dir, &self.layout);
+        // Once the manager arrives at the CFO briefing spot, smoothly turn to face the CFO
+        // across the mahogany desk so Chase Camera frames the CFO & Q4 chart straight ahead!
+        if self.selected_cfo_office
+            && !self.player.is_moving
+            && self.player.walk_path.is_empty()
+            && self.player.walk_target.is_none()
+        {
+            let p_xz = Vec2::new(self.player.pos.x, self.player.pos.z);
+            let stand_xz = Vec2::new(
+                self.layout.cfo_office.stand_pos.x,
+                self.layout.cfo_office.stand_pos.z,
+            );
+            if p_xz.distance(stand_xz) < 0.45 {
+                let to_desk = Vec2::new(
+                    self.layout.cfo_office.desk_pos.x - self.player.pos.x,
+                    self.layout.cfo_office.desk_pos.z - self.player.pos.z,
+                );
+                if to_desk.length_squared() > 1e-4 {
+                    let desired_yaw = to_desk.x.atan2(to_desk.y);
+                    let mut diff = desired_yaw - self.player.yaw;
+                    while diff > std::f32::consts::PI {
+                        diff -= std::f32::consts::TAU;
+                    }
+                    while diff < -std::f32::consts::PI {
+                        diff += std::f32::consts::TAU;
+                    }
+                    self.player.yaw += diff * (dt * 10.0).min(1.0);
+                }
+            }
+        }
         self.camera
             .update_with_layout(dt, self.player.pos, self.player.yaw, &self.layout);
 
@@ -1098,8 +1325,8 @@ impl MidMngmntCore {
             b.ttl > 0.0
         });
 
-        // Periodic deadpan ambient corporate memo when idle (suppressed while inspecting terminal or Kanban).
-        if !self.inspect_open && !self.kanban_open {
+        // Periodic deadpan ambient corporate memo when idle (suppressed while inspecting terminal, Kanban, or CFO).
+        if !self.inspect_open && !self.kanban_open && !self.cfo_open {
             self.ambient_memo_timer -= dt;
             if self.ambient_memo_timer <= 0.0 {
                 self.ambient_memo_timer = 28.0;
@@ -1338,6 +1565,21 @@ impl MidMngmntCore {
                 HudAction::KanbanAttachTerminal(session_id) => {
                     self.close_kanban_board();
                     self.open_inspect(&session_id);
+                }
+                HudAction::SelectCfoOffice => {
+                    self.select_cfo_office_and_walk();
+                }
+                HudAction::OpenCfoOffice => {
+                    self.open_cfo_office();
+                }
+                HudAction::CloseCfoOffice => {
+                    self.close_cfo_office();
+                }
+                HudAction::CfoRefreshMetrics => {
+                    if self.spawn_cfo_bg_refresh() {
+                        self.cfo_refresh_timer = 0.0;
+                        self.set_toast("CFO LEDGER REFRESHING...", 2.5);
+                    }
                 }
             }
         }
@@ -1811,8 +2053,12 @@ impl MidMngmntCore {
         self.selected_host = None;
         self.selected_cubicle_slot = None;
         self.selected_kanban_board = false;
+        self.selected_cfo_office = false;
         if self.kanban_open {
             self.close_kanban_board();
+        }
+        if self.cfo_open {
+            self.close_cfo_office();
         }
         self.selected_agent_id = Some(id.to_string());
         self.voice.play_chime(ChimeKind::Select);
@@ -1838,11 +2084,15 @@ impl MidMngmntCore {
     }
 
     pub fn open_inspect(&mut self, id: &str) {
-        // Mutually exclusive with full-screen Wall Kanban Board overlay.
+        // Mutually exclusive with full-screen Wall Kanban Board & CFO overlays.
         if self.kanban_open {
             self.close_kanban_board();
         }
+        if self.cfo_open {
+            self.close_cfo_office();
+        }
         self.selected_kanban_board = false;
+        self.selected_cfo_office = false;
         // Drop any previous attach pipe cleanly before switching agents.
         self.terminal_view = None;
         self.pending_pty_resize = None;
@@ -2316,9 +2566,28 @@ impl MidMngmntCore {
             return;
         }
 
+        // 0b. Check 3D raycast against the CFO NPC & executive mahogany desk.
+        if self
+            .camera
+            .ray_hits_cfo_office(sx, sy, w, h, &self.layout.cfo_office)
+        {
+            self.select_cfo_office_and_walk();
+            return;
+        }
+
         let Some(floor_xz) = self.camera.screen_to_floor(sx, sy, w, h) else {
             return;
         };
+
+        // Clicking inside the CFO desk/chair footprint selects the CFO office cleanly.
+        let cfo_desk_xz = Vec2::new(
+            self.layout.cfo_office.desk_pos.x,
+            self.layout.cfo_office.desk_pos.z,
+        );
+        if floor_xz.distance(cfo_desk_xz) < 1.35 {
+            self.select_cfo_office_and_walk();
+            return;
+        }
 
         // 1a. Check if user clicked directly on a walking / break-room worker first!
         let mut best_walker: Option<(String, f32)> = None;
@@ -2423,8 +2692,12 @@ impl MidMngmntCore {
                 selected_host: self.selected_host.as_deref(),
                 selected_cubicle_slot: self.selected_cubicle_slot,
                 selected_kanban_board: self.selected_kanban_board,
+                selected_cfo_office: self.selected_cfo_office,
                 inspect_open: self.inspect_open,
                 kanban_open: self.kanban_open,
+                cfo_open: self.cfo_open,
+                cfo_report: self.cfo_report.as_ref(),
+                cfo_ui: &mut self.cfo_ui,
                 kanban_snapshot: self.kanban_snapshot.as_ref(),
                 kanban_selected_events: &self.kanban_selected_events,
                 kanban_ui: &mut self.kanban_ui,
@@ -2616,6 +2889,29 @@ impl MidMngmntCore {
     }
 
     pub fn handle_shortcut_key(&mut self, code: KeyCode) {
+        if self.cfo_open {
+            match code {
+                KeyCode::Escape | KeyCode::KeyO => self.close_cfo_office(),
+                KeyCode::Digit1 => self.cfo_ui.active_tab = CfoTab::Overview,
+                KeyCode::Digit2 => self.cfo_ui.active_tab = CfoTab::DeliveryQuality,
+                KeyCode::Digit3 => self.cfo_ui.active_tab = CfoTab::FleetCapacity,
+                KeyCode::Tab => {
+                    self.cfo_ui.active_tab = if self.modifiers.shift {
+                        self.cfo_ui.active_tab.prev()
+                    } else {
+                        self.cfo_ui.active_tab.next()
+                    };
+                }
+                KeyCode::KeyR => {
+                    if self.spawn_cfo_bg_refresh() {
+                        self.cfo_refresh_timer = 0.0;
+                    }
+                }
+                KeyCode::KeyB => self.open_kanban_board(false),
+                _ => {}
+            }
+            return;
+        }
         if self.kanban_open {
             if code == KeyCode::Escape {
                 if self.kanban_ui.create_modal_open {
@@ -2625,6 +2921,8 @@ impl MidMngmntCore {
                 }
             } else if !self.egui_ctx.egui_wants_keyboard_input() && code == KeyCode::KeyB {
                 self.close_kanban_board();
+            } else if !self.egui_ctx.egui_wants_keyboard_input() && code == KeyCode::KeyO {
+                self.open_cfo_office();
             }
             return;
         }
@@ -2667,8 +2965,17 @@ impl MidMngmntCore {
                     self.select_kanban_board_and_walk();
                 }
             }
+            KeyCode::KeyO => {
+                if self.selected_cfo_office {
+                    self.open_cfo_office();
+                } else {
+                    self.select_cfo_office_and_walk();
+                }
+            }
             KeyCode::KeyE => {
-                if self.selected_kanban_board {
+                if self.selected_cfo_office {
+                    self.open_cfo_office();
+                } else if self.selected_kanban_board {
                     self.open_kanban_board(false);
                 } else if let Some(id) = self.selected_agent_id.clone() {
                     self.open_inspect(&id);
@@ -2730,7 +3037,12 @@ impl MidMngmntCore {
                 self.toggle_swarm_visibility();
             }
             KeyCode::KeyR => {
-                if self.inspect_open
+                if self.selected_cfo_office {
+                    if self.spawn_cfo_bg_refresh() {
+                        self.cfo_refresh_timer = 0.0;
+                        self.set_toast("CFO LEDGER REFRESHING...", 2.5);
+                    }
+                } else if self.inspect_open
                     && let Some(id) = self.selected_agent_id.clone()
                 {
                     self.refresh_terminal_snapshot(&id, false);
@@ -2756,6 +3068,7 @@ impl MidMngmntCore {
                 } else if self.selected_agent_id.is_some()
                     || self.selected_host.is_some()
                     || self.selected_kanban_board
+                    || self.selected_cfo_office
                 {
                     self.clear_selection();
                 }
@@ -2957,10 +3270,11 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
         time_secs: core.time_secs,
         ps1_mode: core.ps1_mode,
         crt_flicker: 1.0,
-        skip_3d_scene: core.inspect_open || core.kanban_open,
+        skip_3d_scene: core.inspect_open || core.kanban_open || core.cfo_open,
     };
 
     renderer.set_kanban_visual(core.kanban_board_visual());
+    renderer.set_cfo_visual(core.cfo_office_visual());
     renderer.render_offscreen_png(
         &output_path,
         &core.layout,
@@ -3213,6 +3527,7 @@ impl ApplicationHandler for WindowedApp {
                     && button == MouseButton::Left
                     && !self.core.inspect_open
                     && !self.core.kanban_open
+                    && !self.core.cfo_open
                     && !self.core.egui_ctx.egui_wants_pointer_input()
                     && let Some(gpu) = &self.gpu
                 {
@@ -3234,6 +3549,7 @@ impl ApplicationHandler for WindowedApp {
                 };
                 if self.core.inspect_open
                     || self.core.kanban_open
+                    || self.core.cfo_open
                     || self.core.egui_ctx.egui_wants_pointer_input()
                 {
                     self.core.pending_egui_events.push(Event::MouseWheel {
@@ -3348,9 +3664,12 @@ impl ApplicationHandler for WindowedApp {
                                 time_secs: self.core.time_secs,
                                 ps1_mode: self.core.ps1_mode,
                                 crt_flicker: 1.0,
-                                skip_3d_scene: self.core.inspect_open || self.core.kanban_open,
+                                skip_3d_scene: self.core.inspect_open
+                                    || self.core.kanban_open
+                                    || self.core.cfo_open,
                             };
                             gpu.renderer.set_kanban_visual(self.core.kanban_board_visual());
+                            gpu.renderer.set_cfo_visual(self.core.cfo_office_visual());
                             gpu.renderer.render_to_view(
                                 &view,
                                 &self.core.layout,
@@ -3462,6 +3781,9 @@ mod tests {
             start_inspect,
             start_kanban: false,
             select_kanban: false,
+            start_cfo: false,
+            select_cfo: false,
+            initial_cfo_tab: CfoTab::Overview,
             kanban_state_dir: Some(kanban_dir),
             enable_swarm,
             select_swarm,
@@ -4409,5 +4731,60 @@ mod tests {
         if let Some(s) = sid2 {
             let _ = launcher.terminate(&s);
         }
+    }
+
+    #[test]
+    fn cfo_office_selection_hotkeys_tabs_and_mutual_exclusion() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        core.refresh_cfo_now();
+        assert!(!core.selected_cfo_office);
+        assert!(!core.cfo_open);
+
+        // First [O] selects CFO office and walks manager to CFO stand_pos.
+        core.handle_shortcut_key(KeyCode::KeyO);
+        assert!(core.selected_cfo_office);
+        assert!(!core.cfo_open);
+        assert!(core.speech_bubbles.contains_key("cfo"));
+        let (mut d0, _) = core.run_egui_frame(1440, 810, 1.0);
+        d0.clear();
+
+        // Second [O] (or [E]) opens the full-screen CFO Executive Analytics Briefing.
+        core.handle_shortcut_key(KeyCode::KeyO);
+        assert!(core.cfo_open);
+        assert!(!core.kanban_open);
+        assert!(!core.inspect_open);
+        assert_eq!(core.cfo_ui.active_tab, CfoTab::Overview);
+        assert!(
+            !core.cfo_ui.refreshing,
+            "freshly computed report must not re-trigger stuck REFRESHING badge"
+        );
+
+        // Render all 3 tabs and verify [1]/[2]/[3] and [Tab] switching.
+        for (key, expected) in [
+            (KeyCode::Digit1, CfoTab::Overview),
+            (KeyCode::Digit2, CfoTab::DeliveryQuality),
+            (KeyCode::Digit3, CfoTab::FleetCapacity),
+            (KeyCode::Tab, CfoTab::Overview),
+        ] {
+            core.handle_shortcut_key(key);
+            assert_eq!(core.cfo_ui.active_tab, expected);
+            let (mut d, _) = core.run_egui_frame(1440, 810, 1.0);
+            d.clear();
+        }
+
+        // Bidirectional jump: [B] inside CFO opens Kanban, [O] inside Kanban returns to CFO.
+        core.handle_shortcut_key(KeyCode::KeyB);
+        assert!(core.kanban_open);
+        assert!(!core.cfo_open);
+        core.handle_shortcut_key(KeyCode::KeyO);
+        assert!(core.cfo_open);
+        assert!(!core.kanban_open);
+
+        // [Esc] closes CFO overlay back to 3D floor; second [Esc] unselects CFO office.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.cfo_open);
+        assert!(core.selected_cfo_office);
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.selected_cfo_office);
     }
 }

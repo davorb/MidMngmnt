@@ -323,6 +323,25 @@ impl KanbanStore {
         Ok(out)
     }
 
+    /// Chronological (oldest-first) lifecycle events across all cards, excluding high-frequency
+    /// `heartbeat` rows so executive analytics (cycle time, lead time, review wait, blocks,
+    /// retries, merges) cover the entire board history efficiently.
+    pub fn list_lifecycle_events(&self) -> Result<Vec<CardEvent>, KanbanError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, card_id, actor, event_type, payload_json, created_at
+             FROM card_events
+             WHERE event_type != 'heartbeat'
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_event)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn append_event(
         &self,
         card_id: &str,

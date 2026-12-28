@@ -1643,6 +1643,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "chrono",
  "clap",
  "egui",
  "glam",
@@ -1652,6 +1653,7 @@ dependencies = [
  "mid-term",
  "mid-voice",
  "pollster",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "wgpu",

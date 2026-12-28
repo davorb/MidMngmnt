@@ -112,6 +112,10 @@ impl BoardService {
         self.store.list_recent_events(limit)
     }
 
+    pub fn list_lifecycle_events(&self) -> Result<Vec<CardEvent>, KanbanError> {
+        self.store.list_lifecycle_events()
+    }
+
     pub fn create_card(
         &self,
         req: NewCardRequest,

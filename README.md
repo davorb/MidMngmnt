@@ -184,6 +184,7 @@ mid-factory board cleanup-worktree <CARD_ID>
 | Mouse Wheel | Zoom isometric camera (or scroll terminal scrollback in inspect view) |
 | `Tab` | Cycle through active agents (physical hosts and swarm workers) |
 | `B` | Select & walk to the 3D Wall Kanban Board; press `[B]` again to open/close the full-screen **Factory Kanban Board** |
+| `O` | Select & walk to the 3D **CFO Executive Office**; press `[O]` again (or `[E]`) to open/close the tabbed **CFO Agent Analytics Briefing** (`[1-3]` / `Tab` to switch tabs) |
 | `E` | Open `[E] INSPECT` full-screen VT500 live terminal / swarm feed (or open the full-screen Kanban Board when the board is selected) |
 | `R` | Refresh the open terminal or Antigravity swarm feed (`[E] INSPECT`) |
 | `H` | `[H] HURRY UP` — send a dry corporate-speak nudge straight to a `herdr-core` agent |
@@ -214,6 +215,8 @@ mid-factory board cleanup-worktree <CARD_ID>
 | `--inspect` | Open the `[E] INSPECT` full-screen VT500 terminal overlay immediately on launch |
 | `--kanban` | Open the full-screen inspected Wall Kanban Board overlay immediately on launch |
 | `--select-kanban` | Focus and highlight the 3D Wall Kanban Board on launch (handy with `--screenshot`) |
+| `--cfo` | Open the full-screen tabbed CFO Agent Analytics Briefing overlay immediately on launch (`--cfo-tab overview\|delivery\|fleet`) |
+| `--select-cfo` | Focus and walk to the 3D CFO Executive Office on launch (handy with `--screenshot`) |
 | `--kanban-state-dir <DIR>` | Override persistent state directory for the host-local Kanban SQLite DB |
 | `--no-swarm` | Disable Antigravity swarm pod discovery on launch (toggle in-app with `[G]`) |
 | `--select-swarm` | Focus the first active Antigravity swarm worker on launch (handy with `--inspect` / `--screenshot`) |

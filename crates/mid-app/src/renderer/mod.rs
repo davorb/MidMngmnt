@@ -12,9 +12,9 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::OfficeCamera;
 use crate::renderer::egui_wgpu::EguiWgpuRenderer;
-pub use crate::renderer::mesh::KanbanBoardVisual;
+pub use crate::renderer::mesh::{CfoOfficeVisual, KanbanBoardVisual};
 use crate::renderer::mesh::{
-    MeshBuilder, Vertex3D, build_decal_mesh_with_kanban, build_dynamic_mesh_with_kanban,
+    MeshBuilder, Vertex3D, build_decal_mesh_full, build_dynamic_mesh_full,
     build_static_office_mesh,
 };
 use crate::renderer::textures::build_office_atlas;
@@ -81,6 +81,7 @@ pub struct OfficeRenderer {
 
     lights: [[f32; 4]; MAX_LIGHTS],
     kanban_visual: KanbanBoardVisual,
+    cfo_visual: CfoOfficeVisual,
     egui_renderer: EguiWgpuRenderer,
 }
 
@@ -352,12 +353,17 @@ impl OfficeRenderer {
             decal_ib_cap,
             lights,
             kanban_visual: KanbanBoardVisual::default(),
+            cfo_visual: CfoOfficeVisual::default(),
             egui_renderer,
         }
     }
 
     pub fn set_kanban_visual(&mut self, visual: KanbanBoardVisual) {
         self.kanban_visual = visual;
+    }
+
+    pub fn set_cfo_visual(&mut self, visual: CfoOfficeVisual) {
+        self.cfo_visual = visual;
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -463,16 +469,17 @@ impl OfficeRenderer {
             self.queue
                 .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-            build_dynamic_mesh_with_kanban(
+            build_dynamic_mesh_full(
                 &mut self.dynamic_mesh,
                 layout,
                 sessions,
                 worker_sim,
                 player,
                 self.kanban_visual,
+                self.cfo_visual,
                 params.time_secs,
             );
-            build_decal_mesh_with_kanban(
+            build_decal_mesh_full(
                 &mut self.decal_mesh,
                 layout,
                 sessions,
@@ -482,6 +489,7 @@ impl OfficeRenderer {
                 selected_host,
                 selected_cubicle_slot,
                 self.kanban_visual,
+                self.cfo_visual,
                 params.time_secs,
             );
 

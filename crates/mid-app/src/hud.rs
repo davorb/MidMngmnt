@@ -1,4 +1,6 @@
 use crate::camera::{CameraMode, OfficeCamera};
+use crate::cfo_metrics::{CfoReport, format_duration_compact};
+use crate::cfo_view::{CfoUiState, draw_fullscreen_cfo_workspace};
 use crate::kanban_view::{KanbanUiState, draw_fullscreen_kanban_workspace};
 use crate::terminal_view::{
     FullscreenTerminalUiState, TerminalRenderSnapshot, draw_fullscreen_terminal_workspace,
@@ -78,6 +80,10 @@ pub enum HudAction {
     KanbanCleanupWorktree(String),
     KanbanSweep,
     KanbanAttachTerminal(String),
+    SelectCfoOffice,
+    OpenCfoOffice,
+    CloseCfoOffice,
+    CfoRefreshMetrics,
 }
 
 /// Active speech bubble shown above a cubicle after a nudge or voice reply.
@@ -102,8 +108,12 @@ pub struct HudState<'a> {
     pub selected_host: Option<&'a str>,
     pub selected_cubicle_slot: Option<usize>,
     pub selected_kanban_board: bool,
+    pub selected_cfo_office: bool,
     pub inspect_open: bool,
     pub kanban_open: bool,
+    pub cfo_open: bool,
+    pub cfo_report: Option<&'a CfoReport>,
+    pub cfo_ui: &'a mut CfoUiState,
     pub kanban_snapshot: Option<&'a BoardSnapshot>,
     pub kanban_selected_events: &'a [CardEvent],
     pub kanban_ui: &'a mut KanbanUiState,
@@ -139,6 +149,7 @@ const COL_COFFEE: Color32 = Color32::from_rgb(226, 178, 114);
 const COL_PHOSPHOR: Color32 = Color32::from_rgb(126, 246, 168);
 const COL_SWARM: Color32 = Color32::from_rgb(176, 132, 248);
 const COL_SWARM_SOFT: Color32 = Color32::from_rgb(206, 178, 255);
+const COL_CFO_GOLD: Color32 = Color32::from_rgb(242, 202, 92);
 
 const fn from_rgba_unmultiplied_const(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     let rf = (r as u16 * a as u16 / 255) as u8;
@@ -178,6 +189,24 @@ pub fn configure_retro_style(ctx: &Context) {
 pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
     let mut actions = Vec::new();
 
+    // When full-screen CFO Analytics Briefing is open, render cleanly without 3D HUD bleed.
+    if state.cfo_open {
+        draw_fullscreen_cfo_workspace(
+            ctx,
+            state.viewport_w,
+            state.viewport_h,
+            state.adapter_status,
+            state.cfo_report,
+            state.kanban_snapshot,
+            state.hosts,
+            state.sessions,
+            state.worker_sim,
+            state.cfo_ui,
+            &mut actions,
+        );
+        return actions;
+    }
+
     // When full-screen Kanban overlay is open, render the corporate-slate board workspace
     // cleanly without any 3D office HUD clutter bleeding through.
     if state.kanban_open {
@@ -211,10 +240,20 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
     draw_host_pod_banners(ctx, state, &mut actions);
 
     // 1b. Clickable World-Space Wall Kanban Board Nameplate.
-    draw_kanban_world_label(ctx, state, &mut actions);
+    let kb_rect = draw_kanban_world_label(ctx, state, &mut actions);
 
-    // 2. Diegetic World-Space Cubicle Agent Labels + Speech Bubbles.
-    draw_world_labels(ctx, state, &mut actions);
+    // 1c. Clickable World-Space CFO Office Nameplate + Greeting Speech Bubble.
+    let cfo_rect = draw_cfo_world_label(ctx, state, &mut actions);
+
+    // 2. Diegetic World-Space Cubicle Agent Labels + Speech Bubbles (avoiding Kanban & CFO labels).
+    let mut reserved_world_rects = Vec::with_capacity(2);
+    if let Some(r) = kb_rect {
+        reserved_world_rects.push(r);
+    }
+    if let Some(r) = cfo_rect {
+        reserved_world_rects.push(r);
+    }
+    draw_world_labels(ctx, state, &reserved_world_rects, &mut actions);
 
     // 3. Top-Left Main Status Header (`MidMngmnt v1.0.0`, `herdr-core // ...`, hosts, live counts).
     draw_top_left_header(ctx, state, counts, &mut actions);
@@ -397,21 +436,22 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<
     }
 }
 
-fn draw_kanban_world_label(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudAction>) {
+fn draw_kanban_world_label(
+    ctx: &Context,
+    state: &HudState<'_>,
+    actions: &mut Vec<HudAction>,
+) -> Option<egui::Rect> {
     let kb = state.layout.kanban_board;
-    let Some(screen_pos) =
+    let screen_pos =
         state
             .camera
-            .world_to_screen(kb.label_anchor, state.viewport_w, state.viewport_h)
-    else {
-        return;
-    };
+            .world_to_screen(kb.label_anchor, state.viewport_w, state.viewport_h)?;
     if screen_pos.x < 40.0
         || screen_pos.x > state.viewport_w - 40.0
         || screen_pos.y < 24.0
         || screen_pos.y > state.viewport_h - 60.0
     {
-        return;
+        return None;
     }
 
     let summary = state.kanban_snapshot.map(|s| &s.summary);
@@ -442,10 +482,11 @@ fn draw_kanban_world_label(ctx: &Context, state: &HudState<'_>, actions: &mut Ve
         state.viewport_h,
         state.selected_agent_id.is_some()
             || state.selected_host.is_some()
-            || state.selected_kanban_board,
+            || state.selected_kanban_board
+            || state.selected_cfo_office,
         state.memo_toast.is_some(),
     );
-    let (label_pos, _) = place_world_rect(
+    let (label_pos, kb_label_rect) = place_world_rect(
         Pos2::new(screen_pos.x, screen_pos.y - 4.0),
         Vec2::new(194.0, 44.0),
         state.viewport_w,
@@ -539,6 +580,164 @@ fn draw_kanban_world_label(ctx: &Context, state: &HudState<'_>, actions: &mut Ve
                 actions.push(HudAction::SelectKanbanBoard);
             }
         });
+    Some(kb_label_rect)
+}
+
+const CFO_BUBBLE_CANDIDATE_OFFSETS: [(f32, f32); 12] = [
+    (168.0, 14.0),
+    (168.0, -28.0),
+    (0.0, -52.0),
+    (210.0, 38.0),
+    (-168.0, 14.0),
+    (0.0, 86.0),
+    (168.0, 64.0),
+    (240.0, 10.0),
+    (-168.0, 64.0),
+    (0.0, 132.0),
+    (168.0, 114.0),
+    (240.0, 74.0),
+];
+
+fn draw_cfo_world_label(
+    ctx: &Context,
+    state: &HudState<'_>,
+    actions: &mut Vec<HudAction>,
+) -> Option<egui::Rect> {
+    let cfo = state.layout.cfo_office;
+    let screen_pos =
+        state
+            .camera
+            .world_to_screen(cfo.label_anchor, state.viewport_w, state.viewport_h)?;
+    if screen_pos.x < 40.0
+        || screen_pos.x > state.viewport_w - 40.0
+        || screen_pos.y < 24.0
+        || screen_pos.y > state.viewport_h - 60.0
+    {
+        return None;
+    }
+
+    let t7 = state.cfo_report.map(|r| r.tickets.completed_7d).unwrap_or(0);
+    let c7 = state.cfo_report.map(|r| r.git.commits_7d).unwrap_or(0);
+    let border_col = if state.selected_cfo_office {
+        COL_PHOSPHOR
+    } else {
+        COL_CFO_GOLD
+    };
+    let stroke_w = if state.selected_cfo_office { 2.2 } else { 1.4 };
+
+    let hud_exclusions = build_hud_exclusion_rects(
+        state.viewport_w,
+        state.viewport_h,
+        state.selected_agent_id.is_some()
+            || state.selected_host.is_some()
+            || state.selected_kanban_board
+            || state.selected_cfo_office,
+        state.memo_toast.is_some(),
+    );
+    let (label_pos, label_rect) = place_world_rect(
+        Pos2::new(screen_pos.x, screen_pos.y - 4.0),
+        Vec2::new(172.0, 42.0),
+        state.viewport_w,
+        state.viewport_h,
+        &hud_exclusions,
+        &[],
+        &[],
+        &LABEL_CANDIDATE_OFFSETS,
+    );
+
+    egui::Area::new(egui::Id::unique("cfo_office_world_label"))
+        .fade_in(false)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(label_pos)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            let resp = Frame::new()
+                .fill(if state.selected_cfo_office {
+                    Color32::from_rgba_premultiplied(20, 34, 34, 246)
+                } else {
+                    Color32::from_rgba_premultiplied(15, 22, 24, 232)
+                })
+                .stroke(Stroke::new(stroke_w, border_col))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("CFO // ANALYTICS [O]")
+                                .font(FontId::monospace(10.5))
+                                .strong()
+                                .color(COL_CFO_GOLD),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("7D: {t7} TKT"))
+                                    .font(FontId::monospace(9.5))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new("|")
+                                    .font(FontId::monospace(9.5))
+                                    .color(BORDER_SLATE),
+                            );
+                            ui.label(
+                                RichText::new(format!("{c7} CMT"))
+                                    .font(FontId::monospace(9.5))
+                                    .color(COL_IDLE),
+                            );
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+            if resp.double_clicked() {
+                actions.push(HudAction::OpenCfoOffice);
+            } else if resp.clicked() {
+                actions.push(HudAction::SelectCfoOffice);
+            }
+        });
+
+    if let Some(bubble) = state.speech_bubbles.get("cfo") {
+        let est_lines = ((bubble.text.len() + 2) as f32 / 29.0)
+            .ceil()
+            .clamp(1.0, 4.0);
+        let bubble_size = Vec2::new(244.0, 18.0 + est_lines * 15.0);
+        // Prefer placing the CFO greeting bubble east of the label over the corridor/north alcove
+        // so the CFO NPC, mahogany desk, banker's lamp, and wall chart stay unobstructed!
+        let natural_anchor = Pos2::new(label_pos.x, label_rect.bottom());
+        let (bubble_pos, _) = place_world_rect(
+            natural_anchor,
+            bubble_size,
+            state.viewport_w,
+            state.viewport_h,
+            &hud_exclusions,
+            &[],
+            &[label_rect],
+            &CFO_BUBBLE_CANDIDATE_OFFSETS,
+        );
+        egui::Area::new(egui::Id::unique("cfo_speech_bubble"))
+            .fade_in(false)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(bubble_pos)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_premultiplied(238, 232, 212, 246))
+                    .stroke(Stroke::new(1.5, Color32::from_rgb(122, 98, 44)))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_max_width(225.0);
+                        ui.label(
+                            RichText::new(format!("\"{}\"", bubble.text))
+                                .font(FontId::monospace(10.5))
+                                .color(Color32::from_rgb(26, 30, 28)),
+                        );
+                    });
+            });
+    }
+    Some(label_rect)
 }
 
 fn draw_top_left_header(
@@ -693,7 +892,12 @@ fn draw_top_left_header(
         });
 }
 
-fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudAction>) {
+fn draw_world_labels(
+    ctx: &Context,
+    state: &HudState<'_>,
+    reserved_world_rects: &[egui::Rect],
+    actions: &mut Vec<HudAction>,
+) {
     let inspect_left = if state.inspect_open {
         let pw = (state.viewport_w - 40.0).clamp(480.0, 620.0);
         state.viewport_w - pw - 42.0
@@ -707,7 +911,8 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
         state.viewport_h,
         state.selected_agent_id.is_some()
             || state.selected_host.is_some()
-            || state.selected_kanban_board,
+            || state.selected_kanban_board
+            || state.selected_cfo_office,
         state.memo_toast.is_some(),
     );
     if state.inspect_open {
@@ -724,7 +929,9 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
         label_rect: egui::Rect,
     }
 
-    let mut placed_label_rects: Vec<egui::Rect> = Vec::with_capacity(state.sessions.len());
+    let mut placed_label_rects: Vec<egui::Rect> =
+        Vec::with_capacity(state.sessions.len() + reserved_world_rects.len());
+    placed_label_rects.extend_from_slice(reserved_world_rects);
     let mut visible_agents: Vec<VisibleAgent<'_>> = Vec::with_capacity(state.sessions.len());
 
     // Pass 1: Place every visible agent nameplate cleanly without overlapping earlier labels or HUD.
@@ -983,9 +1190,14 @@ fn build_hud_exclusion_rects(
         Pos2::new(0.0, (viewport_h - 114.0).max(0.0)),
         Pos2::new(330.0, viewport_h),
     ));
-    // Bottom-right minimap + quick toggles bar.
+    // Bottom-right quick controls bar (widened to cover [C]..[O] CFO..[N] +AGENT).
     rects.push(egui::Rect::from_min_max(
-        Pos2::new((viewport_w - 384.0).max(0.0), (viewport_h - 210.0).max(0.0)),
+        Pos2::new((viewport_w - 566.0).max(0.0), (viewport_h - 212.0).max(0.0)),
+        Pos2::new(viewport_w, (viewport_h - 152.0).max(0.0)),
+    ));
+    // Bottom-right isometric minimap card.
+    rects.push(egui::Rect::from_min_max(
+        Pos2::new((viewport_w - 256.0).max(0.0), (viewport_h - 154.0).max(0.0)),
         Pos2::new(viewport_w, viewport_h),
     ));
     if has_selection_menu {
@@ -1085,6 +1297,121 @@ fn draw_top_right_action_menu(
     state: &HudState<'_>,
     actions: &mut Vec<HudAction>,
 ) {
+    if state.selected_cfo_office {
+        let t_today = state.cfo_report.map(|r| r.tickets.completed_today).unwrap_or(0);
+        let t_7d = state.cfo_report.map(|r| r.tickets.completed_7d).unwrap_or(0);
+        let c_today = state.cfo_report.map(|r| r.git.commits_today).unwrap_or(0);
+        let c_7d = state.cfo_report.map(|r| r.git.commits_7d).unwrap_or(0);
+        let cyc = state
+            .cfo_report
+            .and_then(|r| r.tickets.cycle_time_p50_secs)
+            .map(format_duration_compact)
+            .unwrap_or_else(|| "--".to_string());
+        let fp = state
+            .cfo_report
+            .and_then(|r| r.tickets.first_pass_approval_pct)
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "--".to_string());
+
+        egui::Area::new(egui::Id::unique("context_action_menu"))
+            .fade_in(false)
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(BG_PANEL_DEEP)
+                    .stroke(Stroke::new(1.5, COL_CFO_GOLD))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(260.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("[×]")
+                                                    .font(FontId::monospace(10.5))
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .on_hover_text("Unselect [ESC]")
+                                        .clicked()
+                                    {
+                                        actions.push(HudAction::ClearSelection);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("> CFO // ANALYTICS")
+                                                    .font(FontId::monospace(11.0))
+                                                    .strong()
+                                                    .color(COL_CFO_GOLD),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "TICKETS: {t_today} TODAY / {t_7d} 7D"
+                            ))
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "COMMITS: {c_today} TODAY / {c_7d} 7D"
+                            ))
+                            .font(FontId::monospace(9.5))
+                            .color(COL_IDLE),
+                        );
+                        ui.label(
+                            RichText::new(format!("CYCLE P50: {cyc} | 1ST-PASS: {fp}"))
+                                .font(FontId::monospace(9.5))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        if menu_row(ui, "[E] OPEN BRIEFING", COL_CFO_GOLD) {
+                            actions.push(HudAction::OpenCfoOffice);
+                        }
+                        if menu_row(ui, "[R] REFRESH STATS", COL_PHOSPHOR) {
+                            actions.push(HudAction::CfoRefreshMetrics);
+                        }
+                        if menu_row(ui, "[B] WALL KANBAN", Color32::from_rgb(96, 165, 250)) {
+                            actions.push(HudAction::OpenKanbanBoard {
+                                open_create_modal: false,
+                            });
+                        }
+
+                        ui.add_space(4.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("[ESC] UNSELECT")
+                                        .font(FontId::monospace(9.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            actions.push(HudAction::ClearSelection);
+                        }
+                    });
+            });
+        return;
+    }
+
     if state.selected_kanban_board {
         let summary = state.kanban_snapshot.map(|s| &s.summary);
         let max_wip = state.kanban_snapshot.map(|s| s.max_wip).unwrap_or(2);
@@ -1739,6 +2066,18 @@ fn draw_bottom_right_minimap(
                                 actions.push(HudAction::SelectKanbanBoard);
                             }
                         }
+                        if small_btn_accent(
+                            ui,
+                            "[O] CFO",
+                            state.selected_cfo_office,
+                            COL_CFO_GOLD,
+                        ) {
+                            if state.selected_cfo_office {
+                                actions.push(HudAction::OpenCfoOffice);
+                            } else {
+                                actions.push(HudAction::SelectCfoOffice);
+                            }
+                        }
                         if small_btn(ui, "[N] +AGENT", *state.spawn_open) {
                             if *state.spawn_open {
                                 *state.spawn_open = false;
@@ -1826,6 +2165,36 @@ fn draw_bottom_right_minimap(
                             Color32::from_rgb(84, 82, 74),
                             Stroke::new(0.8, Color32::from_rgb(138, 138, 128)),
                         ));
+
+                        // CFO Executive Office floor diamond + gold CFO marker
+                        let cfo_b = state.layout.cfo_office.bounds;
+                        let cfo_pts = [
+                            project_iso(cfo_b.min_x, cfo_b.min_z),
+                            project_iso(cfo_b.max_x, cfo_b.min_z),
+                            project_iso(cfo_b.max_x, cfo_b.max_z),
+                            project_iso(cfo_b.min_x, cfo_b.max_z),
+                        ];
+                        painter.add(egui::Shape::convex_polygon(
+                            cfo_pts.to_vec(),
+                            if state.selected_cfo_office {
+                                Color32::from_rgb(56, 74, 58)
+                            } else {
+                                Color32::from_rgb(48, 62, 52)
+                            },
+                            Stroke::new(
+                                if state.selected_cfo_office { 1.8 } else { 1.1 },
+                                COL_CFO_GOLD,
+                            ),
+                        ));
+                        let cfo_dot = project_iso(
+                            state.layout.cfo_office.chair_pos.x,
+                            state.layout.cfo_office.chair_pos.z,
+                        );
+                        painter.circle_filled(cfo_dot, 3.2, COL_CFO_GOLD);
+                        if state.selected_cfo_office {
+                            let r = 5.5 + (state.time_secs * 5.0).sin() * 0.9;
+                            painter.circle_stroke(cfo_dot, r, Stroke::new(1.3, COL_CFO_GOLD));
+                        }
 
                         // Host Pod outlines tinted with each pod's accent color (violet for Antigravity swarms)!
                         for pod in &state.layout.host_pods {
@@ -1997,17 +2366,62 @@ fn draw_bottom_right_minimap(
                             TEXT_MUTED,
                         );
 
-                        // Clicking near the Wall Kanban icon or an agent dot selects them;
-                        // otherwise clicking inside a HostPod selects that host!
-                        if resp.clicked()
+                        // Hover tooltip for CFO room / Kanban board on the minimap.
+                        if let Some(hover_pos) = resp.hover_pos() {
+                            let cfo_pos = project_iso(
+                                state.layout.cfo_office.desk_pos.x,
+                                state.layout.cfo_office.desk_pos.z,
+                            );
+                            let kb_pos = project_iso(
+                                state.layout.kanban_board.center.x,
+                                state.layout.min_z + 0.35,
+                            );
+                            if cfo_pos.distance(hover_pos) < 16.0 {
+                                resp.clone().on_hover_text(
+                                    "CFO Office [O] — Click to visit, double-click for Analytics Briefing",
+                                );
+                            } else if kb_pos.distance(hover_pos) < 14.0 {
+                                resp.clone().on_hover_text(
+                                    "Wall Kanban Board [B] — Click to visit, double-click to open",
+                                );
+                            }
+                        }
+
+                        // Clicking near the Wall Kanban icon, CFO room, or an agent dot selects them;
+                        // double-clicking the CFO room or Wall Kanban opens their full-screen workspace directly!
+                        if resp.double_clicked()
                             && let Some(pos) = resp.interact_pointer_pos()
                         {
                             let kb_pos = project_iso(
                                 state.layout.kanban_board.center.x,
                                 state.layout.min_z + 0.35,
                             );
+                            let cfo_pos = project_iso(
+                                state.layout.cfo_office.desk_pos.x,
+                                state.layout.cfo_office.desk_pos.z,
+                            );
+                            if kb_pos.distance(pos) < 14.0 {
+                                actions.push(HudAction::OpenKanbanBoard {
+                                    open_create_modal: false,
+                                });
+                            } else if cfo_pos.distance(pos) < 16.0 {
+                                actions.push(HudAction::OpenCfoOffice);
+                            }
+                        } else if resp.clicked()
+                            && let Some(pos) = resp.interact_pointer_pos()
+                        {
+                            let kb_pos = project_iso(
+                                state.layout.kanban_board.center.x,
+                                state.layout.min_z + 0.35,
+                            );
+                            let cfo_pos = project_iso(
+                                state.layout.cfo_office.desk_pos.x,
+                                state.layout.cfo_office.desk_pos.z,
+                            );
                             if kb_pos.distance(pos) < 14.0 {
                                 actions.push(HudAction::SelectKanbanBoard);
+                            } else if cfo_pos.distance(pos) < 16.0 {
+                                actions.push(HudAction::SelectCfoOffice);
                             } else {
                                 let mut best: Option<(&str, f32)> = None;
                                 for agent in state.sessions {
@@ -2053,6 +2467,8 @@ fn small_btn_accent(ui: &mut egui::Ui, text: &str, active: bool, accent: Color32
     let col = if active { accent } else { TEXT_MUTED };
     let active_fill = if accent == COL_SWARM {
         Color32::from_rgb(38, 28, 56)
+    } else if accent == COL_CFO_GOLD {
+        Color32::from_rgb(44, 38, 22)
     } else {
         Color32::from_rgb(26, 44, 42)
     };

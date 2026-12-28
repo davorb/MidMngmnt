@@ -107,6 +107,7 @@ pub enum WallKind {
     OuterBack,
     OuterCutawayTrim,
     BreakRoomPartition,
+    CfoOfficePartition,
     CubicleDivider,
 }
 
@@ -209,6 +210,22 @@ pub struct WallKanbanBoard {
     pub normal: Vec3,
     pub stand_pos: Vec3,
     pub label_anchor: Vec3,
+}
+
+/// Executive corner suite housing the Chief Financial Officer (CFO) and agent analytics desk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CfoOffice {
+    pub bounds: ColliderAabb,
+    pub desk_pos: Vec3,
+    pub chair_pos: Vec3,
+    /// Yaw in radians that the seated CFO faces (+X toward doorway / incoming manager).
+    pub facing_yaw: f32,
+    /// Walkable briefing spot inside the CFO Office directly across the executive desk.
+    pub stand_pos: Vec3,
+    /// Anchor height for diegetic floating world-space CFO nameplate.
+    pub label_anchor: Vec3,
+    /// World-space center of the open executive doorway threshold.
+    pub doorway_center: Vec3,
 }
 
 // Parametric cubicle & corridor geometry constants (meters).
@@ -499,6 +516,8 @@ pub struct OfficeLayout {
     pub coffee_maker_pos: Vec3,
     /// Ordered walkable Break Room standing spots (index 0 is always `CoffeeMaker`).
     pub break_room_spots: Vec<BreakRoomSpot>,
+    /// Dedicated executive suite north of the Break Room housing the CFO NPC.
+    pub cfo_office: CfoOffice,
     pub host_pods: Vec<HostPod>,
     pub walls: Vec<WallRect>,
     pub cubicles: Vec<CubicleSlot>,
@@ -627,6 +646,55 @@ impl OfficeLayout {
         colliders.push(ColliderAabb::new(-9.95, -7.2, 0.3, 1.15)); // L-counter back
         colliders.push(ColliderAabb::new(-6.95, -6.05, 0.35, 1.25)); // Fridge
         colliders.push(ColliderAabb::new(-8.45, -7.15, 4.75, 5.95)); // Break table + chairs
+
+        // CFO Executive Office (directly north of Break Room, south of Northwest Kanban alcove).
+        // Leaves a generous 3.10m open gallery corridor in front of the Wall Kanban Board.
+        let cfo_bounds = ColliderAabb::new(-10.0, -5.8, -4.40, 0.05);
+        let cfo_north = WallRect {
+            min_x: -10.0,
+            max_x: -5.8,
+            min_z: -4.40,
+            max_z: -4.24,
+            height: 2.35,
+            kind: WallKind::CfoOfficePartition,
+        };
+        let cfo_east_north = WallRect {
+            min_x: -5.96,
+            max_x: -5.8,
+            min_z: -4.24,
+            max_z: -2.85,
+            height: 2.35,
+            kind: WallKind::CfoOfficePartition,
+        };
+        let cfo_east_south = WallRect {
+            min_x: -5.96,
+            max_x: -5.8,
+            min_z: -1.25,
+            max_z: 0.05,
+            height: 2.35,
+            kind: WallKind::CfoOfficePartition,
+        };
+        for w in [cfo_north, cfo_east_north, cfo_east_south] {
+            walls.push(w);
+            colliders.push(w.as_aabb());
+        }
+
+        // CFO Office interior furniture colliders (executive desk, leather chair, credenza, ficus, guest chair).
+        colliders.push(ColliderAabb::new(-8.55, -7.45, -3.10, -1.20)); // Executive mahogany desk
+        colliders.push(ColliderAabb::new(-9.35, -8.55, -2.55, -1.75)); // CFO leather chair
+        colliders.push(ColliderAabb::new(-9.60, -6.50, -0.58, 0.05)); // South mahogany credenza
+        colliders.push(ColliderAabb::new(-9.80, -9.05, -4.15, -3.40)); // Potted ficus plant
+        colliders.push(ColliderAabb::new(-7.15, -6.45, -3.55, -2.90)); // Guest briefing chair
+
+        let cfo_office = CfoOffice {
+            bounds: cfo_bounds,
+            desk_pos: Vec3::new(-8.00, 0.0, -2.15),
+            chair_pos: Vec3::new(-8.92, 0.0, -2.15),
+            facing_yaw: std::f32::consts::FRAC_PI_2,
+            stand_pos: Vec3::new(-6.65, 0.0, -2.05),
+            label_anchor: Vec3::new(-8.10, 2.55, -3.20),
+            doorway_center: Vec3::new(-5.88, 0.0, -2.05),
+        };
 
         // Shelf-pack host pods into the bullpen (X >= BULLPEN_MIN_X, Z >= BULLPEN_START_Z).
         struct PlacedPod {
@@ -970,10 +1038,16 @@ impl OfficeLayout {
             length: 1.8,
             along_z: true,
         });
+        // CFO Executive Office overhead tube.
+        lights.push(LightFixture {
+            pos: Vec3::new(-7.95, 2.95, -2.15),
+            length: 1.7,
+            along_z: true,
+        });
         // Northwest alcove fluorescent tube placed clear of the isometric sightline to the Wall Kanban Board.
         lights.push(LightFixture {
-            pos: Vec3::new(kanban_board.center.x - 1.55, 3.05, min_z + 3.55),
-            length: 2.0,
+            pos: Vec3::new(kanban_board.center.x - 1.55, 3.05, min_z + 1.85),
+            length: 1.8,
             along_z: true,
         });
 
@@ -1016,6 +1090,7 @@ impl OfficeLayout {
             break_room_bounds,
             coffee_maker_pos,
             break_room_spots,
+            cfo_office,
             host_pods,
             walls,
             cubicles,
@@ -1649,6 +1724,11 @@ mod tests {
                 pod.host_name
             );
             assert!(
+                !pod.bounds.overlaps(&layout.cfo_office.bounds),
+                "[{label}] pod '{}' overlaps CFO office",
+                pod.host_name
+            );
+            assert!(
                 pod.bounds.min_x >= layout.min_x && pod.bounds.max_x <= layout.max_x
                     && pod.bounds.min_z >= layout.min_z && pod.bounds.max_z <= layout.max_z,
                 "[{label}] pod '{}' bounds {:?} exceed floor [{}, {}] x [{}, {}]",
@@ -2178,6 +2258,40 @@ mod tests {
         assert!(
             (final_pos - stand_xz).length() < 0.25,
             "manager stopped at {final_pos:?} instead of kanban stand_pos {stand_xz:?}"
+        );
+    }
+
+    #[test]
+    fn cfo_office_is_disjoint_walkable_and_astar_reachable() {
+        let layout = OfficeLayout::build();
+        let cfo = layout.cfo_office;
+        let stand_xz = Vec2::new(cfo.stand_pos.x, cfo.stand_pos.z);
+
+        // Disjoint from Break Room and Kanban board stand_pos.
+        assert!(!cfo.bounds.overlaps(&layout.break_room_bounds));
+        assert!(!cfo.bounds.contains_point(Vec2::new(
+            layout.kanban_board.stand_pos.x,
+            layout.kanban_board.stand_pos.z
+        )));
+        assert!(cfo.bounds.contains_point(stand_xz));
+
+        // Briefing stand spot inside CFO Office must be walkable and collision-free.
+        assert!(
+            layout.is_point_walkable(stand_xz, DEFAULT_NAV_RADIUS),
+            "CFO stand_pos {stand_xz:?} must be walkable"
+        );
+        let resolved = layout.clamp_and_collide(stand_xz, DEFAULT_NAV_RADIUS);
+        assert!(
+            (resolved - stand_xz).length() < 0.001,
+            "CFO stand_pos {stand_xz:?} collided (pushed to {resolved:?})"
+        );
+
+        // Manager must be able to A* path through the executive doorway to the CFO desk.
+        let mut player = PlayerState::new(layout.spawn_pos);
+        let final_pos = simulate_walk_to(&layout, &mut player, stand_xz);
+        assert!(
+            (final_pos - stand_xz).length() < 0.25,
+            "manager stopped at {final_pos:?} instead of CFO stand_pos {stand_xz:?}"
         );
     }
 }

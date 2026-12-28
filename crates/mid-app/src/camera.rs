@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use mid_core::OfficeLayout;
-use mid_core::office::{WallKanbanBoard, WallKind};
+use mid_core::office::{CfoOffice, WallKanbanBoard, WallKind};
 
 /// Default horizontal chase distance behind the player in meters.
 const CHASE_DIST: f32 = 3.10;
@@ -327,6 +327,23 @@ impl OfficeCamera {
         segment_aabb_hit(origin, dir, bmin, bmax).is_some()
     }
 
+    /// Test whether a screen click ray intersects the CFO NPC + executive desk volume.
+    pub fn ray_hits_cfo_office(
+        &self,
+        sx: f32,
+        sy: f32,
+        width: f32,
+        height: f32,
+        cfo: &CfoOffice,
+    ) -> bool {
+        let Some((origin, dir)) = self.screen_ray(sx, sy, width, height) else {
+            return false;
+        };
+        let bmin = Vec3::new(cfo.chair_pos.x - 0.55, 0.0, cfo.desk_pos.z - 1.05);
+        let bmax = Vec3::new(cfo.desk_pos.x + 0.65, 1.85, cfo.desk_pos.z + 1.05);
+        segment_aabb_hit(origin, dir, bmin, bmax).is_some()
+    }
+
     /// Unproject a screen pixel `(sx, sy)` onto the `Y = 0` office floor plane (works in both Iso & Chase).
     pub fn screen_to_floor(&self, sx: f32, sy: f32, width: f32, height: f32) -> Option<Vec2> {
         let (near, dir) = self.screen_ray(sx, sy, width, height)?;
@@ -377,6 +394,22 @@ fn raycast_layout_walls(origin: Vec3, delta: Vec3, layout: &OfficeLayout, pad: f
     let lintel_min = Vec3::new(-5.97 - pad, 2.08 - pad, 2.28 - pad);
     let lintel_max = Vec3::new(-5.79 + pad, 2.40 + pad, 3.92 + pad);
     if let Some(t) = segment_aabb_hit(origin, delta, lintel_min, lintel_max)
+        && t < best_t
+    {
+        best_t = t;
+    }
+
+    // CFO Office doorway lintel header + open door blade (matches `mesh.rs` build_cfo_office).
+    let cfo_lintel_min = Vec3::new(-5.97 - pad, 2.08 - pad, -2.87 - pad);
+    let cfo_lintel_max = Vec3::new(-5.79 + pad, 2.40 + pad, -1.23 + pad);
+    if let Some(t) = segment_aabb_hit(origin, delta, cfo_lintel_min, cfo_lintel_max)
+        && t < best_t
+    {
+        best_t = t;
+    }
+    let cfo_door_min = Vec3::new(-6.75 - pad, 0.0, -1.36 - pad);
+    let cfo_door_max = Vec3::new(-5.94 + pad, 2.06 + pad, -1.22 + pad);
+    if let Some(t) = segment_aabb_hit(origin, delta, cfo_door_min, cfo_door_max)
         && t < best_t
     {
         best_t = t;

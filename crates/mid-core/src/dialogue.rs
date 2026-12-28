@@ -79,6 +79,13 @@ const COFFEE_RETURN_EMPTY_LINES: &[&str] = &[
     "Cubicle re-occupied. Ready to synergize without beverage.",
 ];
 
+const CFO_GREETING_LINES: &[&str] = &[
+    "Ah, management. Come in — I have updated the Q4 throughput ledger.",
+    "Step inside. The commit velocity charts are showing statistically interesting trends.",
+    "Welcome to Finance. Press [E] for the full executive throughput and ROI briefing.",
+    "Right on schedule. Let us review cycle times, rework drag, and fleet utilization.",
+];
+
 pub fn pick_hurry_up_prompt(seed: usize) -> &'static str {
     HURRY_UP_PROMPTS[seed % HURRY_UP_PROMPTS.len()]
 }
@@ -117,6 +124,10 @@ pub fn pick_coffee_return_line(seed: usize) -> &'static str {
 
 pub fn pick_coffee_return_empty_line(seed: usize) -> &'static str {
     COFFEE_RETURN_EMPTY_LINES[seed % COFFEE_RETURN_EMPTY_LINES.len()]
+}
+
+pub fn pick_cfo_greeting(seed: usize) -> &'static str {
+    CFO_GREETING_LINES[seed % CFO_GREETING_LINES.len()]
 }
 
 /// Clean deadpan voice acknowledgment for a newly assigned task.

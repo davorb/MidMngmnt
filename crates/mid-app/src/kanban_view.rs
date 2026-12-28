@@ -395,6 +395,9 @@ fn draw_kanban_header(
                     if header_btn(ui, "[OFFICE (ESC)]", TEXT_SECONDARY, BORDER_SLATE) {
                         actions.push(HudAction::CloseKanbanBoard);
                     }
+                    if header_btn(ui, "[CFO (O)]", COL_PROG, BORDER_SLATE) {
+                        actions.push(HudAction::OpenCfoOffice);
+                    }
                     if header_btn(ui, "[SWEEP]", COL_PROG, COL_PROG) {
                         actions.push(HudAction::KanbanSweep);
                     }

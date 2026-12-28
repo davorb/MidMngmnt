@@ -1,5 +1,7 @@
 mod app;
 mod camera;
+mod cfo_metrics;
+mod cfo_view;
 mod hud;
 mod kanban_view;
 mod renderer;
@@ -8,6 +10,7 @@ mod terminal_view;
 use anyhow::Result;
 use app::{AppConfig, run_headless_screenshot, run_windowed};
 use camera::CameraMode;
+use cfo_view::CfoTab;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
@@ -60,6 +63,18 @@ struct Cli {
     /// Focus and highlight the 3D Wall Kanban Board on launch (useful with `--screenshot`).
     #[arg(long)]
     select_kanban: bool,
+
+    /// Open the full-screen CFO Executive Analytics Briefing overlay immediately on launch.
+    #[arg(long)]
+    cfo: bool,
+
+    /// Focus and walk to the 3D CFO Office on launch (useful with `--screenshot`).
+    #[arg(long)]
+    select_cfo: bool,
+
+    /// Initial CFO analytics tab (`overview`, `delivery`, or `fleet`).
+    #[arg(long, default_value = "overview")]
+    cfo_tab: String,
 
     /// Override persistent state directory for the host-local Kanban SQLite DB.
     #[arg(long)]
@@ -120,6 +135,12 @@ fn main() -> Result<()> {
         CameraMode::Isometric
     };
 
+    let initial_cfo_tab = match cli.cfo_tab.trim().to_ascii_lowercase().as_str() {
+        "delivery" | "quality" | "2" => CfoTab::DeliveryQuality,
+        "fleet" | "capacity" | "3" => CfoTab::FleetCapacity,
+        _ => CfoTab::Overview,
+    };
+
     let cfg = AppConfig {
         force_mock: cli.mock,
         herdr_bin: cli.herdr_bin,
@@ -130,6 +151,9 @@ fn main() -> Result<()> {
         start_inspect: cli.inspect,
         start_kanban: cli.kanban,
         select_kanban: cli.select_kanban,
+        start_cfo: cli.cfo,
+        select_cfo: cli.select_cfo,
+        initial_cfo_tab,
         kanban_state_dir: cli.kanban_state_dir,
         enable_swarm: !cli.no_swarm,
         select_swarm: cli.select_swarm,

@@ -61,14 +61,19 @@ pub mod tiles {
     pub const COFFEE_MAKER: AtlasUv = AtlasUv::cell(6, 2);
     pub const WALK_RETICLE: AtlasUv = AtlasUv::cell(7, 2);
     pub const COFFEE_STEAM: AtlasUv = AtlasUv::cell(0, 3);
+    pub const CFO_FLOOR: AtlasUv = AtlasUv::cell(1, 3);
+    pub const CFO_MAHOGANY: AtlasUv = AtlasUv::cell(2, 3);
+    pub const CRT_CFO_CHART: AtlasUv = AtlasUv::cell(3, 3);
 
     // Wide signage banners:
+    pub const CFO_SIGN: AtlasUv = AtlasUv::span(4, 3, 4, 1);
     pub const WALL_BANNER: AtlasUv = AtlasUv::span(0, 4, 8, 1);
     pub const BREAK_SIGN: AtlasUv = AtlasUv::span(0, 5, 4, 1);
     pub const COFFEE_SIGN: AtlasUv = AtlasUv::span(4, 5, 4, 1);
 
-    // 4-column physical Wall Kanban Board (256x128 across unused atlas rows 6-7):
+    // 4-column physical Wall Kanban Board & CFO Executive Metrics Wall Chart (256x128 each):
     pub const KANBAN_BOARD: AtlasUv = AtlasUv::span(0, 6, 4, 2);
+    pub const CFO_WALL_CHART: AtlasUv = AtlasUv::span(4, 6, 4, 2);
 }
 
 /// Generate the entire retro PS1/PS2 procedural nearest-neighbor texture atlas in memory.
@@ -102,11 +107,16 @@ pub fn build_office_atlas() -> RgbaImage {
     paint_coffee_maker(&mut img, 6, 2);
     paint_walk_reticle(&mut img, 7, 2);
     paint_coffee_steam(&mut img, 0, 3);
+    paint_cfo_floor(&mut img, 1, 3);
+    paint_cfo_mahogany(&mut img, 2, 3);
+    paint_crt_cfo_chart(&mut img, 3, 3);
 
+    paint_cfo_office_sign(&mut img, 4, 3);
     paint_work_is_important_banner(&mut img, 0, 4);
     paint_break_room_sign(&mut img, 0, 5);
     paint_coffee_station_sign(&mut img, 4, 5);
     paint_kanban_board(&mut img, 0, 6);
+    paint_cfo_wall_chart(&mut img, 4, 6);
 
     img
 }
@@ -848,6 +858,225 @@ fn paint_kanban_board(img: &mut RgbaImage, col: u32, row: u32) {
     }
 }
 
+fn paint_cfo_floor(img: &mut RgbaImage, col: u32, row: u32) {
+    let (ox, oy) = cell_origin(col, row);
+    // Warm executive walnut wood parquet tiles with staggered plank joints.
+    for y in 0..CELL_PX {
+        for x in 0..CELL_PX {
+            let plank_h = 16u32;
+            let plank_row = y / plank_h;
+            let shift = (plank_row % 2) * 32;
+            let px = (x + shift) % 64;
+            let py = y % plank_h;
+            let seam = if py == 0 || px == 0 { -22 } else { 0 };
+            let tone = match (plank_row + ((x + shift) / 64)) % 3 {
+                0 => 6,
+                1 => -5,
+                _ => 1,
+            };
+            let grain = (hash2(x / 3, y) & 11) as i16 - 5;
+            let r = (122 + tone + seam + grain).clamp(55, 175) as u8;
+            let g = (88 + tone + seam + grain * 3 / 4).clamp(40, 135) as u8;
+            let b = (60 + tone + seam + grain / 2).clamp(28, 102) as u8;
+            img.put_pixel(ox + x, oy + y, Rgba([r, g, b, 255]));
+        }
+    }
+}
+
+fn paint_cfo_mahogany(img: &mut RgbaImage, col: u32, row: u32) {
+    let (ox, oy) = cell_origin(col, row);
+    for y in 0..CELL_PX {
+        for x in 0..CELL_PX {
+            let edge = x < 2 || y < 2 || x >= CELL_PX - 2 || y >= CELL_PX - 2;
+            let grain = (hash2(x / 2, y / 6) & 9) as i16 - 4;
+            let (br, bg, bb) = if edge {
+                (72, 40, 28)
+            } else {
+                (104, 58, 40)
+            };
+            let r = (br + grain).clamp(40, 150) as u8;
+            let g = (bg + grain / 2).clamp(24, 100) as u8;
+            let b = (bb + grain / 3).clamp(16, 75) as u8;
+            img.put_pixel(ox + x, oy + y, Rgba([r, g, b, 255]));
+        }
+    }
+}
+
+fn paint_crt_cfo_chart(img: &mut RgbaImage, col: u32, row: u32) {
+    let (ox, oy) = cell_origin(col, row);
+    for y in 0..CELL_PX {
+        for x in 0..CELL_PX {
+            let bezel = x < 4 || x >= CELL_PX - 4 || y < 4 || y >= CELL_PX - 4;
+            if bezel {
+                img.put_pixel(ox + x, oy + y, Rgba([40, 44, 42, 255]));
+            } else {
+                let scan = if y % 2 == 0 { 1.0 } else { 0.82 };
+                let grid = if y % 12 == 0 || x % 12 == 0 { 10 } else { 0 };
+                let c = Rgba([
+                    (((12 + grid) as f32) * scan) as u8,
+                    (((32 + grid) as f32) * scan) as u8,
+                    (((26 + grid) as f32) * scan) as u8,
+                    255,
+                ]);
+                img.put_pixel(ox + x, oy + y, c);
+            }
+        }
+    }
+    // Header ticker
+    draw_text_5x7(img, ox + 9, oy + 8, "CFO KPI", Rgba([242, 206, 86, 255]), 1);
+    // Rising financial emerald/amber bar chart inside CRT
+    let heights: [(u32, Rgba<u8>); 7] = [
+        (10, Rgba([72, 220, 146, 255])),
+        (15, Rgba([72, 220, 146, 255])),
+        (13, Rgba([242, 198, 78, 255])),
+        (21, Rgba([72, 220, 146, 255])),
+        (26, Rgba([72, 220, 146, 255])),
+        (24, Rgba([242, 198, 78, 255])),
+        (32, Rgba([126, 248, 174, 255])),
+    ];
+    for (i, &(bh, col_c)) in heights.iter().enumerate() {
+        let bx0 = 9 + (i as u32) * 7;
+        for y in (54 - bh)..54 {
+            for x in bx0..(bx0 + 5) {
+                img.put_pixel(ox + x, oy + y, col_c);
+            }
+        }
+    }
+    // Baseline axis
+    for x in 8..56 {
+        img.put_pixel(ox + x, oy + 54, Rgba([168, 214, 192, 255]));
+    }
+}
+
+fn paint_cfo_office_sign(img: &mut RgbaImage, col: u32, row: u32) {
+    let (ox, oy) = cell_origin(col, row);
+    let w = CELL_PX * 4;
+    let h = CELL_PX;
+    for y in 0..h {
+        for x in 0..w {
+            let outer = y < 4 || y >= h - 4 || x < 4 || x >= w - 4;
+            let brass_trim = !outer && (y == 4 || y == 5 || y == h - 6 || y == h - 5 || x == 4 || x == 5 || x == w - 6 || x == w - 5);
+            let c = if outer {
+                Rgba([30, 38, 36, 255])
+            } else if brass_trim {
+                Rgba([212, 174, 82, 255])
+            } else {
+                Rgba([22, 46, 40, 255])
+            };
+            img.put_pixel(ox + x, oy + y, c);
+        }
+    }
+    draw_text_5x7(img, ox + 36, oy + 13, "CFO OFFICE", Rgba([242, 212, 118, 255]), 3);
+    draw_text_5x7(
+        img,
+        ox + 44,
+        oy + 43,
+        "AGENT ANALYTICS",
+        Rgba([164, 228, 192, 255]),
+        1,
+    );
+}
+
+/// Procedural 256x128 executive analytics wall board (`Q4 AGENT METRICS`) for the CFO Office.
+fn paint_cfo_wall_chart(img: &mut RgbaImage, col: u32, row: u32) {
+    let (ox, oy) = cell_origin(col, row);
+    let w = CELL_PX * 4;
+    let h = CELL_PX * 2;
+    for y in 0..h {
+        for x in 0..w {
+            let frame = x < 6 || x >= w - 6 || y < 6 || y >= h - 6;
+            let brass = !frame && (x == 6 || x == w - 7 || y == 6 || y == h - 7);
+            let top_bar = !frame && !brass && y < 24;
+            let c = if frame {
+                Rgba([62, 38, 26, 255])
+            } else if brass {
+                Rgba([206, 168, 82, 255])
+            } else if top_bar {
+                Rgba([18, 34, 32, 255])
+            } else {
+                let grid_h = y > 28 && y < 108 && (y - 28) % 16 == 0 && x > 18 && x < w - 16;
+                let grid_v = x > 18 && x < w - 16 && (x - 18) % 24 == 0 && y > 28 && y < 108;
+                if grid_h || grid_v {
+                    Rgba([30, 48, 46, 255])
+                } else {
+                    Rgba([16, 26, 28, 255])
+                }
+            };
+            img.put_pixel(ox + x, oy + y, c);
+        }
+    }
+    let title = "Q4 AGENT METRICS // ROI";
+    let tw = (title.len() as u32) * 6;
+    draw_text_5x7(
+        img,
+        ox + (w - tw) / 2,
+        oy + 11,
+        title,
+        Rgba([242, 212, 118, 255]),
+        1,
+    );
+
+    // Axes
+    for x in 20..(w - 16) {
+        img.put_pixel(ox + x, oy + 106, Rgba([130, 162, 156, 255]));
+    }
+    for y in 30..107 {
+        img.put_pixel(ox + 20, oy + y, Rgba([130, 162, 156, 255]));
+    }
+
+    // Dual-series bars: emerald (commits) & amber (tickets)
+    let bars: [(u32, u32); 9] = [
+        (22, 12),
+        (30, 18),
+        (26, 15),
+        (42, 24),
+        (38, 22),
+        (54, 32),
+        (48, 28),
+        (64, 38),
+        (70, 44),
+    ];
+    for (i, &(h_a, h_b)) in bars.iter().enumerate() {
+        let bx = 28 + (i as u32) * 23;
+        for y in (106 - h_a)..106 {
+            for x in bx..(bx + 8) {
+                img.put_pixel(ox + x, oy + y, Rgba([72, 218, 138, 255]));
+            }
+        }
+        for y in (106 - h_b)..106 {
+            for x in (bx + 9)..(bx + 16) {
+                img.put_pixel(ox + x, oy + y, Rgba([242, 194, 78, 255]));
+            }
+        }
+    }
+
+    // Trendline connecting peak centers
+    for i in 0..(bars.len() - 1) {
+        let x0 = (34 + i * 23) as f32;
+        let y0 = (100 - bars[i].0) as f32;
+        let x1 = (34 + (i + 1) * 23) as f32;
+        let y1 = (100 - bars[i + 1].0) as f32;
+        for step in 0..=24 {
+            let t = step as f32 / 24.0;
+            let px = (x0 + (x1 - x0) * t).round() as u32;
+            let py = (y0 + (y1 - y0) * t).round() as u32;
+            for dy in 0..2 {
+                if px < w - 8 && py + dy < h - 8 {
+                    img.put_pixel(ox + px, oy + py + dy, Rgba([255, 228, 128, 255]));
+                }
+            }
+        }
+    }
+    draw_text_5x7(
+        img,
+        ox + 22,
+        oy + 111,
+        "COMMITS   TICKETS   VELOCITY+",
+        Rgba([176, 206, 198, 255]),
+        1,
+    );
+}
+
 /// Crisp embedded 5x7 uppercase bitmap font painter for signage & CRT textures.
 fn draw_text_5x7(
     img: &mut RgbaImage,
@@ -890,21 +1119,37 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
         'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
         'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
         'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
         'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
         'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
         'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
         'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
         '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],

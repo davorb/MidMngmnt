@@ -1,7 +1,7 @@
 use crate::renderer::textures::{AtlasUv, tiles};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
-use mid_core::office::{WallKanbanBoard, WallKind};
+use mid_core::office::{CfoOffice, WallKanbanBoard, WallKind};
 use mid_core::{
     AgentSession, AgentState, CubicleSlot, HostPod, OfficeLayout, PlayerState, WorkerBreakPhase,
     WorkerBreakSim, WorkerMotionState,
@@ -17,6 +17,13 @@ pub struct KanbanBoardVisual {
     pub blocked: usize,
     pub attention: usize,
     pub selected: bool,
+}
+
+/// Live visual state for the CFO Executive Office (selection highlight + alert pulse).
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CfoOfficeVisual {
+    pub selected: bool,
+    pub has_alerts: bool,
 }
 
 #[repr(C)]
@@ -338,8 +345,14 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
                 && cx <= layout.break_room_bounds.max_x
                 && cz >= layout.break_room_bounds.min_z
                 && cz <= layout.break_room_bounds.max_z;
+            let in_cfo = cx >= layout.cfo_office.bounds.min_x
+                && cx <= layout.cfo_office.bounds.max_x
+                && cz >= layout.cfo_office.bounds.min_z
+                && cz <= layout.cfo_office.bounds.max_z;
             let uv = if in_break {
                 tiles::BREAK_FLOOR
+            } else if in_cfo {
+                tiles::CFO_FLOOR
             } else {
                 tiles::CARPET
             };
@@ -376,6 +389,11 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
                 [0.96, 0.96, 0.93, 1.0],
                 [0.28, 0.30, 0.29, 1.0],
             ),
+            WallKind::CfoOfficePartition => (
+                tiles::WALL_PLASTER,
+                [0.95, 0.94, 0.89, 1.0],
+                [0.32, 0.23, 0.17, 1.0],
+            ),
             WallKind::CubicleDivider => (
                 tiles::CUBICLE_FABRIC,
                 WHITE,
@@ -408,6 +426,69 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
         }
 
         if x1 <= x0 + 1e-4 || z1 <= z0 + 1e-4 {
+            continue;
+        }
+
+        // Executive glass-windowed east-north partition for the CFO Office:
+        // solid lower wainscoting + dark brass/walnut window mullions + upper transom so the
+        // isometric camera has a crystal-clear view of the CFO and executive desk.
+        if w.kind == WallKind::CfoOfficePartition && dz > dx && z1 < -2.0 {
+            let sill_y = 1.00;
+            let top_y = 2.08;
+            let mullion_col = [0.24, 0.19, 0.15, 1.0];
+            // Lower solid wall + mahogany wainscoting sill
+            mb.push_box(
+                Vec3::new(x0, 0.0, z0),
+                Vec3::new(x1, sill_y, z1),
+                uv,
+                tint,
+                0.0,
+            );
+            mb.push_box(
+                Vec3::new(x0 - 0.015, sill_y, z0),
+                Vec3::new(x1 + 0.015, sill_y + 0.045, z1),
+                tiles::CFO_MAHOGANY,
+                WHITE,
+                0.0,
+            );
+            // Window side jambs + center mullion
+            let z_mid = (z0 + z1) * 0.5;
+            mb.push_box(
+                Vec3::new(x0, sill_y + 0.045, z0),
+                Vec3::new(x1, top_y, z0 + 0.07),
+                tiles::SOLID_WHITE,
+                mullion_col,
+                0.0,
+            );
+            mb.push_box(
+                Vec3::new(x0, sill_y + 0.045, z_mid - 0.03),
+                Vec3::new(x1, top_y, z_mid + 0.03),
+                tiles::SOLID_WHITE,
+                mullion_col,
+                0.0,
+            );
+            mb.push_box(
+                Vec3::new(x0, sill_y + 0.045, z1 - 0.07),
+                Vec3::new(x1, top_y, z1),
+                tiles::SOLID_WHITE,
+                mullion_col,
+                0.0,
+            );
+            // Upper wall transom + matching cutaway cap
+            mb.push_box(
+                Vec3::new(x0, top_y, z0),
+                Vec3::new(x1, w.height, z1),
+                uv,
+                tint,
+                0.0,
+            );
+            mb.push_box(
+                Vec3::new(x0, w.height, z0),
+                Vec3::new(x1, w.height + 0.045, z1),
+                tiles::SOLID_WHITE,
+                cap_tint,
+                0.0,
+            );
             continue;
         }
 
@@ -449,6 +530,9 @@ pub fn build_static_office_mesh(layout: &OfficeLayout) -> MeshBuilder {
 
     // 4. Break Room details (Doorway lintel + door + sign + kitchenette + fridge + coffee + table + chairs + clock).
     build_break_room(&mut mb);
+
+    // 4b. CFO Executive Suite (doorway + brass plaque + mahogany desk + leather chair + wall chart + credenza + ficus).
+    build_cfo_office(&mut mb, &layout.cfo_office);
 
     // 5. All dynamic open-entrance Cubicle Desks, Keyboards, Chairs, Corkboards, and Desk Clutter.
     for slot in &layout.cubicles {
@@ -891,6 +975,357 @@ fn build_break_room(mb: &mut MeshBuilder) {
     }
 }
 
+/// Build the CFO Executive Corner Suite: mahogany doorway + ajar door + brass wall plaque,
+/// framed financial metrics wall chart, executive mahogany desk with banker's lamp & ledgers,
+/// high-back executive leather chair, south credenza, guest chair, and corner ficus plant.
+fn build_cfo_office(mb: &mut MeshBuilder, cfo: &CfoOffice) {
+    // Executive doorway lintel above CFO doorway (X = -5.96..-5.80, Z = -2.85..-1.25, Y = 2.08..2.35).
+    mb.push_box(
+        Vec3::new(-5.96, 2.08, -2.85),
+        Vec3::new(-5.80, 2.35, -1.25),
+        tiles::WALL_PLASTER,
+        [0.95, 0.94, 0.89, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-5.96, 2.35, -2.85),
+        Vec3::new(-5.80, 2.395, -1.25),
+        tiles::SOLID_WHITE,
+        [0.32, 0.23, 0.17, 1.0],
+        0.0,
+    );
+    // Mahogany door frame jambs
+    mb.push_box(
+        Vec3::new(-5.97, 0.0, -2.85),
+        Vec3::new(-5.79, 2.08, -2.77),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-5.97, 0.0, -1.33),
+        Vec3::new(-5.79, 2.08, -1.25),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    // Wide-open mahogany executive door swung flat against the interior south jamb
+    // so both isometric and chase cameras have a completely unobstructed sightline into the CFO Office.
+    let door_xform =
+        Mat4::from_translation(Vec3::new(-6.34, 1.02, -1.29)) * Mat4::from_rotation_y(-1.52);
+    mb.push_box_xform(
+        door_xform,
+        Vec3::new(0.04, 1.02, 0.40),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+
+    // "CFO OFFICE // AGENT ANALYTICS" brass-trimmed plaque on east-south exterior wall facing +X.
+    mb.push_quad(
+        Vec3::new(-5.78, 1.56, -0.08),
+        Vec3::new(-5.78, 1.56, -1.22),
+        Vec3::new(-5.78, 2.04, -1.22),
+        Vec3::new(-5.78, 2.04, -0.08),
+        Vec3::X,
+        tiles::CFO_SIGN,
+        WHITE,
+        0.0,
+    );
+
+    // Framed "Q4 AGENT METRICS // ROI" executive wall chart on the West Outer Wall facing +X.
+    mb.push_box(
+        Vec3::new(-9.985, 1.14, -3.38),
+        Vec3::new(-9.935, 2.36, -0.92),
+        tiles::CFO_MAHOGANY,
+        [0.86, 0.80, 0.72, 1.0],
+        0.0,
+    );
+    mb.push_quad(
+        Vec3::new(-9.928, 1.20, -0.98),
+        Vec3::new(-9.928, 1.20, -3.32),
+        Vec3::new(-9.928, 2.30, -3.32),
+        Vec3::new(-9.928, 2.30, -0.98),
+        Vec3::X,
+        tiles::CFO_WALL_CHART,
+        WHITE,
+        0.22,
+    );
+
+    // Executive Mahogany Desk centered at `cfo.desk_pos` (-8.00, 0.0, -2.15), facing +X.
+    let d = cfo.desk_pos;
+    // Wide mahogany desktop
+    mb.push_box(
+        Vec3::new(d.x - 0.52, 0.72, d.z - 0.92),
+        Vec3::new(d.x + 0.52, 0.78, d.z + 0.92),
+        tiles::CFO_MAHOGANY,
+        WHITE,
+        0.0,
+    );
+    // Twin executive drawer pedestals (-Z and +Z sides) + front modesty panel (+X face)
+    mb.push_box(
+        Vec3::new(d.x - 0.46, 0.0, d.z - 0.86),
+        Vec3::new(d.x + 0.44, 0.72, d.z - 0.42),
+        tiles::CFO_MAHOGANY,
+        [0.88, 0.84, 0.80, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(d.x - 0.46, 0.0, d.z + 0.42),
+        Vec3::new(d.x + 0.44, 0.72, d.z + 0.86),
+        tiles::CFO_MAHOGANY,
+        [0.88, 0.84, 0.80, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(d.x + 0.36, 0.12, d.z - 0.42),
+        Vec3::new(d.x + 0.46, 0.72, d.z + 0.42),
+        tiles::CFO_MAHOGANY,
+        [0.80, 0.76, 0.72, 1.0],
+        0.0,
+    );
+    // Executive dark emerald leather desk blotter pad
+    mb.push_box(
+        Vec3::new(d.x - 0.36, 0.78, d.z - 0.40),
+        Vec3::new(d.x + 0.14, 0.795, d.z + 0.34),
+        tiles::SOLID_WHITE,
+        [0.12, 0.28, 0.22, 1.0],
+        0.0,
+    );
+    // Brass triangular CFO desk nameplate facing +X toward visitor
+    mb.push_box(
+        Vec3::new(d.x + 0.26, 0.78, d.z - 0.20),
+        Vec3::new(d.x + 0.40, 0.86, d.z + 0.18),
+        tiles::SOLID_WHITE,
+        [0.84, 0.68, 0.30, 1.0],
+        0.08,
+    );
+    // Classic 90s emerald-glass Banker's Desk Lamp on the south-front corner of the desk!
+    let lx = d.x + 0.24;
+    let lz = d.z + 0.62;
+    mb.push_box(
+        Vec3::new(lx - 0.09, 0.78, lz - 0.09),
+        Vec3::new(lx + 0.09, 0.82, lz + 0.09),
+        tiles::SOLID_WHITE,
+        [0.82, 0.66, 0.28, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(lx - 0.025, 0.82, lz - 0.025),
+        Vec3::new(lx + 0.025, 1.08, lz + 0.025),
+        tiles::SOLID_WHITE,
+        [0.82, 0.66, 0.28, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(lx - 0.11, 1.06, lz - 0.14),
+        Vec3::new(lx + 0.11, 1.16, lz + 0.14),
+        tiles::SOLID_WHITE,
+        [0.16, 0.68, 0.38, 1.0],
+        0.82,
+    );
+    // Ledger stack + keyboard + executive coffee mug on desk
+    mb.push_box(
+        Vec3::new(d.x - 0.30, 0.78, d.z + 0.46),
+        Vec3::new(d.x + 0.04, 0.90, d.z + 0.78),
+        tiles::SOLID_WHITE,
+        [0.24, 0.34, 0.30, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(d.x - 0.28, 0.90, d.z + 0.48),
+        Vec3::new(d.x + 0.02, 0.96, d.z + 0.76),
+        tiles::SOLID_WHITE,
+        [0.74, 0.56, 0.26, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(d.x - 0.36, 0.795, d.z - 0.24),
+        Vec3::new(d.x - 0.14, 0.825, d.z + 0.22),
+        tiles::KEYBOARD,
+        WHITE,
+        0.0,
+    );
+    build_coffee_mug(
+        mb,
+        Mat4::from_translation(Vec3::new(d.x - 0.10, 0.78, d.z + 0.36)),
+        [0.16, 0.34, 0.28, 1.0],
+        true,
+    );
+
+    // High-back executive leather swivel chair behind desk at `cfo.chair_pos` (-8.92, 0.0, -2.15), facing +X.
+    let c = cfo.chair_pos;
+    let leather = [0.22, 0.17, 0.15, 1.0];
+    let brass_dark = [0.46, 0.38, 0.24, 1.0];
+    mb.push_box(
+        Vec3::new(c.x - 0.28, 0.030, c.z - 0.04),
+        Vec3::new(c.x + 0.28, 0.078, c.z + 0.04),
+        tiles::SOLID_WHITE,
+        brass_dark,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(c.x - 0.04, 0.032, c.z - 0.28),
+        Vec3::new(c.x + 0.04, 0.080, c.z + 0.28),
+        tiles::SOLID_WHITE,
+        brass_dark,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(c.x - 0.045, 0.08, c.z - 0.045),
+        Vec3::new(c.x + 0.045, 0.45, c.z + 0.045),
+        tiles::SOLID_WHITE,
+        brass_dark,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(c.x - 0.27, 0.45, c.z - 0.27),
+        Vec3::new(c.x + 0.27, 0.54, c.z + 0.27),
+        tiles::SOLID_WHITE,
+        leather,
+        0.0,
+    );
+    // Tall executive backrest on -X side (CFO faces +X)
+    mb.push_box(
+        Vec3::new(c.x - 0.29, 0.54, c.z - 0.26),
+        Vec3::new(c.x - 0.20, 1.24, c.z + 0.26),
+        tiles::SOLID_WHITE,
+        leather,
+        0.0,
+    );
+    // Armrests
+    for &dz in &[-0.25f32, 0.25] {
+        mb.push_box(
+            Vec3::new(c.x - 0.22, 0.66, c.z + dz - 0.04),
+            Vec3::new(c.x + 0.18, 0.72, c.z + dz + 0.04),
+            tiles::SOLID_WHITE,
+            leather,
+            0.0,
+        );
+    }
+
+    // South Mahogany Credenza & Financial Binders against `br_back` (z = -0.54..-0.02)
+    mb.push_box(
+        Vec3::new(-9.55, 0.0, -0.54),
+        Vec3::new(-6.55, 0.78, -0.02),
+        tiles::CFO_MAHOGANY,
+        [0.92, 0.88, 0.84, 1.0],
+        0.0,
+    );
+    // Neat row of vertical quarterly audit binders on credenza
+    for (i, &col) in [
+        [0.18, 0.44, 0.34, 1.0],
+        [0.64, 0.48, 0.20, 1.0],
+        [0.24, 0.34, 0.48, 1.0],
+        [0.52, 0.22, 0.22, 1.0],
+        [0.18, 0.44, 0.34, 1.0],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bx = -9.32 + (i as f32) * 0.14;
+        mb.push_box(
+            Vec3::new(bx, 0.78, -0.42),
+            Vec3::new(bx + 0.10, 1.08, -0.14),
+            tiles::SOLID_WHITE,
+            col,
+            0.0,
+        );
+    }
+    // Small brass corporate globe/award on right side of credenza
+    mb.push_box(
+        Vec3::new(-7.08, 0.78, -0.36),
+        Vec3::new(-6.88, 0.84, -0.16),
+        tiles::SOLID_WHITE,
+        [0.78, 0.62, 0.26, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(-7.04, 0.84, -0.32),
+        Vec3::new(-6.92, 1.06, -0.20),
+        tiles::SOLID_WHITE,
+        [0.26, 0.56, 0.52, 1.0],
+        0.0,
+    );
+
+    // Guest Briefing Chair in front-north of desk (-6.80, 0.0, -3.22), angled toward CFO
+    let gx = -6.80;
+    let gz = -3.22;
+    let guest_col = [0.24, 0.38, 0.34, 1.0];
+    mb.push_box(
+        Vec3::new(gx - 0.22, 0.42, gz - 0.22),
+        Vec3::new(gx + 0.22, 0.48, gz + 0.22),
+        tiles::SOLID_WHITE,
+        guest_col,
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(gx + 0.16, 0.48, gz - 0.22),
+        Vec3::new(gx + 0.23, 0.90, gz + 0.22),
+        tiles::SOLID_WHITE,
+        guest_col,
+        0.0,
+    );
+    for &(lx, lz) in &[(-0.17, -0.17), (0.17, -0.17), (-0.17, 0.17), (0.17, 0.17)] {
+        mb.push_box(
+            Vec3::new(gx + lx - 0.025, 0.0, gz + lz - 0.025),
+            Vec3::new(gx + lx + 0.025, 0.42, gz + lz + 0.025),
+            tiles::SOLID_WHITE,
+            [0.28, 0.20, 0.15, 1.0],
+            0.0,
+        );
+    }
+
+    // Potted Executive Office Ficus Plant in NW corner (-9.42, 0.0, -3.78)
+    let px = -9.42;
+    let pz = -3.78;
+    // Terracotta / charcoal planter pot
+    mb.push_box(
+        Vec3::new(px - 0.22, 0.0, pz - 0.22),
+        Vec3::new(px + 0.22, 0.44, pz + 0.22),
+        tiles::SOLID_WHITE,
+        [0.44, 0.30, 0.24, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(px - 0.19, 0.44, pz - 0.19),
+        Vec3::new(px + 0.19, 0.47, pz + 0.19),
+        tiles::SOLID_WHITE,
+        [0.24, 0.18, 0.14, 1.0],
+        0.0,
+    );
+    // Woody stem
+    mb.push_box(
+        Vec3::new(px - 0.04, 0.47, pz - 0.04),
+        Vec3::new(px + 0.04, 1.08, pz + 0.04),
+        tiles::SOLID_WHITE,
+        [0.38, 0.28, 0.20, 1.0],
+        0.0,
+    );
+    // Layered low-poly lush ficus foliage clusters
+    mb.push_box(
+        Vec3::new(px - 0.30, 0.96, pz - 0.28),
+        Vec3::new(px + 0.30, 1.46, pz + 0.28),
+        tiles::SOLID_WHITE,
+        [0.20, 0.44, 0.26, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(px - 0.22, 1.42, pz - 0.20),
+        Vec3::new(px + 0.22, 1.78, pz + 0.20),
+        tiles::SOLID_WHITE,
+        [0.26, 0.54, 0.30, 1.0],
+        0.0,
+    );
+    mb.push_box(
+        Vec3::new(px - 0.14, 1.72, pz - 0.14),
+        Vec3::new(px + 0.14, 1.96, pz + 0.14),
+        tiles::SOLID_WHITE,
+        [0.32, 0.62, 0.34, 1.0],
+        0.0,
+    );
+}
+
 fn build_cubicle_furniture(mb: &mut MeshBuilder, slot: &CubicleSlot) {
     let d = slot.desk_pos;
     // Main laminate desktop
@@ -1092,8 +1527,8 @@ pub fn build_dynamic_mesh(
     );
 }
 
-/// Build all dynamic OPAQUE per-frame geometry including live Wall Kanban Board card pins
-/// and pulsing human-attention indicator.
+/// Build all dynamic OPAQUE per-frame geometry including live Wall Kanban Board card pins,
+/// pulsing human-attention indicator, and the seated CFO NPC + financial CRT telemetry screen.
 pub fn build_dynamic_mesh_with_kanban(
     mb: &mut MeshBuilder,
     layout: &OfficeLayout,
@@ -1103,10 +1538,36 @@ pub fn build_dynamic_mesh_with_kanban(
     kanban: KanbanBoardVisual,
     time: f32,
 ) {
+    build_dynamic_mesh_full(
+        mb,
+        layout,
+        sessions,
+        worker_sim,
+        player,
+        kanban,
+        CfoOfficeVisual::default(),
+        time,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_dynamic_mesh_full(
+    mb: &mut MeshBuilder,
+    layout: &OfficeLayout,
+    sessions: &[AgentSession],
+    worker_sim: &WorkerBreakSim,
+    player: &PlayerState,
+    kanban: KanbanBoardVisual,
+    cfo_visual: CfoOfficeVisual,
+    time: f32,
+) {
     mb.clear();
 
     // 0. Live 3D card pins + pulsing human-attention beacon on the Wall Kanban Board.
     build_wall_kanban_dynamic(mb, layout.min_z, &layout.kanban_board, kanban, time);
+
+    // 0b. CFO Executive Financial Telemetry CRT + Seated CFO NPC Character.
+    build_cfo_crt_and_character(mb, &layout.cfo_office, cfo_visual, time);
 
     // 1. Dynamic coffee-maker brew status LED & dark pour stream while brewing!
     let cm = layout.coffee_maker_pos;
@@ -1219,7 +1680,7 @@ pub fn build_decal_mesh(
     );
 }
 
-/// Build all translucent floor decals including the Wall Kanban Board floor selection glow.
+/// Build all translucent floor decals including the Wall Kanban Board & CFO Office selection glows.
 #[allow(clippy::too_many_arguments)]
 pub fn build_decal_mesh_with_kanban(
     mb: &mut MeshBuilder,
@@ -1233,7 +1694,39 @@ pub fn build_decal_mesh_with_kanban(
     kanban: KanbanBoardVisual,
     time: f32,
 ) {
+    build_decal_mesh_full(
+        mb,
+        layout,
+        sessions,
+        worker_sim,
+        player,
+        selected_agent_id,
+        selected_host,
+        selected_cubicle_slot,
+        kanban,
+        CfoOfficeVisual::default(),
+        time,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_decal_mesh_full(
+    mb: &mut MeshBuilder,
+    layout: &OfficeLayout,
+    sessions: &[AgentSession],
+    worker_sim: &WorkerBreakSim,
+    player: &PlayerState,
+    selected_agent_id: Option<&str>,
+    selected_host: Option<&str>,
+    selected_cubicle_slot: Option<usize>,
+    kanban: KanbanBoardVisual,
+    cfo_visual: CfoOfficeVisual,
+    time: f32,
+) {
     mb.clear();
+
+    // 0. Deep executive emerald-green floor rug with subtle gold border inside the CFO Office.
+    build_cfo_office_rug(mb, &layout.cfo_office);
 
     // 1. Subtle tinted floor zone border strips around each Host Pod (y = 0.003).
     for pod in &layout.host_pods {
@@ -1265,6 +1758,18 @@ pub fn build_decal_mesh_with_kanban(
         p.x + sr,
         p.z - sr,
         p.z + sr,
+        0.004,
+        tiles::SHADOW_DISC,
+        WHITE,
+        0.0,
+    );
+    // Contact shadow disc under seated CFO executive chair
+    let cfo_c = layout.cfo_office.chair_pos;
+    mb.push_floor_quad(
+        cfo_c.x - 0.52,
+        cfo_c.x + 0.52,
+        cfo_c.z - 0.52,
+        cfo_c.z + 0.52,
         0.004,
         tiles::SHADOW_DISC,
         WHITE,
@@ -1340,6 +1845,8 @@ pub fn build_decal_mesh_with_kanban(
             kanban.attention > 0 || kanban.blocked > 0,
             time,
         );
+    } else if cfo_visual.selected {
+        build_cfo_selection_ring(mb, &layout.cfo_office, cfo_visual.has_alerts, time);
     }
 
     // 6. Subtle rising coffee steam wisps from the coffee maker, carried mugs, and desk mugs.
@@ -1835,6 +2342,272 @@ fn build_kanban_selection_ring(
         col,
         1.0,
     );
+}
+
+fn build_cfo_office_rug(mb: &mut MeshBuilder, cfo: &CfoOffice) {
+    let x0 = cfo.desk_pos.x - 1.35;
+    let x1 = cfo.desk_pos.x + 1.55;
+    let z0 = cfo.desk_pos.z - 1.38;
+    let z1 = cfo.desk_pos.z + 1.32;
+    let y = 0.002;
+    let border = 0.08;
+    // Plush dark executive forest-emerald rug center
+    mb.push_floor_quad(
+        x0 + border,
+        x1 - border,
+        z0 + border,
+        z1 - border,
+        y,
+        tiles::SOLID_WHITE,
+        [0.10, 0.24, 0.19, 0.88],
+        0.0,
+    );
+    // Subtle gold/brass woven trim border (4 non-overlapping strips)
+    let trim = [0.68, 0.56, 0.26, 0.82];
+    mb.push_floor_quad(x0, x1, z0, z0 + border, y, tiles::SOLID_WHITE, trim, 0.0);
+    mb.push_floor_quad(x0, x1, z1 - border, z1, y, tiles::SOLID_WHITE, trim, 0.0);
+    mb.push_floor_quad(
+        x0,
+        x0 + border,
+        z0 + border,
+        z1 - border,
+        y,
+        tiles::SOLID_WHITE,
+        trim,
+        0.0,
+    );
+    mb.push_floor_quad(
+        x1 - border,
+        x1,
+        z0 + border,
+        z1 - border,
+        y,
+        tiles::SOLID_WHITE,
+        trim,
+        0.0,
+    );
+}
+
+fn build_cfo_selection_ring(
+    mb: &mut MeshBuilder,
+    cfo: &CfoOffice,
+    has_alerts: bool,
+    time: f32,
+) {
+    let pulse = 0.74 + 0.26 * (time * 4.8).sin();
+    let col = if has_alerts {
+        [0.98 * pulse, 0.74 * pulse, 0.26, 0.92]
+    } else {
+        [0.92 * pulse, 0.78 * pulse, 0.34, 0.90]
+    };
+    let y = 0.010;
+    let x0 = cfo.desk_pos.x - 1.38;
+    let x1 = cfo.desk_pos.x + 1.58;
+    let z0 = cfo.desk_pos.z - 1.40;
+    let z1 = cfo.desk_pos.z + 1.34;
+    let t = 0.065;
+
+    mb.push_floor_quad(x0, x1, z1 - t, z1, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x0, x1, z0, z0 + t, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x0, x0 + t, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);
+    mb.push_floor_quad(x1 - t, x1, z0 + t, z1 - t, y, tiles::SOLID_WHITE, col, 1.0);
+
+    let r = 0.36 + 0.03 * (time * 5.0).sin();
+    mb.push_floor_quad(
+        cfo.stand_pos.x - r,
+        cfo.stand_pos.x + r,
+        cfo.stand_pos.z - r,
+        cfo.stand_pos.z + r,
+        0.011,
+        tiles::WALK_RETICLE,
+        col,
+        1.0,
+    );
+}
+
+/// Render the CFO's financial telemetry CRT monitor on the mahogany desk and the seated CFO NPC.
+fn build_cfo_crt_and_character(
+    mb: &mut MeshBuilder,
+    cfo: &CfoOffice,
+    visual: CfoOfficeVisual,
+    time: f32,
+) {
+    // 1. Glowing Financial KPI CRT positioned on the north wing of the mahogany desk, angled
+    //    so its glowing emerald/gold bar chart pops clearly toward the isometric camera (+X, +Z).
+    let crt_base = Vec3::new(cfo.desk_pos.x + 0.06, 0.78, cfo.desk_pos.z - 0.58);
+    let crt_xform = Mat4::from_translation(crt_base) * Mat4::from_rotation_y(0.72);
+    mb.push_box_xform(
+        crt_xform * Mat4::from_translation(Vec3::new(0.0, 0.04, 0.0)),
+        Vec3::new(0.17, 0.04, 0.15),
+        tiles::CRT_BEIGE,
+        [0.86, 0.84, 0.78, 1.0],
+        0.0,
+    );
+    mb.push_box_xform(
+        crt_xform * Mat4::from_translation(Vec3::new(0.0, 0.28, 0.03)),
+        Vec3::new(0.28, 0.24, 0.16),
+        tiles::CRT_BEIGE,
+        WHITE,
+        0.0,
+    );
+    mb.push_box_xform(
+        crt_xform * Mat4::from_translation(Vec3::new(0.0, 0.28, -0.18)),
+        Vec3::new(0.19, 0.16, 0.12),
+        tiles::CRT_BEIGE,
+        [0.88, 0.86, 0.80, 1.0],
+        0.0,
+    );
+    let glow = if visual.selected {
+        0.95 + 0.05 * (time * 5.0).sin()
+    } else {
+        1.0
+    };
+    let p0 = crt_xform.transform_point3(Vec3::new(-0.23, 0.10, 0.202));
+    let p1 = crt_xform.transform_point3(Vec3::new(0.23, 0.10, 0.202));
+    let p2 = crt_xform.transform_point3(Vec3::new(0.23, 0.46, 0.202));
+    let p3 = crt_xform.transform_point3(Vec3::new(-0.23, 0.46, 0.202));
+    let n = crt_xform.transform_vector3(Vec3::Z);
+    mb.push_quad(
+        p0,
+        p1,
+        p2,
+        p3,
+        n,
+        tiles::CRT_CFO_CHART,
+        [glow, 1.0, glow, 1.0],
+        1.0,
+    );
+
+    // 2. Articulated Seated CFO NPC behind the executive mahogany desk (facing +X).
+    let suit = [0.16, 0.20, 0.23, 1.0]; // Executive dark charcoal-navy pinstripe suit
+    let pants = [0.13, 0.17, 0.20, 1.0];
+    let tie = [0.84, 0.68, 0.24, 1.0]; // Executive gold silk tie
+    let skin = [0.84, 0.70, 0.58, 1.0];
+    let hair = [0.76, 0.78, 0.80, 1.0]; // Distinguished silver-grey hair
+    let glasses = [0.76, 0.64, 0.30, 1.0]; // Gold wire-rim spectacles
+
+    let base = Mat4::from_translation(cfo.chair_pos) * Mat4::from_rotation_y(cfo.facing_yaw);
+    let breathe = (time * 1.8).sin() * 0.008;
+
+    let (torso_lean, head_yaw, head_pitch, l_arm_pitch, r_arm_pitch) = if visual.selected {
+        // Attentive executive briefing posture: glancing up, nodding warmly toward manager
+        let nod = (time * 2.6).sin() * 0.06;
+        (0.06, 0.05, -0.04 + nod, -0.78, -1.18 + (time * 3.0).sin() * 0.08)
+    } else {
+        // Reviewing quarterly reports / typing numbers on financial terminal
+        let scan = (time * 0.9).sin() * 0.24;
+        let type_l = (time * 7.0).sin() * 0.08;
+        let type_r = (time * 7.0 + 1.5).sin() * 0.08;
+        (0.11, -0.22 + scan, 0.08, -0.88 + type_l, -0.88 + type_r)
+    };
+
+    // Seated legs & shoes
+    for side in [-0.11f32, 0.11] {
+        mb.push_box_xform(
+            base * Mat4::from_translation(Vec3::new(side, 0.56, 0.16)),
+            Vec3::new(0.082, 0.075, 0.20),
+            tiles::SUIT_FABRIC,
+            pants,
+            0.0,
+        );
+        mb.push_box_xform(
+            base * Mat4::from_translation(Vec3::new(side, 0.30, 0.32)),
+            Vec3::new(0.072, 0.22, 0.075),
+            tiles::SUIT_FABRIC,
+            pants,
+            0.0,
+        );
+        mb.push_box_xform(
+            base * Mat4::from_translation(Vec3::new(side, 0.065, 0.36)),
+            Vec3::new(0.075, 0.055, 0.12),
+            tiles::SOLID_WHITE,
+            [0.12, 0.10, 0.10, 1.0],
+            0.0,
+        );
+    }
+
+    // Suit torso + crisp shirt + gold executive tie + pocket square
+    let torso = base
+        * Mat4::from_translation(Vec3::new(0.0, 0.86 + breathe, -0.02))
+        * Mat4::from_rotation_x(torso_lean);
+    mb.push_box_xform(
+        torso,
+        Vec3::new(0.22, 0.27, 0.125),
+        tiles::SUIT_FABRIC,
+        suit,
+        0.0,
+    );
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.0, 0.06, 0.127)),
+        Vec3::new(0.068, 0.145, 0.012),
+        tiles::SOLID_WHITE,
+        [0.96, 0.96, 0.94, 1.0],
+        0.0,
+    );
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.0, 0.02, 0.135)),
+        Vec3::new(0.026, 0.165, 0.01),
+        tiles::SOLID_WHITE,
+        tie,
+        0.15,
+    );
+    // Gold pocket square / lapel pin on chest
+    mb.push_box_xform(
+        torso * Mat4::from_translation(Vec3::new(0.11, 0.10, 0.132)),
+        Vec3::new(0.032, 0.016, 0.008),
+        tiles::SOLID_WHITE,
+        [0.92, 0.78, 0.34, 1.0],
+        0.2,
+    );
+
+    // Head + silver hair + gold-rimmed spectacles
+    let head = torso
+        * Mat4::from_translation(Vec3::new(0.0, 0.40, 0.0))
+        * Mat4::from_rotation_y(head_yaw)
+        * Mat4::from_rotation_x(head_pitch);
+    mb.push_box_xform(
+        head,
+        Vec3::new(0.128, 0.138, 0.128),
+        tiles::SOLID_WHITE,
+        skin,
+        0.0,
+    );
+    mb.push_box_xform(
+        head * Mat4::from_translation(Vec3::new(0.0, 0.092, -0.015)),
+        Vec3::new(0.136, 0.065, 0.138),
+        tiles::SOLID_WHITE,
+        hair,
+        0.0,
+    );
+    // Spectacles frame on front of face (+Z local)
+    mb.push_box_xform(
+        head * Mat4::from_translation(Vec3::new(0.0, 0.018, 0.132)),
+        Vec3::new(0.095, 0.016, 0.008),
+        tiles::SOLID_WHITE,
+        glasses,
+        0.1,
+    );
+
+    // Articulated arms
+    for (side, pitch) in [(-1.0f32, l_arm_pitch), (1.0f32, r_arm_pitch)] {
+        let shoulder = torso
+            * Mat4::from_translation(Vec3::new(side * 0.26, 0.16, 0.0))
+            * Mat4::from_rotation_x(pitch);
+        mb.push_box_xform(
+            shoulder * Mat4::from_translation(Vec3::new(0.0, -0.17, 0.0)),
+            Vec3::new(0.066, 0.19, 0.068),
+            tiles::SUIT_FABRIC,
+            suit,
+            0.0,
+        );
+        mb.push_box_xform(
+            shoulder * Mat4::from_translation(Vec3::new(0.0, -0.37, 0.0)),
+            Vec3::new(0.052, 0.052, 0.055),
+            tiles::SOLID_WHITE,
+            skin,
+            0.0,
+        );
+    }
 }
 
 fn suit_palette(seed: u32) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
