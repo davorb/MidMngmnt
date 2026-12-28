@@ -193,6 +193,54 @@ impl BoardService {
             .record_failure(card_id, actor, reason, now_epoch_secs())
     }
 
+    /// Mark an `IN_PROGRESS` card as blocked (e.g., waiting for user input or permission).
+    pub fn block_card(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        kind: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .set_blocked(card_id, actor, reason, kind, now_epoch_secs())
+    }
+
+    /// Deterministic-timestamp variant of `block_card` (primarily for tests).
+    pub fn block_card_at(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        kind: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .set_blocked(card_id, actor, reason, kind, now)
+    }
+
+    /// Clear the blocked state on a card (idempotent).
+    pub fn unblock_card(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .clear_blocked(card_id, actor, note, now_epoch_secs())
+    }
+
+    /// Deterministic-timestamp variant of `unblock_card` (primarily for tests).
+    pub fn unblock_card_at(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .clear_blocked(card_id, actor, note, now)
+    }
+
     /// **Mandatory human-only** approval (`IN_REVIEW -> DONE`).
     /// Leaves git worktree intact unless `config.auto_cleanup_worktree_on_done` is `true`.
     pub fn approve(

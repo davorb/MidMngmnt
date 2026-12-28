@@ -4,7 +4,7 @@ use mid_kanban::{
     DispatchCommand, FactoryConfig, FactoryDispatcher, GateDecision, HarnessAdapter, HarnessConfig,
     HerdrLauncherConfig, HerdrSessionLauncher, KanbanError, LaunchedSession, NewCardRequest,
     PromptDelivery, ResourceProfile, ResourceSnapshot, SessionLauncher, SessionState,
-    StaticResourceProbe, WorktreeManager, evaluate_resource_gate,
+    StaticResourceProbe, WorktreeManager, classify_herdr_terminal_get, evaluate_resource_gate,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -423,7 +423,11 @@ impl SessionLauncher for MockSessionLauncher {
 
     fn send_followup(&self, console_session_id: &str, message: &str) -> Result<bool, KanbanError> {
         let mut st = self.state.lock().unwrap();
-        if st.sessions.get(console_session_id) != Some(&SessionState::Running) {
+        if !st
+            .sessions
+            .get(console_session_id)
+            .is_some_and(SessionState::is_live)
+        {
             return Ok(false);
         }
         st.followups
@@ -683,6 +687,10 @@ fn harness_presets_and_herdr_structured_params() {
         retry_count: 0,
         max_retries: 2,
         needs_human_attention: false,
+        is_blocked: false,
+        blocked_reason: None,
+        blocked_kind: None,
+        blocked_at: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -1076,4 +1084,313 @@ fn reject_and_resume_records_failure_and_frees_wip_on_launch_error() {
         )
         .unwrap();
     assert!(svc.claim_card(&card2.id, "w3", &ActorKind::agent("w3")).is_ok());
+}
+
+#[test]
+fn blocked_state_lifecycle_idempotency_cli_and_schema_v1_upgrade() {
+    let tmp = TempDir::new("blocked-lifecycle");
+    let state_dir = tmp.path().join("state");
+    let repo = init_temp_git_repo(tmp.path());
+    let state_s = state_dir.to_string_lossy().to_string();
+    let repo_s = repo.to_string_lossy().to_string();
+
+    // 1. Verify v1 -> v2 schema migration preserves existing rows cleanly.
+    let cfg = FactoryConfig::for_dir(state_dir.clone(), "mig-box");
+    std::fs::create_dir_all(cfg.db_path().parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE cards (
+                id TEXT PRIMARY KEY, host_id TEXT NOT NULL, title TEXT NOT NULL,
+                spec TEXT NOT NULL, repo_path TEXT NOT NULL, base_branch TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE')),
+                harness TEXT NOT NULL DEFAULT 'agy', use_worktree INTEGER NOT NULL DEFAULT 1,
+                worktree_path TEXT, branch_name TEXT, weight INTEGER NOT NULL DEFAULT 1,
+                est_ram_gb REAL, est_vram_gb REAL, herdr_session_id TEXT,
+                harness_session_id TEXT, lease_owner TEXT, lease_expires_at INTEGER,
+                heartbeat_at INTEGER, retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 2,
+                needs_human_attention INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE card_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                actor TEXT NOT NULL, event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
+             );
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1000);
+             INSERT INTO cards (
+                id, host_id, title, spec, repo_path, base_branch, status, created_at, updated_at
+             ) VALUES (
+                'card-legacy01', 'mig-box', 'Legacy Card', 'Existing spec', '/tmp', 'main', 'IN_PROGRESS', 1000, 1000
+             );",
+        )
+        .unwrap();
+    }
+    let mig_svc = BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    let legacy = mig_svc.get_card("card-legacy01").unwrap();
+    assert!(!legacy.is_blocked);
+    assert!(legacy.blocked_reason.is_none());
+    assert!(legacy.blocked_kind.is_none());
+    assert!(legacy.blocked_at.is_none());
+
+    // 2. Only IN_PROGRESS cards may be blocked; TODO cards are rejected.
+    let svc = BoardService::with_probe(
+        FactoryConfig::for_dir(state_dir.clone(), "blk-box"),
+        Arc::new(StaticResourceProbe::healthy()),
+    )
+    .unwrap();
+    let card = svc
+        .create_card(
+            NewCardRequest::new("Blocked Flow", "Needs input", &repo_s),
+            &ActorKind::human("davor"),
+        )
+        .unwrap();
+    assert!(matches!(
+        svc.block_card(&card.id, &ActorKind::agent("w1"), "Waiting", Some("question")),
+        Err(KanbanError::InvalidTransition { .. })
+    ));
+
+    // Claim -> block (idempotent!) -> summary reflects blocked -> unblock -> re-block -> review clears blocked.
+    svc.claim_card(&card.id, "w1", &ActorKind::agent("w1")).unwrap();
+    let b1 = svc
+        .block_card_at(
+            &card.id,
+            &ActorKind::system("dispatcher"),
+            "Approve Bash: cargo test",
+            Some("permission"),
+            2000,
+        )
+        .unwrap();
+    assert!(b1.is_blocked);
+    assert_eq!(b1.status, CardStatus::InProgress, "blocked stays in IN_PROGRESS column");
+    assert_eq!(b1.blocked_reason.as_deref(), Some("Approve Bash: cargo test"));
+    assert_eq!(b1.blocked_kind.as_deref(), Some("permission"));
+    assert_eq!(b1.blocked_at, Some(2000));
+    assert_eq!(svc.summary().unwrap().blocked, 1);
+
+    // Repeating same block reason/kind is a no-op (no duplicate card_blocked events).
+    let _ = svc
+        .block_card_at(
+            &card.id,
+            &ActorKind::system("dispatcher"),
+            "Approve Bash: cargo test",
+            Some("permission"),
+            2005,
+        )
+        .unwrap();
+    let blocked_ev_count = svc
+        .list_card_events(&card.id)
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "card_blocked")
+        .count();
+    assert_eq!(blocked_ev_count, 1, "idempotent block must not spam card_events");
+
+    // Unblock clears fields and summary count.
+    let u1 = svc
+        .unblock_card(&card.id, &ActorKind::system("dispatcher"), Some("User approved"))
+        .unwrap();
+    assert!(!u1.is_blocked);
+    assert!(u1.blocked_reason.is_none());
+    assert!(u1.blocked_kind.is_none());
+    assert!(u1.blocked_at.is_none());
+    assert_eq!(svc.summary().unwrap().blocked, 0);
+
+    // CLI block / list / status / unblock round-trip.
+    let cli_blk = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "blk-box",
+        "board",
+        "block",
+        &card.id,
+        "--actor",
+        "agent:w1",
+        "--reason",
+        "Need API key from user",
+        "--kind",
+        "question",
+    ])
+    .unwrap();
+    assert!(cli_blk.contains("[BLOCKED]"));
+
+    let cli_list = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "blk-box",
+        "board",
+        "list",
+    ])
+    .unwrap();
+    assert!(cli_list.contains("[BLOCKED: Need API key from user]"));
+
+    let cli_status = run_from_args([
+        "mid-factory",
+        "--state-dir",
+        &state_s,
+        "--host-id",
+        "blk-box",
+        "board",
+        "status",
+    ])
+    .unwrap();
+    assert!(cli_status.contains("BLOCKED=1"));
+
+    // Submitting for review automatically clears blocked state.
+    let rev = svc
+        .submit_review(&card.id, &ActorKind::agent("w1"), "Finished after input", None)
+        .unwrap();
+    assert_eq!(rev.status, CardStatus::InReview);
+    assert!(!rev.is_blocked);
+    assert!(rev.blocked_reason.is_none());
+    assert_eq!(svc.summary().unwrap().blocked, 0);
+}
+
+#[test]
+fn herdr_terminal_classification_and_monitor_auto_block_unblock() {
+    // 1. Unit-check herdr-core terminal.get classification across live/blocked/idle/exited states.
+    let perm_blocked = serde_json::json!({
+        "state": "live",
+        "turn": 2,
+        "status": {
+            "app": "antigravity",
+            "state": "blocked",
+            "kind": "permission",
+            "msg": "Approve Bash: git status"
+        }
+    });
+    assert_eq!(
+        classify_herdr_terminal_get(&perm_blocked),
+        SessionState::Blocked {
+            kind: Some("permission".to_string()),
+            reason: Some("Approve Bash: git status".to_string()),
+        }
+    );
+
+    let post_turn_idle = serde_json::json!({
+        "state": "live",
+        "turn": 1,
+        "status": {
+            "app": "antigravity",
+            "state": "idle"
+        }
+    });
+    assert!(matches!(
+        classify_herdr_terminal_get(&post_turn_idle),
+        SessionState::Idle { turn: 1, .. }
+    ));
+
+    let startup_idle = serde_json::json!({
+        "state": "live",
+        "turn": 0,
+        "status": {
+            "app": "antigravity",
+            "state": "idle"
+        }
+    });
+    assert_eq!(classify_herdr_terminal_get(&startup_idle), SessionState::Running);
+
+    let working = serde_json::json!({
+        "state": "live",
+        "turn": 3,
+        "status": {
+            "app": "antigravity",
+            "state": "working"
+        }
+    });
+    assert_eq!(classify_herdr_terminal_get(&working), SessionState::Running);
+
+    // 2. End-to-end dispatcher monitor automatically marks card blocked, keeps heartbeating,
+    //    and auto-unblocks once session resumes Running (for both Blocked and Idle->grace).
+    let tmp = TempDir::new("monitor-auto-block");
+    let repo = init_temp_git_repo(tmp.path());
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&svc), launcher.clone());
+
+    let mut req = NewCardRequest::new("Auto Block Card", "Monitor watches session", repo.to_string_lossy());
+    req.use_worktree = Some(false);
+    req.harness = Some("agy".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let out = dispatcher.dispatch_card(&card.id, "worker-mon").unwrap();
+    let sid = out.session.herdr_session_id.clone().unwrap();
+
+    let handle = dispatcher.spawn_monitor_with_grace(
+        card.id.clone(),
+        "worker-mon".into(),
+        sid.clone(),
+        Some(Duration::from_millis(25)),
+        Duration::from_millis(60),
+    );
+
+    // Transition session -> Blocked (permission prompt)
+    launcher.set_state(
+        &sid,
+        SessionState::Blocked {
+            kind: Some("permission".into()),
+            reason: Some("Approve Bash: cargo test".into()),
+        },
+    );
+    let mut observed_blocked = false;
+    for _ in 0..40 {
+        let c = svc.get_card(&card.id).unwrap();
+        if c.is_blocked && c.blocked_kind.as_deref() == Some("permission") {
+            observed_blocked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(observed_blocked, "monitor must auto-mark card blocked on SessionState::Blocked");
+
+    // Transition session back -> Running -> monitor must auto-unblock!
+    launcher.set_state(&sid, SessionState::Running);
+    let mut observed_unblocked = false;
+    for _ in 0..40 {
+        if !svc.get_card(&card.id).unwrap().is_blocked {
+            observed_unblocked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(observed_unblocked, "monitor must auto-unblock card when session resumes Running");
+
+    // Transition session -> post-turn Idle -> after 60ms grace, monitor marks blocked as waiting_input!
+    launcher.set_state(
+        &sid,
+        SessionState::Idle {
+            turn: 2,
+            reason: Some("Waiting for user input (agent idle after turn 2)".into()),
+        },
+    );
+    let mut observed_idle_block = false;
+    for _ in 0..40 {
+        let c = svc.get_card(&card.id).unwrap();
+        if c.is_blocked && c.blocked_kind.as_deref() == Some("waiting_input") {
+            observed_idle_block = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        observed_idle_block,
+        "monitor must auto-mark card blocked after post-turn Idle grace"
+    );
+
+    // Ensure heartbeats continued while blocked so lease never expired.
+    let events = svc.list_card_events(&card.id).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "heartbeat"));
+    assert!(events.iter().any(|e| e.event_type == "card_blocked"));
+    assert!(events.iter().any(|e| e.event_type == "card_unblocked"));
+
+    handle.stop();
 }

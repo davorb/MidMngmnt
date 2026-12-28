@@ -48,7 +48,7 @@ pub struct FactoryArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum FactoryCommand {
-    /// Kanban board operations (create, list, claim, heartbeat, review, fail, approve, reject, dispatch, sweep, status, events, cleanup-worktree).
+    /// Kanban board operations (create, list, claim, heartbeat, block, unblock, review, fail, approve, reject, dispatch, sweep, status, events, cleanup-worktree).
     Board {
         #[command(subcommand)]
         command: BoardCommand,
@@ -135,6 +135,30 @@ pub enum BoardCommand {
         reason: String,
         #[arg(long)]
         actor: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Mark an IN_PROGRESS card as blocked (e.g. waiting for user input or approval).
+    Block {
+        card_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Clear the blocked state on a card.
+    Unblock {
+        card_id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -298,6 +322,14 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
             } else {
                 let mut lines = Vec::with_capacity(cards.len());
                 for c in cards {
+                    let blocked = if c.is_blocked {
+                        match c.blocked_reason.as_deref() {
+                            Some(r) if !r.trim().is_empty() => format!(" [BLOCKED: {r}]"),
+                            _ => " [BLOCKED]".to_string(),
+                        }
+                    } else {
+                        String::new()
+                    };
                     let attn = if c.needs_human_attention {
                         " [NEEDS_ATTENTION]"
                     } else {
@@ -309,7 +341,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                         .map(|o| format!(" owner={o}"))
                         .unwrap_or_default();
                     lines.push(format!(
-                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}",
+                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}{}",
                         c.id,
                         c.status.as_str(),
                         c.title,
@@ -317,6 +349,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                         c.retry_count,
                         c.max_retries,
                         owner,
+                        blocked,
                         attn
                     ));
                 }
@@ -402,6 +435,43 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     card.max_retries,
                     card.needs_human_attention
                 ))
+            }
+        }
+
+        BoardCommand::Block {
+            card_id,
+            reason,
+            kind,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let effective_kind = kind.as_deref().or(Some("manual"));
+            let card = service.block_card(&card_id, &actor, &reason, effective_kind)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Marked {} [BLOCKED] ({}): {}",
+                    card.id,
+                    card.blocked_kind.as_deref().unwrap_or("blocked"),
+                    card.blocked_reason.as_deref().unwrap_or("")
+                ))
+            }
+        }
+
+        BoardCommand::Unblock {
+            card_id,
+            note,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let card = service.unblock_card(&card_id, &actor, note.as_deref())?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!("Unblocked {} [{}]", card.id, card.status))
             }
         }
 
@@ -521,7 +591,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     _ => "n/a".to_string(),
                 };
                 Ok(format!(
-                    "Host: {} | DB: {}\nWIP: {}/{} | TODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} ATTENTION={}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
+                    "Host: {} | DB: {}\nWIP: {}/{} | TODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} BLOCKED={} ATTENTION={}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
                     snap.host_id,
                     snap.db_path.display(),
                     snap.summary.in_progress,
@@ -530,6 +600,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     snap.summary.in_progress,
                     snap.summary.in_review,
                     snap.summary.done,
+                    snap.summary.blocked,
                     snap.summary.needs_attention,
                     snap.resources.cpu_pct,
                     snap.max_cpu_pct,

@@ -336,6 +336,10 @@ pub fn render_card_prompt(
         card.host_id, card.id, owner
     ));
     out.push_str(&format!(
+        "# Mark card blocked if waiting on user input/approval (and clear once unblocked):\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board block {} --actor \"agent:{}\" --reason \"<why blocked>\"\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board unblock {} --actor \"agent:{}\"\n\n",
+        card.host_id, card.id, owner, card.host_id, card.id, owner
+    ));
+    out.push_str(&format!(
         "# Submit completed work for mandatory human review (IN_PROGRESS -> IN_REVIEW):\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board review {} --actor \"agent:{}\" --summary \"<concise summary of changes and verification>\"\n\n",
         card.host_id, card.id, owner
     ));
