@@ -33,7 +33,7 @@ Running half a dozen Claude Code, Codex, build, and swarm sessions across local 
 - **One keypress from cubicle to full-screen terminal** — Press `[E]` at any desk to jump straight into a crisp, `herdr`-inspired full-screen VT500 terminal with 24-bit truecolor, scrollback, host filters, and live PTY input — or stay on the floor and hit `[H]` to send a deadpan corporate nudge (`"Per my last message..."`) and `[F]` to unblock a permission prompt.
 - **Live Antigravity swarm pods** — Automatically discovers active local Antigravity swarms on disk and seats every coordinator and worker in a violet-accented Swarm Pod with live plan, message board, and transcript feeds (strictly observe-only).
 - **Wall Kanban Software Factory** — A 3D Wall Kanban Board mounted on the north back wall is backed by a per-host SQLite WAL queue (`<state_dir>/kanban-<host_id>.db`) with WIP & CPU/RAM/VRAM gating, per-card git worktrees, pluggable harnesses (`agy`, `claude`, `codex`, `mock`), lease heartbeats, and a mandatory human Approve / Reject-and-Resume gate.
-- **Zero external assets, 100% local voice** — Every 3D mesh, pixel-art texture, and ambient ballast tone is procedurally generated in 5 lean Rust crates. Push-to-talk (`[V]`) runs locally via Whisper / `voxtype` with Piper, Kokoro, or a built-in retro corporate intercom synth.
+- **Zero external assets, 100% local voice** — Every 3D mesh, pixel-art texture, and ambient ballast tone is procedurally generated in 5 lean Rust crates. Push-to-talk (`[V]`) runs locally via Whisper / `voxtype`, and chat-bubble read-aloud (`[X]`) uses a built-in neural local TTS voice (`KittenTTS` + pure-Rust `espeak-ng` offline fallback), with optional `piper` or local Kokoro HTTP overrides.
 
 ---
 
@@ -250,7 +250,7 @@ MidMngmnt is organized as a lean 5-crate Rust workspace built on `wgpu 30`, `win
   - `HerdrAttachClient`: Streams live PTY output and forwards interactive keystrokes/special keys (`ESC`, `CTRL+C`, arrows, `ENTER`, etc.) over `herdr-core connect`.
 - **`crates/mid-voice`** — Strict local-only voice I/O and lightweight UI text helpers (**never replaces** the underlying coding agents):
   - **Local STT (`[V]` Push-to-Talk)**: `cpal` mono mic capture + area-averaged 16kHz resampling & WAV export, auto-detecting local Whisper/OpenAI-compatible HTTP server (`MID_WHISPER_URL`), local `whisper-cli` / `whisper` + GGML model (`MID_WHISPER_MODEL`), local `voxtype` (`voxtype --source local -q transcribe`), or built-in local voice command simulator when no engine is installed.
-  - **Local TTS**: Auto-detecting local `piper` (`MID_PIPER_MODEL`), local Kokoro HTTP server (`MID_KOKORO_URL`), `espeak-ng`, or built-in procedural 90s retro corporate intercom formant synth over `cpal`.
+  - **Local TTS**: Built-in in-process neural `KittenTTS` (24 kHz ONNX + pure-Rust `espeak-ng` `en-us` phonemizer, model cached automatically in HuggingFace Hub cache) with 100% offline embedded `espeak-ng` fallback, plus optional explicit overrides for local `piper` (`MID_PIPER_MODEL`) or a local Kokoro HTTP server (`MID_KOKORO_URL`).
   - **Local Text/UI Helpers**: Auto-detecting lightweight local Ollama (`MID_OLLAMA_URL`, `MID_OLLAMA_MODEL`, e.g. `qwen2.5:1.5b` / `llama3.2:1b`) or instant deterministic corporate-speak log summarizer & TTS text cleaner.
   - **Ambient Audio**: Procedural 60Hz/120Hz fluorescent ballast office hum and retro CRT chimes (toggleable with `[U]`).
 - **`crates/mid-app`** (`midmngmnt` binary) — Procedural PS1/PS2 low-poly 3D engine:
@@ -278,7 +278,13 @@ export MID_WHISPER_MODEL="$HOME/.local/share/whisper/ggml-base.en.bin"
 # or local whisper.cpp HTTP server:
 export MID_WHISPER_URL="http://127.0.0.1:8080/inference"
 
-# Local Piper or Kokoro TTS
+# Built-in local KittenTTS neural voice (works out of the box; optional overrides below)
+export MID_KITTENTTS_MODEL="KittenML/kitten-tts-micro-0.8" # or KittenML/kitten-tts-mini-0.8
+export MID_KITTENTTS_VOICE="Jasper"                        # Bella, Jasper, Luna, Bruno, Rosie, Hugo, Kiki, Leo
+export MID_KITTENTTS_SPEED="1.0"
+# export MID_KITTENTTS_DIR="/path/to/local/kittentts-dir"  # optional pre-downloaded offline dir
+
+# Optional external local Piper or Kokoro TTS overrides (take priority if configured)
 export MID_PIPER_MODEL="$HOME/.local/share/piper/en_US-ryan-medium.onnx"
 # or local Kokoro HTTP server:
 export MID_KOKORO_URL="http://127.0.0.1:8880/v1/audio/speech"

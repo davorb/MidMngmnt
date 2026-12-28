@@ -93,6 +93,9 @@ impl LocalTextHelper for DeterministicCorporateHelper {
         for ch in stripped.chars() {
             match ch {
                 '`' | '*' | '_' | '[' | ']' | '{' | '}' | '#' | '|' | '—' | '–' => out.push(' '),
+                '\u{2018}' | '\u{2019}' => out.push('\''),
+                '\u{201C}' | '\u{201D}' => out.push('"'),
+                '\u{2026}' => out.push_str("..."),
                 '\n' | '\r' | '\t' => out.push(' '),
                 c if c.is_ascii_graphic() || c == ' ' => out.push(c),
                 _ => {}
