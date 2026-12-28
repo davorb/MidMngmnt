@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use mid_core::OfficeLayout;
-use mid_core::office::WallKind;
+use mid_core::office::{WallKanbanBoard, WallKind};
 
 /// Default horizontal chase distance behind the player in meters.
 const CHASE_DIST: f32 = 3.10;
@@ -280,8 +280,8 @@ impl OfficeCamera {
         Some(Vec2::new(sx, sy))
     }
 
-    /// Unproject a screen pixel `(sx, sy)` onto the `Y = 0` office floor plane (works in both Iso & Chase).
-    pub fn screen_to_floor(&self, sx: f32, sy: f32, width: f32, height: f32) -> Option<Vec2> {
+    /// Unproject a screen pixel `(sx, sy)` into a world-space ray `(origin, direction)`.
+    pub fn screen_ray(&self, sx: f32, sy: f32, width: f32, height: f32) -> Option<(Vec3, Vec3)> {
         let vp = self.view_proj(width / height.max(1.0));
         let inv_vp = vp.inverse();
         let ndc_x = (sx / width.max(1.0)) * 2.0 - 1.0;
@@ -295,6 +295,41 @@ impl OfficeCamera {
         let near = near_h.truncate() / near_h.w;
         let far = far_h.truncate() / far_h.w;
         let dir = far - near;
+        if dir.length_squared() < 1e-8 {
+            return None;
+        }
+        Some((near, dir))
+    }
+
+    /// Test whether a screen click ray intersects the 3D Wall Kanban Board bounding box.
+    pub fn ray_hits_kanban_board(
+        &self,
+        sx: f32,
+        sy: f32,
+        width: f32,
+        height: f32,
+        board: &WallKanbanBoard,
+    ) -> bool {
+        let Some((origin, dir)) = self.screen_ray(sx, sy, width, height) else {
+            return false;
+        };
+        let pad = 0.14;
+        let bmin = Vec3::new(
+            board.center.x - board.width * 0.5 - pad,
+            board.center.y - board.height * 0.5 - pad,
+            board.center.z - 0.10,
+        );
+        let bmax = Vec3::new(
+            board.center.x + board.width * 0.5 + pad,
+            board.center.y + board.height * 0.5 + pad,
+            board.center.z + 0.18,
+        );
+        segment_aabb_hit(origin, dir, bmin, bmax).is_some()
+    }
+
+    /// Unproject a screen pixel `(sx, sy)` onto the `Y = 0` office floor plane (works in both Iso & Chase).
+    pub fn screen_to_floor(&self, sx: f32, sy: f32, width: f32, height: f32) -> Option<Vec2> {
+        let (near, dir) = self.screen_ray(sx, sy, width, height)?;
         if dir.y.abs() < 1e-5 {
             return None;
         }

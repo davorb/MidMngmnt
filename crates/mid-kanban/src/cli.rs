@@ -1,0 +1,602 @@
+use crate::config::FactoryConfig;
+use crate::dispatcher::{
+    AutoSessionLauncher, DirectProcessLauncher, FactoryDispatcher, SessionLauncher,
+};
+use crate::model::{ActorKind, CardStatus, NewCardRequest, ResourceProfile};
+use crate::service::BoardService;
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+
+/// Top-level CLI binary wrapper for `mid-factory`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "mid-factory",
+    version = "1.0.0",
+    about = "MidMngmnt Per-Host SQLite Kanban Software Factory CLI"
+)]
+pub struct MidFactoryCli {
+    #[command(flatten)]
+    pub args: FactoryArgs,
+}
+
+/// Reusable clap argument group so `mid-app` can wire `midmngmnt factory ...`.
+#[derive(Debug, Args)]
+pub struct FactoryArgs {
+    /// Override persistent state directory (defaults to MID_FACTORY_STATE_DIR > state_dir > data_local_dir).
+    #[arg(long, global = true)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Override host ID used in `<state_dir>/kanban-<host_id>.db`.
+    #[arg(long, global = true)]
+    pub host_id: Option<String>,
+
+    /// Override maximum concurrent IN_PROGRESS cards (default: 2).
+    #[arg(long, global = true)]
+    pub max_wip: Option<usize>,
+
+    /// Force direct process launcher instead of auto-detecting `herdr-core`.
+    #[arg(long, global = true)]
+    pub direct: bool,
+
+    #[command(subcommand)]
+    pub command: FactoryCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FactoryCommand {
+    /// Kanban board operations (create, list, claim, heartbeat, review, fail, approve, reject, dispatch, sweep, status, events, cleanup-worktree).
+    Board {
+        #[command(subcommand)]
+        command: BoardCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BoardCommand {
+    /// Create a new card in TODO.
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        spec: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long, default_value = "main")]
+        base_branch: String,
+        #[arg(long)]
+        harness: Option<String>,
+        /// Run directly in repo_path instead of creating a git worktree.
+        #[arg(long)]
+        no_worktree: bool,
+        #[arg(long, default_value_t = 1)]
+        weight: u32,
+        #[arg(long)]
+        est_ram_gb: Option<f64>,
+        #[arg(long)]
+        est_vram_gb: Option<f64>,
+        #[arg(long, default_value_t = 2)]
+        max_retries: u32,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List cards on this host's board.
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Atomically claim a specific TODO card (or the next eligible TODO card) under WIP + resource gating.
+    Claim {
+        /// Optional explicit card ID; omits to claim the next eligible TODO card.
+        card_id: Option<String>,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Renew an active lease on an IN_PROGRESS card.
+    Heartbeat {
+        card_id: String,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Transition an IN_PROGRESS card to IN_REVIEW with summary and optional diff/PR pointer.
+    Review {
+        card_id: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        diff_ref: Option<String>,
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Record an execution failure on an IN_PROGRESS card (increments retries or flags human attention).
+    Fail {
+        card_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Human-only approval gate: transition IN_REVIEW -> DONE.
+    Approve {
+        card_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Human-only rejection gate: transition IN_REVIEW -> IN_PROGRESS with required review note.
+    Reject {
+        card_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        note: String,
+        /// Optional lease owner to assign (required if `--resume` is set).
+        #[arg(long)]
+        owner: Option<String>,
+        /// Also attempt context-preserving resume (or history-seeded fallback dispatch).
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Claim and dispatch a card through its configured harness + SessionLauncher.
+    Dispatch {
+        /// Optional explicit card ID; omits to dispatch the next eligible TODO card.
+        card_id: Option<String>,
+        #[arg(long, default_value = "factory-worker")]
+        owner: String,
+        /// Wait and maintain heartbeats until the launched process finishes or transitions the card.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Sweep expired IN_PROGRESS leases (requeue up to max_retries, then flag needs_human_attention).
+    Sweep {
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print board summary, resource telemetry, and card inventory.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print append-only card_events audit trail.
+    Events {
+        /// Optional card ID; omits to show recent events across the board.
+        card_id: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Explicitly remove the git worktree attached to a card.
+    CleanupWorktree {
+        card_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Parse an iterator of CLI args (like `["mid-factory", "board", "status", "--json"]`) and execute.
+pub fn run_from_args<I, T>(args: I) -> Result<String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let parsed = MidFactoryCli::try_parse_from(args)?;
+    execute(parsed.args)
+}
+
+/// Execute parsed `FactoryArgs` and return the formatted stdout payload.
+pub fn execute(args: FactoryArgs) -> Result<String> {
+    let mut cfg = FactoryConfig::default();
+    if let Some(dir) = args.state_dir {
+        cfg.state_dir = dir;
+    }
+    if let Some(host) = args.host_id {
+        cfg.host_id = crate::config::sanitize_host_id(&host);
+    }
+    if let Some(wip) = args.max_wip {
+        cfg.max_wip = wip;
+    }
+
+    let service = Arc::new(BoardService::open(cfg)?);
+    let launcher: Arc<dyn SessionLauncher> = if args.direct {
+        Arc::new(DirectProcessLauncher::new())
+    } else {
+        Arc::new(AutoSessionLauncher::default())
+    };
+    let dispatcher = FactoryDispatcher::new(Arc::clone(&service), launcher);
+
+    let FactoryCommand::Board { command } = args.command;
+    match command {
+        BoardCommand::Create {
+            title,
+            spec,
+            repo,
+            base_branch,
+            harness,
+            no_worktree,
+            weight,
+            est_ram_gb,
+            est_vram_gb,
+            max_retries,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let req = NewCardRequest {
+                title,
+                spec,
+                repo_path: repo.to_string_lossy().to_string(),
+                base_branch,
+                harness,
+                use_worktree: Some(!no_worktree),
+                resource_profile: ResourceProfile {
+                    weight,
+                    est_ram_gb,
+                    est_vram_gb,
+                },
+                max_retries: Some(max_retries),
+            };
+            let card = service.create_card(req, &actor)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Created {} [{}] \"{}\" (harness={}, worktree={})",
+                    card.id, card.status, card.title, card.harness, card.use_worktree
+                ))
+            }
+        }
+
+        BoardCommand::List { status, json } => {
+            let filter = match status {
+                Some(s) => Some(CardStatus::from_str(&s)?),
+                None => None,
+            };
+            let cards = service.list_cards(filter)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&cards)?)
+            } else if cards.is_empty() {
+                Ok("No cards on board.".to_string())
+            } else {
+                let mut lines = Vec::with_capacity(cards.len());
+                for c in cards {
+                    let attn = if c.needs_human_attention {
+                        " [NEEDS_ATTENTION]"
+                    } else {
+                        ""
+                    };
+                    let owner = c
+                        .lease_owner
+                        .as_deref()
+                        .map(|o| format!(" owner={o}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}",
+                        c.id,
+                        c.status.as_str(),
+                        c.title,
+                        c.harness,
+                        c.retry_count,
+                        c.max_retries,
+                        owner,
+                        attn
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
+
+        BoardCommand::Claim {
+            card_id,
+            owner,
+            actor,
+            json,
+        } => {
+            let actor = match actor.as_deref() {
+                Some(a) => ActorKind::parse_actor(a)?,
+                None => ActorKind::agent(&owner),
+            };
+            let card = match card_id.as_deref() {
+                Some(id) => service.claim_card(id, &owner, &actor)?,
+                None => service.claim_next(&owner, &actor)?,
+            };
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Claimed {} [{}] owner={} lease_expires_at={:?}",
+                    card.id, card.status, owner, card.lease_expires_at
+                ))
+            }
+        }
+
+        BoardCommand::Heartbeat {
+            card_id,
+            owner,
+            json,
+        } => {
+            let card = service.heartbeat(&card_id, &owner)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Heartbeat renewed for {} owner={} lease_expires_at={:?}",
+                    card.id, owner, card.lease_expires_at
+                ))
+            }
+        }
+
+        BoardCommand::Review {
+            card_id,
+            summary,
+            diff_ref,
+            actor,
+            json,
+        } => {
+            let actor = ActorKind::parse_actor(&actor)?;
+            let card = service.submit_review(&card_id, &actor, &summary, diff_ref.as_deref())?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Submitted {} for human review [{}]",
+                    card.id, card.status
+                ))
+            }
+        }
+
+        BoardCommand::Fail {
+            card_id,
+            reason,
+            actor,
+            json,
+        } => {
+            let actor = ActorKind::parse_actor(&actor)?;
+            let card = service.record_failure(&card_id, &actor, &reason)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!(
+                    "Recorded failure for {} -> [{}] retries={}/{} attention={}",
+                    card.id,
+                    card.status,
+                    card.retry_count,
+                    card.max_retries,
+                    card.needs_human_attention
+                ))
+            }
+        }
+
+        BoardCommand::Approve {
+            card_id,
+            actor,
+            note,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let card = service.approve(&card_id, &actor, note.as_deref())?;
+            if json {
+                Ok(serde_json::to_string_pretty(&card)?)
+            } else {
+                Ok(format!("Approved {} -> [{}] by {}", card.id, card.status, actor))
+            }
+        }
+
+        BoardCommand::Reject {
+            card_id,
+            actor,
+            note,
+            owner,
+            resume,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            if resume {
+                let owner_name = owner.unwrap_or_else(|| "factory-worker".to_string());
+                let outcome = dispatcher.reject_and_resume(&card_id, &actor, &note, &owner_name)?;
+                if json {
+                    Ok(serde_json::to_string_pretty(&outcome)?)
+                } else {
+                    Ok(format!(
+                        "Rejected {} -> [{}] resumed={} strategy={:?}",
+                        outcome.card.id,
+                        outcome.card.status,
+                        outcome.resumed,
+                        outcome.resume_strategy
+                    ))
+                }
+            } else {
+                let card = service.reject(&card_id, &actor, &note, owner.as_deref())?;
+                if json {
+                    Ok(serde_json::to_string_pretty(&card)?)
+                } else {
+                    Ok(format!(
+                        "Rejected {} -> [{}] by {}",
+                        card.id, card.status, actor
+                    ))
+                }
+            }
+        }
+
+        BoardCommand::Dispatch {
+            card_id,
+            owner,
+            wait,
+            json,
+        } => {
+            let outcome = match card_id.as_deref() {
+                Some(id) => dispatcher.dispatch_card(id, &owner)?,
+                None => dispatcher.dispatch_next(&owner)?,
+            };
+            if wait
+                && let Some(sid) = outcome.session.herdr_session_id.clone()
+            {
+                let handle = dispatcher.spawn_monitor(
+                    outcome.card.id.clone(),
+                    owner.clone(),
+                    sid,
+                    None,
+                );
+                handle.wait()?;
+            }
+            if json {
+                Ok(serde_json::to_string_pretty(&outcome)?)
+            } else {
+                Ok(format!(
+                    "Dispatched {} [{}] harness={} workdir={} session={:?}",
+                    outcome.card.id,
+                    outcome.card.status,
+                    outcome.card.harness,
+                    outcome.workdir.display(),
+                    outcome.session.herdr_session_id
+                ))
+            }
+        }
+
+        BoardCommand::Sweep { json } => {
+            let outcomes = dispatcher.sweep_and_reconcile()?;
+            if json {
+                Ok(serde_json::to_string_pretty(&outcomes)?)
+            } else if outcomes.is_empty() {
+                Ok("No expired leases found.".to_string())
+            } else {
+                let lines: Vec<String> = outcomes
+                    .iter()
+                    .map(|o| {
+                        format!(
+                            "Swept {} retries={}/{} needs_human_attention={}",
+                            o.card_id, o.retry_count, o.max_retries, o.needs_human_attention
+                        )
+                    })
+                    .collect();
+                Ok(lines.join("\n"))
+            }
+        }
+
+        BoardCommand::Status { json } => {
+            let snap = service.snapshot(20)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&snap)?)
+            } else {
+                let vram = match (snap.resources.free_vram_gb, snap.resources.total_vram_gb) {
+                    (Some(f), Some(t)) => format!("{f:.1}/{t:.1} GB"),
+                    _ => "n/a".to_string(),
+                };
+                Ok(format!(
+                    "Host: {} | DB: {}\nWIP: {}/{} | TODO={} IN_PROGRESS={} IN_REVIEW={} DONE={} ATTENTION={}\nResources: CPU={:.1}% (max {:.0}%) | RAM={:.1}/{:.1} GB (floor {:.1} GB) | VRAM={}",
+                    snap.host_id,
+                    snap.db_path.display(),
+                    snap.summary.in_progress,
+                    snap.max_wip,
+                    snap.summary.todo,
+                    snap.summary.in_progress,
+                    snap.summary.in_review,
+                    snap.summary.done,
+                    snap.summary.needs_attention,
+                    snap.resources.cpu_pct,
+                    snap.max_cpu_pct,
+                    snap.resources.free_ram_gb,
+                    snap.resources.total_ram_gb,
+                    snap.min_free_ram_gb,
+                    vram
+                ))
+            }
+        }
+
+        BoardCommand::Events {
+            card_id,
+            limit,
+            json,
+        } => {
+            let events = match card_id.as_deref() {
+                Some(id) => service.list_card_events(id)?,
+                None => service.list_recent_events(limit)?,
+            };
+            if json {
+                Ok(serde_json::to_string_pretty(&events)?)
+            } else if events.is_empty() {
+                Ok("No events recorded.".to_string())
+            } else {
+                let lines: Vec<String> = events
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "#{} [{}] {} {} by {} :: {}",
+                            e.id, e.created_at, e.card_id, e.event_type, e.actor, e.payload_json
+                        )
+                    })
+                    .collect();
+                Ok(lines.join("\n"))
+            }
+        }
+
+        BoardCommand::CleanupWorktree {
+            card_id,
+            actor,
+            json,
+        } => {
+            let actor = parse_or_default_human(actor.as_deref())?;
+            let removed = service.cleanup_worktree(&card_id, &actor)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "card_id": card_id,
+                    "removed": removed,
+                }))?)
+            } else if removed {
+                Ok(format!("Removed worktree for {card_id}."))
+            } else {
+                Ok(format!("No active worktree to remove for {card_id}."))
+            }
+        }
+    }
+}
+
+fn parse_or_default_human(raw: Option<&str>) -> Result<ActorKind> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => ActorKind::parse_actor(s).with_context(|| format!("invalid actor '{s}'")),
+        None => {
+            let user = std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_else(|_| "operator".to_string());
+            Ok(ActorKind::human(user))
+        }
+    }
+}

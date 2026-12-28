@@ -12,8 +12,10 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::OfficeCamera;
 use crate::renderer::egui_wgpu::EguiWgpuRenderer;
+pub use crate::renderer::mesh::KanbanBoardVisual;
 use crate::renderer::mesh::{
-    MeshBuilder, Vertex3D, build_decal_mesh, build_dynamic_mesh, build_static_office_mesh,
+    MeshBuilder, Vertex3D, build_decal_mesh_with_kanban, build_dynamic_mesh_with_kanban,
+    build_static_office_mesh,
 };
 use crate::renderer::textures::build_office_atlas;
 
@@ -78,6 +80,7 @@ pub struct OfficeRenderer {
     decal_ib_cap: usize,
 
     lights: [[f32; 4]; MAX_LIGHTS],
+    kanban_visual: KanbanBoardVisual,
     egui_renderer: EguiWgpuRenderer,
 }
 
@@ -348,8 +351,13 @@ impl OfficeRenderer {
             decal_vb_cap,
             decal_ib_cap,
             lights,
+            kanban_visual: KanbanBoardVisual::default(),
             egui_renderer,
         }
+    }
+
+    pub fn set_kanban_visual(&mut self, visual: KanbanBoardVisual) {
+        self.kanban_visual = visual;
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -455,15 +463,16 @@ impl OfficeRenderer {
             self.queue
                 .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-            build_dynamic_mesh(
+            build_dynamic_mesh_with_kanban(
                 &mut self.dynamic_mesh,
                 layout,
                 sessions,
                 worker_sim,
                 player,
+                self.kanban_visual,
                 params.time_secs,
             );
-            build_decal_mesh(
+            build_decal_mesh_with_kanban(
                 &mut self.decal_mesh,
                 layout,
                 sessions,
@@ -472,6 +481,7 @@ impl OfficeRenderer {
                 selected_agent_id,
                 selected_host,
                 selected_cubicle_slot,
+                self.kanban_visual,
                 params.time_secs,
             );
 

@@ -1,0 +1,399 @@
+use crate::resources::ResourceSnapshot;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+use thiserror::Error;
+
+/// Strict 4-column Kanban workflow state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CardStatus {
+    Todo,
+    InProgress,
+    InReview,
+    Done,
+}
+
+impl CardStatus {
+    pub const ALL: [CardStatus; 4] = [
+        CardStatus::Todo,
+        CardStatus::InProgress,
+        CardStatus::InReview,
+        CardStatus::Done,
+    ];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            CardStatus::Todo => "TODO",
+            CardStatus::InProgress => "IN_PROGRESS",
+            CardStatus::InReview => "IN_REVIEW",
+            CardStatus::Done => "DONE",
+        }
+    }
+
+    pub const fn display_label(&self) -> &'static str {
+        match self {
+            CardStatus::Todo => "TODO",
+            CardStatus::InProgress => "IN PROGRESS",
+            CardStatus::InReview => "IN REVIEW",
+            CardStatus::Done => "DONE",
+        }
+    }
+}
+
+impl fmt::Display for CardStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CardStatus {
+    type Err = KanbanError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "TODO" => Ok(CardStatus::Todo),
+            "IN_PROGRESS" | "IN-PROGRESS" | "INPROGRESS" => Ok(CardStatus::InProgress),
+            "IN_REVIEW" | "IN-REVIEW" | "INREVIEW" => Ok(CardStatus::InReview),
+            "DONE" => Ok(CardStatus::Done),
+            other => Err(KanbanError::Validation(format!(
+                "Invalid card status '{other}'; expected TODO, IN_PROGRESS, IN_REVIEW, or DONE"
+            ))),
+        }
+    }
+}
+
+/// Optional per-card resource hints used together with host safety floors and `max_wip`.
+///
+/// When `est_ram_gb` or `est_vram_gb` is `None`, the resource gate relies on host safety
+/// floors (`max_cpu_pct`, `min_free_ram_gb`) and hard `max_wip`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceProfile {
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    #[serde(default)]
+    pub est_ram_gb: Option<f64>,
+    #[serde(default)]
+    pub est_vram_gb: Option<f64>,
+}
+
+const fn default_weight() -> u32 {
+    1
+}
+
+impl Default for ResourceProfile {
+    fn default() -> Self {
+        Self {
+            weight: 1,
+            est_ram_gb: None,
+            est_vram_gb: None,
+        }
+    }
+}
+
+/// Typed actor identity for auditability and mandatory human-only review gates.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum ActorKind {
+    Human(String),
+    Agent(String),
+    System(String),
+}
+
+impl ActorKind {
+    pub fn human(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let trimmed = name.trim();
+        Self::Human(if trimmed.is_empty() {
+            "operator".to_string()
+        } else {
+            trimmed.to_string()
+        })
+    }
+
+    pub fn agent(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let trimmed = name.trim();
+        Self::Agent(if trimmed.is_empty() {
+            "worker".to_string()
+        } else {
+            trimmed.to_string()
+        })
+    }
+
+    pub fn system(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let trimmed = name.trim();
+        Self::System(if trimmed.is_empty() {
+            "factory".to_string()
+        } else {
+            trimmed.to_string()
+        })
+    }
+
+    pub fn is_human(&self) -> bool {
+        matches!(self, ActorKind::Human(_))
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            ActorKind::Human(s) | ActorKind::Agent(s) | ActorKind::System(s) => s.as_str(),
+        }
+    }
+
+    pub fn as_db_string(&self) -> String {
+        match self {
+            ActorKind::Human(s) => format!("human:{s}"),
+            ActorKind::Agent(s) => format!("agent:{s}"),
+            ActorKind::System(s) => format!("system:{s}"),
+        }
+    }
+
+    pub fn parse_actor(raw: &str) -> Result<Self, KanbanError> {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("human:") {
+            let id = rest.trim();
+            if id.is_empty() {
+                return Err(KanbanError::Validation(
+                    "human actor id cannot be empty".into(),
+                ));
+            }
+            return Ok(ActorKind::Human(id.to_string()));
+        }
+        if let Some(rest) = trimmed.strip_prefix("agent:") {
+            let id = rest.trim();
+            if id.is_empty() {
+                return Err(KanbanError::Validation(
+                    "agent actor id cannot be empty".into(),
+                ));
+            }
+            return Ok(ActorKind::Agent(id.to_string()));
+        }
+        if let Some(rest) = trimmed.strip_prefix("system:") {
+            let id = rest.trim();
+            if id.is_empty() {
+                return Err(KanbanError::Validation(
+                    "system actor id cannot be empty".into(),
+                ));
+            }
+            return Ok(ActorKind::System(id.to_string()));
+        }
+        Err(KanbanError::Validation(format!(
+            "Invalid actor '{raw}'; expected prefix 'human:', 'agent:', or 'system:'"
+        )))
+    }
+}
+
+impl fmt::Display for ActorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_db_string())
+    }
+}
+
+impl FromStr for ActorKind {
+    type Err = KanbanError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_actor(s)
+    }
+}
+
+/// Core Kanban Software Factory work item stored in per-host SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub id: String,
+    pub host_id: String,
+    pub title: String,
+    pub spec: String,
+    pub repo_path: String,
+    pub base_branch: String,
+    pub status: CardStatus,
+    pub harness: String,
+    pub use_worktree: bool,
+    pub worktree_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub resource_profile: ResourceProfile,
+    /// Interactive console session ID (e.g. `herdr-core` address like `t12` or `direct:<pid>`).
+    pub herdr_session_id: Option<String>,
+    /// Underlying agent harness resume ID (e.g. `agy --resume <id>`).
+    pub harness_session_id: Option<String>,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<i64>,
+    pub heartbeat_at: Option<i64>,
+    pub retry_count: u32,
+    pub max_retries: u32,
+    pub needs_human_attention: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Card {
+    /// Effective working directory for execution (worktree if prepared, otherwise `repo_path`).
+    pub fn effective_workdir(&self) -> &str {
+        self.worktree_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(self.repo_path.as_str())
+    }
+
+    /// Seconds remaining on the current lease relative to `now_epoch`, if any.
+    pub fn lease_remaining_secs(&self, now_epoch: i64) -> Option<i64> {
+        self.lease_expires_at.map(|exp| exp - now_epoch)
+    }
+}
+
+/// Append-only audit event recorded for every card transition, heartbeat, failure, or review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardEvent {
+    pub id: i64,
+    pub card_id: String,
+    pub actor: String,
+    pub event_type: String,
+    pub payload_json: String,
+    pub created_at: i64,
+}
+
+/// Request payload for creating a new card in `TODO`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewCardRequest {
+    pub title: String,
+    pub spec: String,
+    pub repo_path: String,
+    pub base_branch: String,
+    pub harness: Option<String>,
+    pub use_worktree: Option<bool>,
+    #[serde(default)]
+    pub resource_profile: ResourceProfile,
+    pub max_retries: Option<u32>,
+}
+
+impl NewCardRequest {
+    pub fn new(
+        title: impl Into<String>,
+        spec: impl Into<String>,
+        repo_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            spec: spec.into(),
+            repo_path: repo_path.into(),
+            base_branch: "main".to_string(),
+            harness: None,
+            use_worktree: Some(true),
+            resource_profile: ResourceProfile::default(),
+            max_retries: Some(2),
+        }
+    }
+}
+
+/// Partial update payload for mutable card metadata.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateCardRequest {
+    pub title: Option<String>,
+    pub spec: Option<String>,
+    pub repo_path: Option<String>,
+    pub base_branch: Option<String>,
+    pub harness: Option<String>,
+    pub use_worktree: Option<bool>,
+    pub resource_profile: Option<ResourceProfile>,
+    pub max_retries: Option<u32>,
+}
+
+/// Aggregate column & health counters for quick HUD / 3D board rendering.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KanbanSummary {
+    pub todo: usize,
+    pub in_progress: usize,
+    pub in_review: usize,
+    pub done: usize,
+    pub needs_attention: usize,
+    pub active_wip_weight: u32,
+    pub total: usize,
+}
+
+/// Complete board snapshot returned to UI and CLI `status --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoardSnapshot {
+    pub host_id: String,
+    pub db_path: PathBuf,
+    pub summary: KanbanSummary,
+    pub cards: Vec<Card>,
+    pub recent_events: Vec<CardEvent>,
+    pub resources: ResourceSnapshot,
+    pub max_wip: usize,
+    pub max_cpu_pct: f64,
+    pub min_free_ram_gb: f64,
+    pub min_free_vram_gb: f64,
+}
+
+/// Result for each card processed by `sweep_expired_leases`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepOutcome {
+    pub card_id: String,
+    pub previous_owner: Option<String>,
+    pub previous_herdr_session_id: Option<String>,
+    pub retry_count: u32,
+    pub max_retries: u32,
+    pub needs_human_attention: bool,
+}
+
+/// SQLite connection pragma diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PragmaStatus {
+    pub journal_mode: String,
+    pub busy_timeout_ms: i64,
+    pub foreign_keys: bool,
+}
+
+/// Unified typed error for all Kanban Software Factory operations.
+#[derive(Debug, Error)]
+pub enum KanbanError {
+    #[error("card not found: {0}")]
+    NotFound(String),
+
+    #[error("human approval required for '{action}'; rejected non-human actor '{actor}'")]
+    HumanApprovalRequired { actor: String, action: String },
+
+    #[error("invalid transition for card {card_id} ({from} -> {to}): {reason}")]
+    InvalidTransition {
+        card_id: String,
+        from: CardStatus,
+        to: CardStatus,
+        reason: String,
+    },
+
+    #[error("lease conflict for card {card_id}: caller '{owner}' does not hold lease (holder: {expected:?})")]
+    LeaseConflict {
+        card_id: String,
+        owner: String,
+        expected: Option<String>,
+    },
+
+    #[error("WIP limit reached ({active}/{max_wip} cards in progress)")]
+    WipLimitReached { active: usize, max_wip: usize },
+
+    #[error("resource gate denied claim: {0}")]
+    ResourceGateDenied(String),
+
+    #[error("no eligible TODO cards available to claim")]
+    NothingToClaim,
+
+    #[error("validation error: {0}")]
+    Validation(String),
+
+    #[error("git worktree error: {0}")]
+    Worktree(String),
+
+    #[error("harness/session error: {0}")]
+    Harness(String),
+
+    #[error("sqlite error: {0}")]
+    Database(#[from] rusqlite::Error),
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("{0}")]
+    Other(String),
+}

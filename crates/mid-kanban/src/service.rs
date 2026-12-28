@@ -1,0 +1,325 @@
+use crate::config::FactoryConfig;
+use crate::db::{KanbanStore, now_epoch_secs};
+use crate::model::{
+    ActorKind, BoardSnapshot, Card, CardEvent, CardStatus, KanbanError, KanbanSummary,
+    NewCardRequest, PragmaStatus, SweepOutcome, UpdateCardRequest,
+};
+use crate::resources::{ResourceProbe, ResourceSnapshot, SystemResourceProbe};
+use crate::worktree::WorktreeManager;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// High-level typed Rust service for the host-local Kanban Software Factory.
+pub struct BoardService {
+    config: FactoryConfig,
+    store: KanbanStore,
+    probe: Arc<dyn ResourceProbe>,
+}
+
+impl BoardService {
+    /// Open the per-host board using live OS resource telemetry (`SystemResourceProbe`).
+    pub fn open(config: FactoryConfig) -> Result<Self, KanbanError> {
+        Self::with_probe(config, Arc::new(SystemResourceProbe::new()))
+    }
+
+    /// Open the per-host board with a custom `ResourceProbe` (useful for tests or overrides).
+    pub fn with_probe(
+        config: FactoryConfig,
+        probe: Arc<dyn ResourceProbe>,
+    ) -> Result<Self, KanbanError> {
+        let store = KanbanStore::open(config.db_path())?;
+        Ok(Self {
+            config,
+            store,
+            probe,
+        })
+    }
+
+    pub fn config(&self) -> &FactoryConfig {
+        &self.config
+    }
+
+    pub fn db_path(&self) -> &Path {
+        self.store.db_path()
+    }
+
+    pub fn store(&self) -> &KanbanStore {
+        &self.store
+    }
+
+    pub fn probe(&self) -> &Arc<dyn ResourceProbe> {
+        &self.probe
+    }
+
+    pub fn sample_resources(&self) -> ResourceSnapshot {
+        self.probe.sample()
+    }
+
+    pub fn pragmas(&self) -> Result<PragmaStatus, KanbanError> {
+        self.store.pragmas()
+    }
+
+    /// Capture a complete UI/CLI-ready snapshot of the board, events, and live host resources.
+    pub fn snapshot(&self, recent_events_limit: usize) -> Result<BoardSnapshot, KanbanError> {
+        let cards = self.store.list_cards(None)?;
+        let recent_events = self.store.list_recent_events(recent_events_limit)?;
+        let summary = self.store.summary()?;
+        let resources = self.probe.sample();
+        Ok(BoardSnapshot {
+            host_id: self.config.host_id.clone(),
+            db_path: self.store.db_path().to_path_buf(),
+            summary,
+            cards,
+            recent_events,
+            resources,
+            max_wip: self.config.max_wip,
+            max_cpu_pct: self.config.max_cpu_pct,
+            min_free_ram_gb: self.config.min_free_ram_gb,
+            min_free_vram_gb: self.config.min_free_vram_gb,
+        })
+    }
+
+    pub fn summary(&self) -> Result<KanbanSummary, KanbanError> {
+        self.store.summary()
+    }
+
+    pub fn list_cards(&self, status: Option<CardStatus>) -> Result<Vec<Card>, KanbanError> {
+        self.store.list_cards(status)
+    }
+
+    pub fn get_card(&self, card_id: &str) -> Result<Card, KanbanError> {
+        self.store.get_card(card_id)
+    }
+
+    pub fn list_card_events(&self, card_id: &str) -> Result<Vec<CardEvent>, KanbanError> {
+        self.store.list_card_events(card_id)
+    }
+
+    pub fn list_recent_events(&self, limit: usize) -> Result<Vec<CardEvent>, KanbanError> {
+        self.store.list_recent_events(limit)
+    }
+
+    pub fn create_card(
+        &self,
+        req: NewCardRequest,
+        actor: &ActorKind,
+    ) -> Result<Card, KanbanError> {
+        self.store.create_card(
+            &self.config.host_id,
+            req,
+            &self.config.default_harness,
+            actor,
+            now_epoch_secs(),
+        )
+    }
+
+    pub fn update_card(
+        &self,
+        card_id: &str,
+        req: UpdateCardRequest,
+        actor: &ActorKind,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .update_card(card_id, req, actor, now_epoch_secs())
+    }
+
+    /// Atomically claim the next eligible `TODO` card under WIP and live resource gating.
+    pub fn claim_next(&self, owner: &str, actor: &ActorKind) -> Result<Card, KanbanError> {
+        let snap = self.probe.sample();
+        self.store
+            .claim_card(None, owner, actor, &snap, &self.config, now_epoch_secs())
+    }
+
+    /// Atomically claim a specific `TODO` card under WIP and live resource gating.
+    pub fn claim_card(
+        &self,
+        card_id: &str,
+        owner: &str,
+        actor: &ActorKind,
+    ) -> Result<Card, KanbanError> {
+        let snap = self.probe.sample();
+        self.store.claim_card(
+            Some(card_id),
+            owner,
+            actor,
+            &snap,
+            &self.config,
+            now_epoch_secs(),
+        )
+    }
+
+    /// Atomically claim with an explicit timestamp (primarily for deterministic testing).
+    pub fn claim_card_at(
+        &self,
+        card_id: Option<&str>,
+        owner: &str,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let snap = self.probe.sample();
+        self.store
+            .claim_card(card_id, owner, actor, &snap, &self.config, now)
+    }
+
+    pub fn heartbeat(&self, card_id: &str, owner: &str) -> Result<Card, KanbanError> {
+        self.store
+            .heartbeat(card_id, owner, self.config.lease_secs, now_epoch_secs())
+    }
+
+    pub fn heartbeat_at(&self, card_id: &str, owner: &str, now: i64) -> Result<Card, KanbanError> {
+        self.store
+            .heartbeat(card_id, owner, self.config.lease_secs, now)
+    }
+
+    pub fn submit_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        summary: &str,
+        diff_ref: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .submit_review(card_id, actor, summary, diff_ref, now_epoch_secs())
+    }
+
+    pub fn record_failure(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .record_failure(card_id, actor, reason, now_epoch_secs())
+    }
+
+    /// **Mandatory human-only** approval (`IN_REVIEW -> DONE`).
+    /// Leaves git worktree intact unless `config.auto_cleanup_worktree_on_done` is `true`.
+    pub fn approve(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        let mut card = self.store.approve(card_id, actor, note, now_epoch_secs())?;
+        if self.config.auto_cleanup_worktree_on_done && card.worktree_path.is_some() {
+            let _ = self.cleanup_worktree(card_id, actor)?;
+            card = self.store.get_card(card_id)?;
+        }
+        Ok(card)
+    }
+
+    /// **Mandatory human-only** rejection (`IN_REVIEW -> IN_PROGRESS`), appending the review note.
+    pub fn reject(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        review_note: &str,
+        new_owner: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store.reject(
+            card_id,
+            actor,
+            review_note,
+            new_owner,
+            self.config.lease_secs,
+            now_epoch_secs(),
+        )
+    }
+
+    pub fn clear_attention_and_requeue(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+    ) -> Result<Card, KanbanError> {
+        self.store
+            .clear_attention_and_requeue(card_id, actor, note, now_epoch_secs())
+    }
+
+    pub fn sweep_expired_leases(&self) -> Result<Vec<SweepOutcome>, KanbanError> {
+        self.store.sweep_expired_leases(now_epoch_secs())
+    }
+
+    pub fn sweep_expired_leases_at(&self, now: i64) -> Result<Vec<SweepOutcome>, KanbanError> {
+        self.store.sweep_expired_leases(now)
+    }
+
+    /// Prepare (or idempotently reuse) the execution working directory for a card.
+    /// Creates `factory/<card_id>` git worktree when `use_worktree = true`; otherwise returns `repo_path`.
+    pub fn prepare_workdir(&self, card_id: &str, actor: &ActorKind) -> Result<PathBuf, KanbanError> {
+        let card = self.store.get_card(card_id)?;
+        if !card.use_worktree {
+            let path = PathBuf::from(&card.repo_path);
+            if !path.exists() {
+                return Err(KanbanError::Worktree(format!(
+                    "repo_path does not exist: {}",
+                    path.display()
+                )));
+            }
+            return Ok(path);
+        }
+
+        let info = WorktreeManager::prepare_worktree(
+            Path::new(&card.repo_path),
+            &card.base_branch,
+            &card.id,
+            &self.config.worktrees_dir(),
+        )?;
+        self.store.set_worktree_info(
+            &card.id,
+            &info.worktree_path.to_string_lossy(),
+            &info.branch_name,
+            info.reused,
+            actor,
+            now_epoch_secs(),
+        )?;
+        Ok(info.worktree_path)
+    }
+
+    /// Explicitly remove the git worktree attached to `card_id`, if any.
+    pub fn cleanup_worktree(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+    ) -> Result<bool, KanbanError> {
+        let card = self.store.get_card(card_id)?;
+        let Some(wt_path) = card.worktree_path.clone() else {
+            return Ok(false);
+        };
+        let removed = WorktreeManager::remove_worktree(
+            Path::new(&card.repo_path),
+            Path::new(&wt_path),
+        )?;
+        self.store
+            .clear_worktree_info(card_id, &wt_path, actor, now_epoch_secs())?;
+        Ok(removed)
+    }
+
+    pub fn set_session_ids(
+        &self,
+        card_id: &str,
+        herdr_session_id: Option<Option<String>>,
+        harness_session_id: Option<Option<String>>,
+        actor: &ActorKind,
+    ) -> Result<Card, KanbanError> {
+        self.store.set_session_ids(
+            card_id,
+            herdr_session_id,
+            harness_session_id,
+            actor,
+            now_epoch_secs(),
+        )
+    }
+
+    pub fn append_event(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<CardEvent, KanbanError> {
+        self.store
+            .append_event(card_id, actor, event_type, payload, now_epoch_secs())
+    }
+}

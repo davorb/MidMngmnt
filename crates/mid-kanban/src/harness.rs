@@ -1,0 +1,352 @@
+use crate::model::{Card, CardEvent, KanbanError};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// How a harness receives its rendered prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PromptDelivery {
+    /// Pass `<flag> <prompt_file_path>` to the executable (e.g. `--prompt-file /path/to/prompt.md`).
+    FlagFile { flag: String },
+    /// Pass optional `<flag>` followed by the prompt text inline as an argv element
+    /// (e.g. `agy --mode accept-edits -i "<prompt>"`).
+    ArgInline { flag: Option<String> },
+    /// Pipe the generated prompt file into the executable's stdin.
+    StdinFile,
+}
+
+/// Declarative configuration for a pluggable coding-agent harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessConfig {
+    pub name: String,
+    pub executable: String,
+    #[serde(default)]
+    pub args_template: Vec<String>,
+    pub prompt_delivery: PromptDelivery,
+    #[serde(default)]
+    pub resume_flag: Option<String>,
+    #[serde(default)]
+    pub cooldown_secs: u64,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Fully resolved OS command ready for a `SessionLauncher`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub stdin_file: Option<PathBuf>,
+}
+
+/// Adapter converting a Kanban card + prompt into concrete start/resume CLI invocations.
+pub trait HarnessAdapter: Send + Sync {
+    fn name(&self) -> &str;
+    fn config(&self) -> &HarnessConfig;
+
+    fn build_start_command(
+        &self,
+        card: &Card,
+        workdir: &Path,
+        prompt_file: &Path,
+        prompt_text: &str,
+    ) -> Result<DispatchCommand, KanbanError>;
+
+    fn build_resume_command(
+        &self,
+        card: &Card,
+        workdir: &Path,
+        harness_session_id: &str,
+        prompt_file: &Path,
+        prompt_text: &str,
+    ) -> Result<Option<DispatchCommand>, KanbanError>;
+}
+
+/// Standard config-driven harness adapter supporting `agy`, `claude`, `codex`, `mock`, and custom presets.
+#[derive(Debug, Clone)]
+pub struct ConfigurableHarness {
+    config: HarnessConfig,
+}
+
+impl ConfigurableHarness {
+    pub fn new(config: HarnessConfig) -> Self {
+        Self { config }
+    }
+
+    fn expand_args(
+        &self,
+        card: &Card,
+        workdir: &Path,
+        prompt_file: &Path,
+        prompt_text: &str,
+    ) -> Vec<String> {
+        let workdir_s = workdir.to_string_lossy();
+        let prompt_file_s = prompt_file.to_string_lossy();
+        let branch = card
+            .branch_name
+            .as_deref()
+            .unwrap_or(card.base_branch.as_str());
+
+        self.config
+            .args_template
+            .iter()
+            .map(|tok| {
+                tok.replace("{workdir}", &workdir_s)
+                    .replace("{card_id}", &card.id)
+                    .replace("{branch}", branch)
+                    .replace("{prompt_file}", &prompt_file_s)
+                    .replace("{prompt}", prompt_text)
+            })
+            .collect()
+    }
+
+    fn apply_prompt_delivery(
+        &self,
+        args: &mut Vec<String>,
+        prompt_file: &Path,
+        prompt_text: &str,
+    ) -> Option<PathBuf> {
+        match &self.config.prompt_delivery {
+            PromptDelivery::FlagFile { flag } => {
+                args.push(flag.clone());
+                args.push(prompt_file.to_string_lossy().to_string());
+                None
+            }
+            PromptDelivery::ArgInline { flag } => {
+                if let Some(f) = flag {
+                    args.push(f.clone());
+                }
+                args.push(prompt_text.to_string());
+                None
+            }
+            PromptDelivery::StdinFile => Some(prompt_file.to_path_buf()),
+        }
+    }
+
+    fn build_env(&self, card: &Card, prompt_file: &Path) -> BTreeMap<String, String> {
+        let mut env = self.config.env.clone();
+        env.insert("MID_CARD_ID".to_string(), card.id.clone());
+        env.insert("MID_HOST_ID".to_string(), card.host_id.clone());
+        env.insert("MID_HARNESS".to_string(), self.config.name.clone());
+        env.insert(
+            "MID_PROMPT_FILE".to_string(),
+            prompt_file.to_string_lossy().to_string(),
+        );
+        env
+    }
+}
+
+impl HarnessAdapter for ConfigurableHarness {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn config(&self) -> &HarnessConfig {
+        &self.config
+    }
+
+    fn build_start_command(
+        &self,
+        card: &Card,
+        workdir: &Path,
+        prompt_file: &Path,
+        prompt_text: &str,
+    ) -> Result<DispatchCommand, KanbanError> {
+        if self.config.executable.trim().is_empty() {
+            return Err(KanbanError::Harness(format!(
+                "harness '{}' has empty executable",
+                self.config.name
+            )));
+        }
+        let mut args = self.expand_args(card, workdir, prompt_file, prompt_text);
+        let stdin_file = self.apply_prompt_delivery(&mut args, prompt_file, prompt_text);
+        Ok(DispatchCommand {
+            program: self.config.executable.clone(),
+            args,
+            cwd: workdir.to_path_buf(),
+            env: self.build_env(card, prompt_file),
+            stdin_file,
+        })
+    }
+
+    fn build_resume_command(
+        &self,
+        card: &Card,
+        workdir: &Path,
+        harness_session_id: &str,
+        prompt_file: &Path,
+        prompt_text: &str,
+    ) -> Result<Option<DispatchCommand>, KanbanError> {
+        let Some(resume_flag) = self
+            .config
+            .resume_flag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let session_id = harness_session_id.trim();
+        if session_id.is_empty() {
+            return Ok(None);
+        }
+
+        let mut args = self.expand_args(card, workdir, prompt_file, prompt_text);
+        args.push(resume_flag.to_string());
+        args.push(session_id.to_string());
+        let stdin_file = self.apply_prompt_delivery(&mut args, prompt_file, prompt_text);
+
+        Ok(Some(DispatchCommand {
+            program: self.config.executable.clone(),
+            args,
+            cwd: workdir.to_path_buf(),
+            env: self.build_env(card, prompt_file),
+            stdin_file,
+        }))
+    }
+}
+
+/// Built-in harness presets: `agy` (default, verified against `/usr/sbin/agy --help`),
+/// `claude`, `codex`, and `mock`.
+pub fn default_harnesses() -> BTreeMap<String, HarnessConfig> {
+    let mut map = BTreeMap::new();
+
+    map.insert(
+        "agy".to_string(),
+        HarnessConfig {
+            name: "agy".to_string(),
+            executable: "agy".to_string(),
+            args_template: vec!["--mode".into(), "accept-edits".into()],
+            prompt_delivery: PromptDelivery::ArgInline {
+                flag: Some("-i".into()),
+            },
+            resume_flag: Some("--resume".into()),
+            cooldown_secs: 5,
+            env: BTreeMap::new(),
+        },
+    );
+
+    map.insert(
+        "claude".to_string(),
+        HarnessConfig {
+            name: "claude".to_string(),
+            executable: "claude".to_string(),
+            args_template: vec!["--permission-mode".into(), "acceptEdits".into()],
+            prompt_delivery: PromptDelivery::ArgInline { flag: None },
+            resume_flag: Some("--resume".into()),
+            cooldown_secs: 5,
+            env: BTreeMap::new(),
+        },
+    );
+
+    map.insert(
+        "codex".to_string(),
+        HarnessConfig {
+            name: "codex".to_string(),
+            executable: "codex".to_string(),
+            args_template: vec!["exec".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 5,
+            env: BTreeMap::new(),
+        },
+    );
+
+    map.insert(
+        "mock".to_string(),
+        HarnessConfig {
+            name: "mock".to_string(),
+            executable: "sh".to_string(),
+            args_template: vec!["-c".into(), "cat >/dev/null".into()],
+            prompt_delivery: PromptDelivery::StdinFile,
+            resume_flag: None,
+            cooldown_secs: 0,
+            env: BTreeMap::new(),
+        },
+    );
+
+    map
+}
+
+/// Render a structured task prompt file containing spec, workspace context, exact
+/// `mid-factory` CLI commands, and (when present) review feedback + full audit history.
+pub fn render_card_prompt(
+    card: &Card,
+    workdir: &Path,
+    owner: &str,
+    state_dir: &Path,
+    events: &[CardEvent],
+    review_note: Option<&str>,
+) -> String {
+    let state_arg = state_dir.to_string_lossy();
+    let branch_line = card
+        .branch_name
+        .as_deref()
+        .unwrap_or(card.base_branch.as_str());
+
+    let mut out = String::new();
+    out.push_str("# MidMngmnt Kanban Software Factory Assignment\n\n");
+    out.push_str(&format!("- **Card ID:** `{}`\n", card.id));
+    out.push_str(&format!("- **Host:** `{}`\n", card.host_id));
+    out.push_str(&format!("- **Title:** {}\n", card.title));
+    out.push_str(&format!("- **Harness:** `{}`\n", card.harness));
+    out.push_str(&format!("- **Working Directory:** `{}`\n", workdir.display()));
+    out.push_str(&format!("- **Repository:** `{}`\n", card.repo_path));
+    out.push_str(&format!("- **Branch:** `{branch_line}` (base `{}`)\n", card.base_branch));
+    out.push_str(&format!("- **Lease Owner:** `{owner}`\n"));
+    out.push_str(&format!(
+        "- **Retry:** `{}/{}`\n\n",
+        card.retry_count, card.max_retries
+    ));
+
+    out.push_str("## Specification & Acceptance Criteria\n\n");
+    if card.spec.trim().is_empty() {
+        out.push_str("(No additional specification provided.)\n\n");
+    } else {
+        out.push_str(card.spec.trim());
+        out.push_str("\n\n");
+    }
+
+    if let Some(note) = review_note.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("## Human Review Feedback (Action Required)\n\n");
+        out.push_str("Your previous submission was rejected during human review with the following note:\n\n");
+        out.push_str(&format!("> {note}\n\n"));
+        out.push_str("Address every point in the review note, re-verify tests, and re-submit for review.\n\n");
+    }
+
+    if !events.is_empty() {
+        out.push_str("## Card Event History\n\n");
+        for ev in events {
+            out.push_str(&format!(
+                "- [#{} @ {}] `{}` by `{}`: `{}`\n",
+                ev.id, ev.created_at, ev.event_type, ev.actor, ev.payload_json
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Factory Lifecycle Commands\n\n");
+    out.push_str("Use these exact commands to report progress back to the Kanban board:\n\n");
+    out.push_str("```bash\n");
+    out.push_str(&format!(
+        "# Renew lease while working:\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board heartbeat {} --owner \"{}\"\n\n",
+        card.host_id, card.id, owner
+    ));
+    out.push_str(&format!(
+        "# Submit completed work for mandatory human review (IN_PROGRESS -> IN_REVIEW):\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board review {} --actor \"agent:{}\" --summary \"<concise summary of changes and verification>\"\n\n",
+        card.host_id, card.id, owner
+    ));
+    out.push_str(&format!(
+        "# Report an unrecoverable error or blocker:\nmid-factory --state-dir \"{state_arg}\" --host-id \"{}\" board fail {} --actor \"agent:{}\" --reason \"<reason>\"\n",
+        card.host_id, card.id, owner
+    ));
+    out.push_str("```\n\n");
+    out.push_str(
+        "**IMPORTANT:** Only a human operator may approve `IN_REVIEW -> DONE`. Do not attempt to approve your own card.\n",
+    );
+
+    out
+}

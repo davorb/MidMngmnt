@@ -15,6 +15,7 @@ egui.workspace = true
 glam.workspace = true
 image.workspace = true
 mid-core = { path = "../mid-core" }
+mid-kanban = { path = "../mid-kanban" }
 mid-term = { path = "../mid-term" }
 mid-voice = { path = "../mid-voice" }
 pollster.workspace = true

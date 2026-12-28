@@ -1,15 +1,22 @@
 mod app;
 mod camera;
 mod hud;
+mod kanban_view;
 mod renderer;
 mod terminal_view;
 
 use anyhow::Result;
 use app::{AppConfig, run_headless_screenshot, run_windowed};
 use camera::CameraMode;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Subcommand)]
+enum AppCommand {
+    /// Host-local SQLite Kanban Software Factory CLI (`midmngmnt factory board ...`).
+    Factory(mid_kanban::cli::FactoryArgs),
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,6 +53,18 @@ struct Cli {
     #[arg(long)]
     inspect: bool,
 
+    /// Open the full-screen inspected Wall Kanban Board overlay immediately on launch.
+    #[arg(long)]
+    kanban: bool,
+
+    /// Focus and highlight the 3D Wall Kanban Board on launch (useful with `--screenshot`).
+    #[arg(long)]
+    select_kanban: bool,
+
+    /// Override persistent state directory for the host-local Kanban SQLite DB.
+    #[arg(long)]
+    kanban_state_dir: Option<PathBuf>,
+
     /// Disable local Antigravity swarm subagent pod discovery (toggle in-app with `[G]`).
     #[arg(long)]
     no_swarm: bool,
@@ -70,9 +89,12 @@ struct Cli {
     #[arg(long, default_value_t = 810)]
     height: u32,
 
-    /// Maximum steady foreground frame rate cap (default 30 FPS; bursts to 60 FPS on input, 5 FPS unfocused, 0 FPS GPU occluded).
+    /// Maximum steady foreground frame rate cap (default 30 FPS; bursts to 60 FPS on input, 30 FPS unfocused, 0 FPS GPU occluded).
     #[arg(long, default_value_t = 30)]
     fps: u32,
+
+    #[command(subcommand)]
+    command: Option<AppCommand>,
 }
 
 fn main() -> Result<()> {
@@ -83,6 +105,15 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    if let Some(AppCommand::Factory(factory_args)) = cli.command {
+        let out = mid_kanban::cli::execute(factory_args)?;
+        if !out.is_empty() {
+            println!("{out}");
+        }
+        return Ok(());
+    }
+
     let initial_camera = if cli.camera.eq_ignore_ascii_case("chase") {
         CameraMode::ChaseThirdPerson
     } else {
@@ -97,6 +128,9 @@ fn main() -> Result<()> {
         ps1_mode: cli.ps1,
         enable_audio: !cli.mute && cli.screenshot.is_none(),
         start_inspect: cli.inspect,
+        start_kanban: cli.kanban,
+        select_kanban: cli.select_kanban,
+        kanban_state_dir: cli.kanban_state_dir,
         enable_swarm: !cli.no_swarm,
         select_swarm: cli.select_swarm,
         width: cli.width,

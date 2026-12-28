@@ -200,6 +200,17 @@ pub struct LightFixture {
     pub along_z: bool,
 }
 
+/// Wall-mounted physical 4-column Kanban board in the northwest office alcove.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallKanbanBoard {
+    pub center: Vec3,
+    pub width: f32,
+    pub height: f32,
+    pub normal: Vec3,
+    pub stand_pos: Vec3,
+    pub label_anchor: Vec3,
+}
+
 // Parametric cubicle & corridor geometry constants (meters).
 const DIV_T: f32 = 0.11;
 const DIV_H: f32 = 1.38;
@@ -495,6 +506,7 @@ pub struct OfficeLayout {
     pub lights: Vec<LightFixture>,
     pub colliders: Vec<ColliderAabb>,
     pub banner_center: Vec3,
+    pub kanban_board: WallKanbanBoard,
     pub spawn_pos: Vec3,
     signature: u64,
     nav_grid: NavGrid,
@@ -881,6 +893,18 @@ impl OfficeLayout {
         let banner_x = ((BULLPEN_MIN_X + max_x) * 0.5).clamp(min_x + 3.1, max_x - 3.1);
         let banner_center = Vec3::new(banner_x, 2.15, min_z + 0.05);
 
+        // Wall-mounted 4-column Kanban board on the North Back Wall in the wide-open northwest alcove.
+        // Clear of west wall (-10.0), left filing cabinets (x >= -1.25), Break Room (z >= 0.05),
+        // and bullpen pods (x >= -3.20).
+        let kanban_board = WallKanbanBoard {
+            center: Vec3::new(-6.60, 1.72, min_z + 0.04),
+            width: 3.20,
+            height: 1.50,
+            normal: Vec3::Z,
+            stand_pos: Vec3::new(-6.60, 0.0, min_z + 1.45),
+            label_anchor: Vec3::new(-6.60, 2.75, min_z + 0.08),
+        };
+
         // Filing cabinets along back wall flanking the banner + two beside the Break Room.
         let mut filing_cabinets = Vec::new();
         let left_cab_end = banner_x - 3.05;
@@ -946,6 +970,12 @@ impl OfficeLayout {
             length: 1.8,
             along_z: true,
         });
+        // Northwest alcove fluorescent tube placed clear of the isometric sightline to the Wall Kanban Board.
+        lights.push(LightFixture {
+            pos: Vec3::new(kanban_board.center.x - 1.55, 3.05, min_z + 3.55),
+            length: 2.0,
+            along_z: true,
+        });
 
         // Manager spawns in the open main corridor right outside the Break Room doorway.
         let spawn_pos = Vec3::new(-4.20, 0.0, 3.10);
@@ -993,6 +1023,7 @@ impl OfficeLayout {
             lights,
             colliders,
             banner_center,
+            kanban_board,
             spawn_pos,
             signature,
             nav_grid,
@@ -1638,7 +1669,7 @@ mod tests {
             }
         }
 
-        // 3. Banner must fit cleanly on the back wall.
+        // 3. Banner and Wall Kanban Board must fit cleanly on the back wall without overlapping.
         assert!(
             layout.banner_center.x - 2.65 >= layout.min_x
                 && layout.banner_center.x + 2.65 <= layout.max_x,
@@ -1646,6 +1677,23 @@ mod tests {
             layout.banner_center,
             layout.min_x,
             layout.max_x
+        );
+        let kb = layout.kanban_board;
+        let kb_left = kb.center.x - kb.width * 0.5;
+        let kb_right = kb.center.x + kb.width * 0.5;
+        assert!(
+            kb_left >= layout.min_x + 0.5 && kb_right <= layout.banner_center.x - 2.65 - 0.5,
+            "[{label}] kanban board X [{kb_left}, {kb_right}] overlaps outer wall or banner"
+        );
+        let kb_stand_xz = Vec2::new(kb.stand_pos.x, kb.stand_pos.z);
+        assert!(
+            layout.is_point_walkable(kb_stand_xz, player_radius),
+            "[{label}] kanban board stand_pos {kb_stand_xz:?} is not walkable"
+        );
+        let kb_resolved = layout.clamp_and_collide(kb_stand_xz, player_radius);
+        assert!(
+            (kb_resolved - kb_stand_xz).length() < 0.01,
+            "[{label}] kanban board stand_pos {kb_stand_xz:?} overlapped a collider (pushed to {kb_resolved:?})"
         );
 
         let wall_boxes: Vec<ColliderAabb> = layout
@@ -2087,5 +2135,49 @@ mod tests {
 
         // Unknown host -> None.
         assert!(layout.first_free_cubicle_for_host("nonexistent", &sessions).is_none());
+    }
+
+    #[test]
+    fn kanban_board_stand_pos_is_walkable_non_colliding_and_reachable() {
+        let layout = OfficeLayout::build();
+        let kb = layout.kanban_board;
+        let stand_xz = Vec2::new(kb.stand_pos.x, kb.stand_pos.z);
+
+        // Must be walkable and completely collision-free with manager radius.
+        assert!(
+            layout.is_point_walkable(stand_xz, DEFAULT_NAV_RADIUS),
+            "kanban stand_pos {stand_xz:?} must be walkable"
+        );
+        let resolved = layout.clamp_and_collide(stand_xz, DEFAULT_NAV_RADIUS);
+        assert!(
+            (resolved - stand_xz).length() < 0.001,
+            "kanban stand_pos {stand_xz:?} collided (pushed to {resolved:?})"
+        );
+
+        // Must sit cleanly on the North back wall clear of filing cabinets, pods, and Break Room.
+        let kb_left = kb.center.x - kb.width * 0.5;
+        let kb_right = kb.center.x + kb.width * 0.5;
+        assert!(kb_left > layout.min_x + 1.0);
+        for cab in &layout.filing_cabinets {
+            if cab.pos.z < layout.min_z + 1.5 {
+                assert!(
+                    cab.pos.x - 0.35 > kb_right || cab.pos.x + 0.35 < kb_left,
+                    "kanban board [{kb_left}, {kb_right}] collides with back-wall filing cabinet at {:?}",
+                    cab.pos
+                );
+            }
+        }
+        assert!(
+            !layout.break_room_bounds.contains_point(stand_xz),
+            "kanban stand_pos must be outside Break Room"
+        );
+
+        // Manager must be able to A* path and walk cleanly from spawn_pos to stand_pos.
+        let mut player = PlayerState::new(layout.spawn_pos);
+        let final_pos = simulate_walk_to(&layout, &mut player, stand_xz);
+        assert!(
+            (final_pos - stand_xz).length() < 0.25,
+            "manager stopped at {final_pos:?} instead of kanban stand_pos {stand_xz:?}"
+        );
     }
 }

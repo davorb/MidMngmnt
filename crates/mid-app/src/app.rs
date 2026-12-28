@@ -1,6 +1,7 @@
 use crate::camera::{CameraMode, OfficeCamera};
 use crate::hud::{HudAction, HudState, SpeechBubble, configure_retro_style, draw_hud};
-use crate::renderer::{OfficeRenderer, RenderParams, create_headless_device};
+use crate::kanban_view::KanbanUiState;
+use crate::renderer::{KanbanBoardVisual, OfficeRenderer, RenderParams, create_headless_device};
 use crate::terminal_view::{
     FullscreenTerminalUiState, TERM_FONT_SIZE_DEFAULT, TERM_FONT_SIZE_MAX, TERM_FONT_SIZE_MIN,
     TerminalRenderSnapshot, copy_to_clipboard, encode_terminal_key, estimate_fullscreen_grid,
@@ -14,10 +15,16 @@ use mid_core::{
     AgentSession, CompositeAdapter, HerdrAdapter, HostInfo, LiveHerdrAdapter, LiveHerdrConfig,
     MockHerdrAdapter, OfficeLayout, PlayerState, WorkerBreakSim, WorkerSimEventKind,
 };
+use mid_kanban::{
+    ActorKind, AutoSessionLauncher, BoardService, BoardSnapshot, CardEvent, FactoryConfig,
+    FactoryDispatcher, HerdrLauncherConfig, MonitorHandle, NewCardRequest, SessionLauncher,
+};
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -37,6 +44,9 @@ pub struct AppConfig {
     pub ps1_mode: bool,
     pub enable_audio: bool,
     pub start_inspect: bool,
+    pub start_kanban: bool,
+    pub select_kanban: bool,
+    pub kanban_state_dir: Option<PathBuf>,
     pub enable_swarm: bool,
     pub select_swarm: bool,
     pub width: u32,
@@ -137,15 +147,6 @@ impl ActiveTerminalView {
         self.fallback_emulator.plain_text()
     }
 
-    pub fn revision(&self) -> u64 {
-        if self.is_live_stream
-            && let Some(client) = &self.attach_client
-        {
-            return client.with_emulator(|emu| emu.revision());
-        }
-        self.fallback_emulator.revision()
-    }
-
     fn terminal_modes(&self) -> (bool, bool, bool, usize) {
         if self.is_live_stream
             && let Some(client) = &self.attach_client
@@ -237,6 +238,14 @@ impl ActiveTerminalView {
     }
 }
 
+struct KanbanBgMessage {
+    snapshot: Option<BoardSnapshot>,
+    selected_card_id: Option<String>,
+    selected_events: Vec<CardEvent>,
+    swept_count: usize,
+    attention_flagged: usize,
+}
+
 /// Core interactive state shared between windowed mode and headless `--screenshot` verification.
 pub struct MidMngmntCore {
     pub cfg: AppConfig,
@@ -252,7 +261,20 @@ pub struct MidMngmntCore {
     pub selected_agent_id: Option<String>,
     pub selected_host: Option<String>,
     pub selected_cubicle_slot: Option<usize>,
+    pub selected_kanban_board: bool,
     pub inspect_open: bool,
+    pub kanban_open: bool,
+    pub kanban_service: Option<Arc<BoardService>>,
+    pub kanban_dispatcher: Option<Arc<FactoryDispatcher>>,
+    pub kanban_snapshot: Option<BoardSnapshot>,
+    pub kanban_selected_events: Vec<CardEvent>,
+    pub kanban_ui: KanbanUiState,
+    kanban_refresh_timer: f32,
+    kanban_sweep_timer: f32,
+    kanban_bg_tx: Sender<KanbanBgMessage>,
+    kanban_bg_rx: Receiver<KanbanBgMessage>,
+    kanban_bg_in_flight: Arc<AtomicBool>,
+    pub kanban_monitors: HashMap<String, MonitorHandle>,
     pub terminal_view: Option<ActiveTerminalView>,
     pub term_ui: FullscreenTerminalUiState,
     pub last_viewport_logical: (f32, f32),
@@ -309,6 +331,31 @@ impl MidMngmntCore {
         configure_retro_style(&egui_ctx);
         let init_viewport = (cfg.width as f32, cfg.height as f32);
 
+        // Initialize per-host SQLite Kanban Software Factory service & dispatcher.
+        let mut factory_cfg = FactoryConfig::default();
+        if let Some(dir) = &cfg.kanban_state_dir {
+            factory_cfg.state_dir = dir.clone();
+        }
+        let (kanban_service, kanban_dispatcher) = match BoardService::open(factory_cfg) {
+            Ok(svc) => {
+                let svc = Arc::new(svc);
+                let launcher: Arc<dyn SessionLauncher> = Arc::new(AutoSessionLauncher::new(
+                    HerdrLauncherConfig {
+                        binary_path: cfg.herdr_bin.clone(),
+                        session: cfg.herdr_session.clone(),
+                        env_overrides: Vec::new(),
+                    },
+                ));
+                let disp = Arc::new(FactoryDispatcher::new(Arc::clone(&svc), launcher));
+                (Some(svc), Some(disp))
+            }
+            Err(e) => {
+                warn!("Failed opening host-local Kanban SQLite DB: {e}");
+                (None, None)
+            }
+        };
+        let (kanban_bg_tx, kanban_bg_rx) = mpsc::channel();
+
         let mut core = Self {
             ps1_mode: cfg.ps1_mode,
             cfg,
@@ -324,7 +371,20 @@ impl MidMngmntCore {
             selected_agent_id,
             selected_host: None,
             selected_cubicle_slot: None,
+            selected_kanban_board: false,
             inspect_open: false,
+            kanban_open: false,
+            kanban_service,
+            kanban_dispatcher,
+            kanban_snapshot: None,
+            kanban_selected_events: Vec::new(),
+            kanban_ui: KanbanUiState::default(),
+            kanban_refresh_timer: 0.0,
+            kanban_sweep_timer: 0.0,
+            kanban_bg_tx,
+            kanban_bg_rx,
+            kanban_bg_in_flight: Arc::new(AtomicBool::new(false)),
+            kanban_monitors: HashMap::new(),
             terminal_view: None,
             term_ui: FullscreenTerminalUiState::default(),
             last_viewport_logical: init_viewport,
@@ -350,12 +410,163 @@ impl MidMngmntCore {
             pending_pty_resize: None,
         };
 
-        if core.cfg.start_inspect
+        core.refresh_kanban_now();
+
+        if core.cfg.start_kanban {
+            core.open_kanban_board(false);
+        } else if core.cfg.select_kanban {
+            core.select_kanban_board_and_walk();
+        } else if core.cfg.start_inspect
             && let Some(id) = core.selected_agent_id.clone()
         {
             core.open_inspect(&id);
         }
         core
+    }
+
+    pub fn kanban_board_visual(&self) -> KanbanBoardVisual {
+        if let Some(snap) = &self.kanban_snapshot {
+            KanbanBoardVisual {
+                todo: snap.summary.todo,
+                in_progress: snap.summary.in_progress,
+                in_review: snap.summary.in_review,
+                done: snap.summary.done,
+                attention: snap.summary.needs_attention,
+                selected: self.selected_kanban_board,
+            }
+        } else {
+            KanbanBoardVisual {
+                selected: self.selected_kanban_board,
+                ..Default::default()
+            }
+        }
+    }
+
+    fn default_human_actor() -> ActorKind {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "operator".to_string());
+        ActorKind::human(user)
+    }
+
+    /// Synchronously refresh the Kanban board snapshot and selected card's audit trail.
+    pub fn refresh_kanban_now(&mut self) {
+        let Some(svc) = &self.kanban_service else {
+            return;
+        };
+        if let Ok(snap) = svc.snapshot(30) {
+            if self
+                .kanban_ui
+                .selected_card_id
+                .as_deref()
+                .is_none_or(|id| !snap.cards.iter().any(|c| c.id == id))
+            {
+                self.kanban_ui.selected_card_id = snap
+                    .cards
+                    .iter()
+                    .find(|c| c.status == mid_kanban::CardStatus::InReview)
+                    .or_else(|| snap.cards.iter().find(|c| c.needs_human_attention))
+                    .or_else(|| snap.cards.iter().find(|c| c.status == mid_kanban::CardStatus::InProgress))
+                    .or_else(|| snap.cards.first())
+                    .map(|c| c.id.clone());
+            }
+            self.kanban_selected_events = self
+                .kanban_ui
+                .selected_card_id
+                .as_deref()
+                .and_then(|cid| svc.list_card_events(cid).ok())
+                .unwrap_or_default();
+            self.kanban_snapshot = Some(snap);
+        }
+    }
+
+    fn refresh_selected_kanban_events(&mut self) {
+        let Some(svc) = &self.kanban_service else {
+            self.kanban_selected_events.clear();
+            return;
+        };
+        self.kanban_selected_events = self
+            .kanban_ui
+            .selected_card_id
+            .as_deref()
+            .and_then(|cid| svc.list_card_events(cid).ok())
+            .unwrap_or_default();
+    }
+
+    fn spawn_kanban_bg_refresh(&self, run_sweep: bool) {
+        let (Some(svc), Some(disp)) = (&self.kanban_service, &self.kanban_dispatcher) else {
+            return;
+        };
+        if self.kanban_bg_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let svc = Arc::clone(svc);
+        let disp = Arc::clone(disp);
+        let tx = self.kanban_bg_tx.clone();
+        let flag = Arc::clone(&self.kanban_bg_in_flight);
+        let sel_id = self.kanban_ui.selected_card_id.clone();
+
+        std::thread::spawn(move || {
+            let mut swept_count = 0usize;
+            let mut attention_flagged = 0usize;
+            if run_sweep && let Ok(outcomes) = disp.sweep_and_reconcile() {
+                swept_count = outcomes.len();
+                attention_flagged = outcomes.iter().filter(|o| o.needs_human_attention).count();
+            }
+            let snapshot = svc.snapshot(30).ok();
+            let selected_events = sel_id
+                .as_deref()
+                .and_then(|cid| svc.list_card_events(cid).ok())
+                .unwrap_or_default();
+            let _ = tx.send(KanbanBgMessage {
+                snapshot,
+                selected_card_id: sel_id,
+                selected_events,
+                swept_count,
+                attention_flagged,
+            });
+            flag.store(false, Ordering::Release);
+        });
+    }
+
+    /// Walk the manager to the physical Wall Kanban Board and select it in the 3D office.
+    pub fn select_kanban_board_and_walk(&mut self) {
+        self.selected_agent_id = None;
+        self.selected_host = None;
+        self.selected_cubicle_slot = None;
+        if self.inspect_open {
+            self.close_inspect();
+        }
+        self.kanban_open = false;
+        self.selected_kanban_board = true;
+        self.voice.play_chime(ChimeKind::Select);
+        let stand = self.layout.kanban_board.stand_pos;
+        self.player
+            .set_walk_destination(Vec2::new(stand.x, stand.z), &self.layout);
+    }
+
+    /// Open the full-screen inspected Wall Kanban Board overlay (mutually exclusive with terminal inspect).
+    pub fn open_kanban_board(&mut self, open_create_modal: bool) {
+        if self.inspect_open {
+            self.close_inspect();
+        }
+        self.selected_agent_id = None;
+        self.selected_host = None;
+        self.selected_cubicle_slot = None;
+        self.selected_kanban_board = true;
+        self.kanban_open = true;
+        self.kanban_ui.create_modal_open = open_create_modal;
+        if open_create_modal {
+            self.kanban_ui.create_form.validation_error = None;
+        }
+        self.refresh_kanban_now();
+        self.voice.play_chime(ChimeKind::Select);
+    }
+
+    /// Close the full-screen Kanban overlay cleanly back to the 3D office.
+    pub fn close_kanban_board(&mut self) {
+        self.kanban_open = false;
+        self.kanban_ui.create_modal_open = false;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, secs: f32) {
@@ -422,21 +633,29 @@ impl MidMngmntCore {
                 .any(|h| h.name == host_name && h.connected)
     }
 
-    /// Clear all agent and host/cubicle selections and close any open inspect overlay.
+    /// Clear all agent, host/cubicle, and wall-board selections and close any open inspect overlay.
     pub fn clear_selection(&mut self) {
         self.selected_agent_id = None;
         self.selected_host = None;
         self.selected_cubicle_slot = None;
+        self.selected_kanban_board = false;
         if self.inspect_open {
             self.close_inspect();
+        }
+        if self.kanban_open {
+            self.close_kanban_board();
         }
     }
 
     /// Select a host pod (and optional specific vacant cubicle slot) and walk the manager there.
     pub fn select_host_and_walk(&mut self, host_name: &str, cubicle_slot: Option<usize>) {
         self.selected_agent_id = None;
+        self.selected_kanban_board = false;
         if self.inspect_open {
             self.close_inspect();
+        }
+        if self.kanban_open {
+            self.close_kanban_board();
         }
 
         let target_slot = cubicle_slot
@@ -575,6 +794,43 @@ impl MidMngmntCore {
         self.adapter.tick(dt);
         self.sync_hosts_and_sessions();
 
+        // Apply any completed background Kanban snapshot/sweep update without hitching the render loop.
+        while let Ok(msg) = self.kanban_bg_rx.try_recv() {
+            if let Some(snap) = msg.snapshot {
+                self.prune_inactive_kanban_monitors(&snap);
+                self.kanban_snapshot = Some(snap);
+            }
+            if msg.selected_card_id == self.kanban_ui.selected_card_id {
+                self.kanban_selected_events = msg.selected_events;
+            }
+            if msg.swept_count > 0 {
+                let text = if msg.attention_flagged > 0 {
+                    format!(
+                        "KANBAN SWEEP: {} EXPIRED ({} NEED HUMAN ATTENTION)",
+                        msg.swept_count, msg.attention_flagged
+                    )
+                } else {
+                    format!("KANBAN SWEEP: {} EXPIRED LEASE(S) REQUEUED", msg.swept_count)
+                };
+                self.kanban_ui.last_status_banner = Some(text.clone());
+                self.set_toast(text, 5.0);
+            }
+        }
+
+        // Periodic background Kanban refresh (every 2.5s) & lease sweep (every 10s).
+        if self.kanban_service.is_some() {
+            self.kanban_refresh_timer += dt;
+            self.kanban_sweep_timer += dt;
+            let due_sweep = self.kanban_sweep_timer >= 10.0;
+            if due_sweep || self.kanban_refresh_timer >= 2.5 {
+                self.kanban_refresh_timer = 0.0;
+                if due_sweep {
+                    self.kanban_sweep_timer = 0.0;
+                }
+                self.spawn_kanban_bg_refresh(due_sweep);
+            }
+        }
+
         // Advance idle-worker break-room coffee simulation & display deadpan transition bubbles.
         let worker_events = self.worker_sim.update(dt, &self.layout, &self.sessions);
         if !self.inspect_open {
@@ -597,8 +853,10 @@ impl MidMngmntCore {
         }
 
         // Player WASD movement (disabled while typing into egui text fields or when inspecting).
-        let kb_captured =
-            self.inspect_open || self.egui_ctx.egui_wants_keyboard_input() || self.is_terminal_focused();
+        let kb_captured = self.inspect_open
+            || self.kanban_open
+            || self.egui_ctx.egui_wants_keyboard_input()
+            || self.is_terminal_focused();
         let move_dir = if kb_captured {
             Vec2::ZERO
         } else {
@@ -738,8 +996,8 @@ impl MidMngmntCore {
             b.ttl > 0.0
         });
 
-        // Periodic deadpan ambient corporate memo when idle (suppressed while inspecting terminal).
-        if !self.inspect_open {
+        // Periodic deadpan ambient corporate memo when idle (suppressed while inspecting terminal or Kanban).
+        if !self.inspect_open && !self.kanban_open {
             self.ambient_memo_timer -= dt;
             if self.ambient_memo_timer <= 0.0 {
                 self.ambient_memo_timer = 28.0;
@@ -926,13 +1184,283 @@ impl MidMngmntCore {
                         Err(e) => self.set_toast(format!("Failed spawning terminal: {e}"), 5.0),
                     }
                 }
+                HudAction::SelectKanbanBoard => {
+                    self.select_kanban_board_and_walk();
+                }
+                HudAction::OpenKanbanBoard { open_create_modal } => {
+                    self.open_kanban_board(open_create_modal);
+                }
+                HudAction::CloseKanbanBoard => {
+                    self.close_kanban_board();
+                }
+                HudAction::KanbanSelectCard(card_id) => {
+                    self.kanban_ui.selected_card_id = Some(card_id);
+                    self.refresh_selected_kanban_events();
+                }
+                HudAction::KanbanCreateCard(req) => {
+                    self.kanban_create_card(req);
+                }
+                HudAction::KanbanDispatchNext => {
+                    self.kanban_dispatch_next();
+                }
+                HudAction::KanbanDispatchCard(card_id) => {
+                    self.kanban_dispatch_card(&card_id);
+                }
+                HudAction::KanbanClaimCard(card_id) => {
+                    self.kanban_claim_card(&card_id);
+                }
+                HudAction::KanbanApproveCard { card_id, note } => {
+                    self.kanban_approve_card(&card_id, note.as_deref());
+                }
+                HudAction::KanbanRejectAndResume { card_id, note } => {
+                    self.kanban_reject_and_resume(&card_id, &note);
+                }
+                HudAction::KanbanClearAttention(card_id) => {
+                    self.kanban_clear_attention(&card_id);
+                }
+                HudAction::KanbanCleanupWorktree(card_id) => {
+                    self.kanban_cleanup_worktree(&card_id);
+                }
+                HudAction::KanbanSweep => {
+                    self.kanban_sweep_now();
+                }
+                HudAction::KanbanAttachTerminal(session_id) => {
+                    self.close_kanban_board();
+                    self.open_inspect(&session_id);
+                }
             }
+        }
+    }
+
+    fn kanban_status_feedback(&mut self, msg: impl Into<String>, alert: bool) {
+        let s = msg.into();
+        self.kanban_ui.last_status_banner = Some(s.clone());
+        self.set_toast(s, 5.0);
+        self.voice.play_chime(if alert {
+            ChimeKind::Alert
+        } else {
+            ChimeKind::Select
+        });
+    }
+
+    fn kanban_create_card(&mut self, req: NewCardRequest) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.create_card(req, &actor) {
+            Ok(card) => {
+                self.kanban_ui.selected_card_id = Some(card.id.clone());
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!("CREATED CARD {} \"{}\"", card.id, card.title),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Create failed: {e}"), true),
+        }
+    }
+
+    fn spawn_kanban_monitor_for_outcome(
+        &mut self,
+        disp: &Arc<FactoryDispatcher>,
+        owner: &str,
+        outcome: &mid_kanban::DispatchOutcome,
+    ) {
+        if let Some(sid) = outcome.session.herdr_session_id.clone() {
+            let handle =
+                disp.spawn_monitor(outcome.card.id.clone(), owner.to_string(), sid, None);
+            self.kanban_monitors.insert(outcome.card.id.clone(), handle);
+        }
+    }
+
+    fn prune_inactive_kanban_monitors(&mut self, snap: &BoardSnapshot) {
+        self.kanban_monitors.retain(|card_id, _| {
+            snap.cards
+                .iter()
+                .any(|c| c.id == *card_id && c.status == mid_kanban::CardStatus::InProgress)
+        });
+    }
+
+    fn kanban_dispatch_next(&mut self) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        const OWNER: &str = "midmngmnt-ui";
+        match disp.dispatch_next(OWNER) {
+            Ok(outcome) => {
+                self.spawn_kanban_monitor_for_outcome(&disp, OWNER, &outcome);
+                self.kanban_ui.selected_card_id = Some(outcome.card.id.clone());
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "DISPATCHED {} ({}) -> {:?}",
+                        outcome.card.id, outcome.card.harness, outcome.session.herdr_session_id
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Dispatch refused: {e}"), true),
+        }
+    }
+
+    fn kanban_dispatch_card(&mut self, card_id: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        const OWNER: &str = "midmngmnt-ui";
+        match disp.dispatch_card(card_id, OWNER) {
+            Ok(outcome) => {
+                self.spawn_kanban_monitor_for_outcome(&disp, OWNER, &outcome);
+                self.kanban_ui.selected_card_id = Some(outcome.card.id.clone());
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!(
+                        "DISPATCHED {} -> {:?}",
+                        outcome.card.id, outcome.session.herdr_session_id
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Dispatch refused: {e}"), true),
+        }
+    }
+
+    fn kanban_claim_card(&mut self, card_id: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.claim_card(card_id, actor.name(), &actor) {
+            Ok(card) => {
+                self.kanban_ui.selected_card_id = Some(card.id.clone());
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("CLAIMED {} -> IN_PROGRESS", card.id), false);
+            }
+            Err(e) => self.kanban_status_feedback(format!("Claim refused: {e}"), true),
+        }
+    }
+
+    fn kanban_approve_card(&mut self, card_id: &str, note: Option<&str>) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.approve(card_id, &actor, note) {
+            Ok(card) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!("APPROVED {} -> DONE (by {})", card.id, actor),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Approve failed: {e}"), true),
+        }
+    }
+
+    fn kanban_reject_and_resume(&mut self, card_id: &str, note: &str) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        const OWNER: &str = "midmngmnt-ui";
+        match disp.reject_and_resume(card_id, &actor, note, OWNER) {
+            Ok(outcome) => {
+                self.spawn_kanban_monitor_for_outcome(&disp, OWNER, &outcome);
+                self.refresh_kanban_now();
+                let strat = outcome
+                    .resume_strategy
+                    .as_deref()
+                    .unwrap_or(if outcome.resumed { "resumed" } else { "fresh_with_history" });
+                self.kanban_status_feedback(
+                    format!("REJECTED {} -> IN_PROGRESS ({strat})", outcome.card.id),
+                    false,
+                );
+            }
+            Err(e) => {
+                // Ensure the board still reflects any persisted transition if resume itself failed.
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("Reject/resume issue: {e}"), true);
+            }
+        }
+    }
+
+    fn kanban_clear_attention(&mut self, card_id: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.clear_attention_and_requeue(card_id, &actor, Some("Cleared via Wall Kanban UI")) {
+            Ok(card) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(
+                    format!("CLEARED ATTENTION & REQUEUED {} -> TODO", card.id),
+                    false,
+                );
+            }
+            Err(e) => self.kanban_status_feedback(format!("Requeue failed: {e}"), true),
+        }
+    }
+
+    fn kanban_cleanup_worktree(&mut self, card_id: &str) {
+        let Some(svc) = self.kanban_service.clone() else {
+            self.kanban_status_feedback("Kanban DB unavailable", true);
+            return;
+        };
+        let actor = Self::default_human_actor();
+        match svc.cleanup_worktree(card_id, &actor) {
+            Ok(true) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("CLEANED UP WORKTREE FOR {card_id}"), false);
+            }
+            Ok(false) => {
+                self.refresh_kanban_now();
+                self.kanban_status_feedback(format!("No active worktree for {card_id}"), false);
+            }
+            Err(e) => self.kanban_status_feedback(format!("Worktree cleanup failed: {e}"), true),
+        }
+    }
+
+    fn kanban_sweep_now(&mut self) {
+        let Some(disp) = self.kanban_dispatcher.clone() else {
+            self.kanban_status_feedback("Kanban dispatcher unavailable", true);
+            return;
+        };
+        match disp.sweep_and_reconcile() {
+            Ok(outcomes) => {
+                self.refresh_kanban_now();
+                if outcomes.is_empty() {
+                    self.kanban_status_feedback("SWEEP COMPLETE: 0 EXPIRED LEASES", false);
+                } else {
+                    let attn = outcomes.iter().filter(|o| o.needs_human_attention).count();
+                    self.kanban_status_feedback(
+                        format!(
+                            "SWEEP: {} EXPIRED ({} FLAGGED ATTENTION)",
+                            outcomes.len(),
+                            attn
+                        ),
+                        attn > 0,
+                    );
+                }
+            }
+            Err(e) => self.kanban_status_feedback(format!("Sweep failed: {e}"), true),
         }
     }
 
     pub fn select_agent_and_walk(&mut self, id: &str) {
         self.selected_host = None;
         self.selected_cubicle_slot = None;
+        self.selected_kanban_board = false;
+        if self.kanban_open {
+            self.close_kanban_board();
+        }
         self.selected_agent_id = Some(id.to_string());
         self.voice.play_chime(ChimeKind::Select);
         if let Some(agent) = self.sessions.iter().find(|s| s.id == id) {
@@ -957,6 +1485,11 @@ impl MidMngmntCore {
     }
 
     pub fn open_inspect(&mut self, id: &str) {
+        // Mutually exclusive with full-screen Wall Kanban Board overlay.
+        if self.kanban_open {
+            self.close_kanban_board();
+        }
+        self.selected_kanban_board = false;
         // Drop any previous attach pipe cleanly before switching agents.
         self.terminal_view = None;
         self.pending_pty_resize = None;
@@ -1421,6 +1954,15 @@ impl MidMngmntCore {
     }
 
     pub fn handle_world_click(&mut self, sx: f32, sy: f32, w: f32, h: f32) {
+        // 0. Check 3D raycast against the Wall Kanban Board on the North Back Wall first.
+        if self
+            .camera
+            .ray_hits_kanban_board(sx, sy, w, h, &self.layout.kanban_board)
+        {
+            self.select_kanban_board_and_walk();
+            return;
+        }
+
         let Some(floor_xz) = self.camera.screen_to_floor(sx, sy, w, h) else {
             return;
         };
@@ -1527,7 +2069,12 @@ impl MidMngmntCore {
                 selected_agent_id: self.selected_agent_id.as_deref(),
                 selected_host: self.selected_host.as_deref(),
                 selected_cubicle_slot: self.selected_cubicle_slot,
+                selected_kanban_board: self.selected_kanban_board,
                 inspect_open: self.inspect_open,
+                kanban_open: self.kanban_open,
+                kanban_snapshot: self.kanban_snapshot.as_ref(),
+                kanban_selected_events: &self.kanban_selected_events,
+                kanban_ui: &mut self.kanban_ui,
                 terminal_snapshot: terminal_snapshot.as_ref(),
                 terminal_focused,
                 term_ui: &mut self.term_ui,
@@ -1716,6 +2263,18 @@ impl MidMngmntCore {
     }
 
     pub fn handle_shortcut_key(&mut self, code: KeyCode) {
+        if self.kanban_open {
+            if code == KeyCode::Escape {
+                if self.kanban_ui.create_modal_open {
+                    self.kanban_ui.create_modal_open = false;
+                } else {
+                    self.close_kanban_board();
+                }
+            } else if !self.egui_ctx.egui_wants_keyboard_input() && code == KeyCode::KeyB {
+                self.close_kanban_board();
+            }
+            return;
+        }
         if self.inspect_open {
             if self.spawn_open {
                 if code == KeyCode::Escape {
@@ -1748,8 +2307,17 @@ impl MidMngmntCore {
             return;
         }
         match code {
+            KeyCode::KeyB => {
+                if self.selected_kanban_board {
+                    self.open_kanban_board(false);
+                } else {
+                    self.select_kanban_board_and_walk();
+                }
+            }
             KeyCode::KeyE => {
-                if let Some(id) = self.selected_agent_id.clone() {
+                if self.selected_kanban_board {
+                    self.open_kanban_board(false);
+                } else if let Some(id) = self.selected_agent_id.clone() {
                     self.open_inspect(&id);
                 }
             }
@@ -1832,7 +2400,10 @@ impl MidMngmntCore {
             KeyCode::Escape => {
                 if self.spawn_open {
                     self.spawn_open = false;
-                } else if self.selected_agent_id.is_some() || self.selected_host.is_some() {
+                } else if self.selected_agent_id.is_some()
+                    || self.selected_host.is_some()
+                    || self.selected_kanban_board
+                {
                     self.clear_selection();
                 }
             }
@@ -2032,9 +2603,10 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
         time_secs: core.time_secs,
         ps1_mode: core.ps1_mode,
         crt_flicker: 1.0,
-        skip_3d_scene: core.inspect_open,
+        skip_3d_scene: core.inspect_open || core.kanban_open,
     };
 
+    renderer.set_kanban_visual(core.kanban_board_visual());
     renderer.render_offscreen_png(
         &output_path,
         &core.layout,
@@ -2055,8 +2627,8 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
     Ok(())
 }
 
-/// Background unfocused frame rate cap (5 FPS = 200ms) so tiled/background windows stay light.
-const BACKGROUND_UNFOCUSED_FPS: u32 = 5;
+/// Background unfocused frame rate cap (30 FPS = ~33.3ms) so tabbed-out/tiled windows stay smooth.
+const BACKGROUND_UNFOCUSED_FPS: u32 = 30;
 /// Occluded / minimized non-GPU state poll interval (2 Hz = 500ms, 0 FPS GPU).
 const OCCLUDED_TICK_INTERVAL: Duration = Duration::from_millis(500);
 /// Interactive foreground input burst cap (60 FPS = 16.6ms) for instant typing/scrolling response.
@@ -2113,8 +2685,6 @@ struct WindowedApp {
     window_focused: bool,
     window_occluded: bool,
     needs_immediate_redraw: bool,
-    last_rendered_term_rev: Option<u64>,
-    last_rendered_session_sig: u64,
 }
 
 impl WindowedApp {
@@ -2128,8 +2698,6 @@ impl WindowedApp {
             window_focused: true,
             window_occluded: false,
             needs_immediate_redraw: true,
-            last_rendered_term_rev: None,
-            last_rendered_session_sig: 0,
         }
     }
 
@@ -2146,15 +2714,6 @@ impl WindowedApp {
             burst,
             self.core.cfg.max_fps,
         )
-    }
-
-    fn session_signature(&self) -> u64 {
-        let mut h: u64 = self.core.layout_signature ^ (self.core.sessions.len() as u64);
-        for s in &self.core.sessions {
-            h = h.wrapping_mul(31).wrapping_add(s.turn);
-            h = h.wrapping_mul(31).wrapping_add(s.state as u64);
-        }
-        h
     }
 }
 
@@ -2241,6 +2800,7 @@ impl ApplicationHandler for WindowedApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.core.close_inspect();
+                self.core.kanban_monitors.clear();
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
@@ -2298,6 +2858,7 @@ impl ApplicationHandler for WindowedApp {
                 if pressed
                     && button == MouseButton::Left
                     && !self.core.inspect_open
+                    && !self.core.kanban_open
                     && !self.core.egui_ctx.egui_wants_pointer_input()
                     && let Some(gpu) = &self.gpu
                 {
@@ -2317,7 +2878,10 @@ impl ApplicationHandler for WindowedApp {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
                 };
-                if self.core.inspect_open || self.core.egui_ctx.egui_wants_pointer_input() {
+                if self.core.inspect_open
+                    || self.core.kanban_open
+                    || self.core.egui_ctx.egui_wants_pointer_input()
+                {
                     self.core.pending_egui_events.push(Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
                         delta: EguiVec2::new(0.0, dy),
@@ -2403,7 +2967,6 @@ impl ApplicationHandler for WindowedApp {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
-                let force_redraw = self.needs_immediate_redraw;
                 self.needs_immediate_redraw = false;
 
                 self.core.update(dt);
@@ -2412,26 +2975,6 @@ impl ApplicationHandler for WindowedApp {
                 if self.window_occluded {
                     return;
                 }
-
-                // When unfocused in full-screen terminal mode, skip redundant GPU submits if neither
-                // the terminal buffer nor session state has changed (0% GPU while idle in background!).
-                let cur_term_rev = self
-                    .core
-                    .terminal_view
-                    .as_ref()
-                    .map(ActiveTerminalView::revision);
-                let cur_sess_sig = self.session_signature();
-                if !force_redraw
-                    && !self.window_focused
-                    && self.core.inspect_open
-                    && !self.core.spawn_open
-                    && cur_term_rev == self.last_rendered_term_rev
-                    && cur_sess_sig == self.last_rendered_session_sig
-                {
-                    return;
-                }
-                self.last_rendered_term_rev = cur_term_rev;
-                self.last_rendered_session_sig = cur_sess_sig;
 
                 if let Some(gpu) = &mut self.gpu {
                     if gpu.renderer.layout_signature() != self.core.layout_signature {
@@ -2451,8 +2994,9 @@ impl ApplicationHandler for WindowedApp {
                                 time_secs: self.core.time_secs,
                                 ps1_mode: self.core.ps1_mode,
                                 crt_flicker: 1.0,
-                                skip_3d_scene: self.core.inspect_open,
+                                skip_3d_scene: self.core.inspect_open || self.core.kanban_open,
                             };
+                            gpu.renderer.set_kanban_visual(self.core.kanban_board_visual());
                             gpu.renderer.render_to_view(
                                 &view,
                                 &self.core.layout,
@@ -2544,6 +3088,16 @@ mod tests {
     use super::*;
 
     fn test_mock_cfg(enable_swarm: bool, select_swarm: bool, start_inspect: bool) -> AppConfig {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
+        let dir_id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let kanban_dir = std::env::temp_dir().join(format!(
+            "midmngmnt_app_test_{}_{}",
+            std::process::id(),
+            dir_id
+        ));
+        let _ = std::fs::remove_dir_all(&kanban_dir);
+
         AppConfig {
             force_mock: true,
             herdr_bin: None,
@@ -2552,6 +3106,9 @@ mod tests {
             ps1_mode: false,
             enable_audio: false,
             start_inspect,
+            start_kanban: false,
+            select_kanban: false,
+            kanban_state_dir: Some(kanban_dir),
             enable_swarm,
             select_swarm,
             width: 1280,
@@ -2562,22 +3119,45 @@ mod tests {
     }
 
     #[test]
-    fn frame_rate_cap_throttles_background_and_occluded_windows() {
+    fn frame_rate_cap_keeps_unfocused_at_30fps_and_throttles_occluded_windows() {
         // Focused steady defaults to 30 FPS (~33.3ms)
         let steady = compute_target_frame_interval(true, false, false, 30);
         assert!((steady.as_secs_f64() - (1.0 / 30.0)).abs() < 0.001);
+
+        // Focused steady respects higher configured foreground cap (e.g. 60 FPS)
+        let steady_60 = compute_target_frame_interval(true, false, false, 60);
+        assert!((steady_60.as_secs_f64() - (1.0 / 60.0)).abs() < 0.001);
 
         // Focused active input burst caps at 60 FPS (~16.6ms)
         let burst = compute_target_frame_interval(true, false, true, 30);
         assert!((burst.as_secs_f64() - (1.0 / 60.0)).abs() < 0.001);
 
-        // Unfocused background drops to 5 FPS (200ms)
+        // Unfocused (tabbed out) stays smooth at 30 FPS (~33.3ms) for default 30 FPS cap
         let bg = compute_target_frame_interval(false, false, false, 30);
-        assert!((bg.as_secs_f64() - 0.2).abs() < 0.001);
+        assert!((bg.as_secs_f64() - (1.0 / 30.0)).abs() < 0.001);
+
+        // Unfocused caps at 30 FPS even when foreground cap is higher (e.g. 60 or 120 FPS)
+        let bg_high_cap = compute_target_frame_interval(false, false, false, 60);
+        assert!((bg_high_cap.as_secs_f64() - (1.0 / 30.0)).abs() < 0.001);
+        let bg_120_cap = compute_target_frame_interval(false, false, true, 120);
+        assert!((bg_120_cap.as_secs_f64() - (1.0 / 30.0)).abs() < 0.001);
+
+        // Unfocused respects an explicit lower foreground cap (e.g. --fps 20)
+        let bg_low_cap = compute_target_frame_interval(false, false, false, 20);
+        assert!((bg_low_cap.as_secs_f64() - (1.0 / 20.0)).abs() < 0.001);
 
         // Occluded / hidden on another workspace sleeps 500ms (0 FPS GPU)
         let occ = compute_target_frame_interval(false, true, false, 30);
         assert_eq!(occ, OCCLUDED_TICK_INTERVAL);
+
+        // WindowedApp stays at 30 FPS when unfocused even if recent input occurred
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.max_fps = 60;
+        let mut app = WindowedApp::new(cfg);
+        app.note_user_input();
+        assert!((app.target_frame_interval().as_secs_f64() - (1.0 / 60.0)).abs() < 0.001);
+        app.window_focused = false;
+        assert!((app.target_frame_interval().as_secs_f64() - (1.0 / 30.0)).abs() < 0.001);
     }
 
     #[test]
@@ -3035,5 +3615,144 @@ mod tests {
             saw_desk_coffee,
             "worker should return to their desk with a fresh coffee mug"
         );
+    }
+
+    #[test]
+    fn wall_kanban_click_hotkeys_mutual_exclusion_and_hud_flow() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+
+        // 1. Clicking the 3D Wall Kanban Board raycasts cleanly and walks manager to stand_pos.
+        let kb_center = core.layout.kanban_board.center;
+        let sp = core
+            .camera
+            .world_to_screen(kb_center, 1280.0, 720.0)
+            .expect("wall kanban board visible from isometric camera");
+        core.handle_world_click(sp.x, sp.y, 1280.0, 720.0);
+        assert!(core.selected_kanban_board);
+        assert!(core.selected_agent_id.is_none());
+        assert!(core.selected_host.is_none());
+        let walk_goal = core
+            .player
+            .walk_target
+            .expect("clicking wall kanban board should walk manager to stand_pos");
+        let stand_xz = Vec2::new(
+            core.layout.kanban_board.stand_pos.x,
+            core.layout.kanban_board.stand_pos.z,
+        );
+        assert!(walk_goal.distance(stand_xz) < 0.25);
+
+        // 2. [E] opens full-screen Kanban board when board is selected.
+        core.handle_shortcut_key(KeyCode::KeyE);
+        assert!(core.kanban_open);
+        assert!(!core.inspect_open);
+
+        // 3. Create a card via HudAction, claim it, submit review, and human-approve -> DONE.
+        let mut req = NewCardRequest::new("Build metrics wall", "Show live stats", "/tmp");
+        req.use_worktree = Some(false);
+        req.harness = Some("mock".to_string());
+        core.handle_hud_actions(vec![HudAction::KanbanCreateCard(req)]);
+        let vis = core.kanban_board_visual();
+        assert_eq!(vis.todo, 1);
+        assert_eq!(vis.done, 0);
+
+        let card_id = core
+            .kanban_snapshot
+            .as_ref()
+            .unwrap()
+            .cards
+            .first()
+            .unwrap()
+            .id
+            .clone();
+
+        // Render full-screen Kanban workspace with create modal closed & open.
+        let (mut d1, _) = core.run_egui_frame(1280, 720, 1.0);
+        d1.clear();
+        core.kanban_ui.create_modal_open = true;
+        let (mut d2, _) = core.run_egui_frame(1280, 720, 1.0);
+        d2.clear();
+
+        // Esc 1 closes create modal while keeping Kanban board open.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.kanban_ui.create_modal_open);
+        assert!(core.kanban_open);
+
+        // Claim -> Review -> Approve via service/actions.
+        let svc = core.kanban_service.clone().unwrap();
+        let agent = ActorKind::agent("worker-1");
+        let _ = svc.claim_card(&card_id, "worker-1", &agent).unwrap();
+        let _ = svc
+            .submit_review(&card_id, &agent, "Ready for review", Some("diff-1"))
+            .unwrap();
+        core.refresh_kanban_now();
+        assert_eq!(core.kanban_board_visual().in_review, 1);
+        let (mut d3, _) = core.run_egui_frame(1280, 720, 1.0);
+        d3.clear();
+
+        core.handle_hud_actions(vec![HudAction::KanbanApproveCard {
+            card_id: card_id.clone(),
+            note: Some("Verified!".to_string()),
+        }]);
+        assert_eq!(core.kanban_board_visual().done, 1);
+        assert_eq!(core.kanban_board_visual().in_review, 0);
+
+        // 4. Mutual exclusivity: opening terminal inspect closes kanban_open.
+        let first_agent = core.sessions[0].id.clone();
+        core.handle_hud_actions(vec![HudAction::KanbanAttachTerminal(first_agent.clone())]);
+        assert!(!core.kanban_open);
+        assert!(core.inspect_open);
+        assert_eq!(core.selected_agent_id.as_deref(), Some(first_agent.as_str()));
+
+        // Opening Kanban board closes terminal inspect cleanly.
+        core.open_kanban_board(false);
+        assert!(core.kanban_open);
+        assert!(!core.inspect_open);
+
+        // Esc closes Kanban board back to 3D office; second Esc unselects board.
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.kanban_open);
+        assert!(core.selected_kanban_board);
+        let (mut d4, _) = core.run_egui_frame(1280, 720, 1.0);
+        d4.clear();
+
+        core.handle_shortcut_key(KeyCode::Escape);
+        assert!(!core.selected_kanban_board);
+
+        // [B] selects & walks to board, second [B] opens overlay.
+        core.handle_shortcut_key(KeyCode::KeyB);
+        assert!(core.selected_kanban_board);
+        assert!(!core.kanban_open);
+        core.handle_shortcut_key(KeyCode::KeyB);
+        assert!(core.kanban_open);
+
+        // 5. UI dispatch & reject_and_resume spawn active heartbeat/exit monitors on MidMngmntCore.
+        let svc = core.kanban_service.clone().unwrap();
+        let direct_disp = Arc::new(FactoryDispatcher::new(
+            Arc::clone(&svc),
+            Arc::new(mid_kanban::DirectProcessLauncher::new()),
+        ));
+        core.kanban_dispatcher = Some(direct_disp);
+
+        let mut disp_req = NewCardRequest::new("Monitor test card", "Verify heartbeat monitor", "/tmp");
+        disp_req.use_worktree = Some(false);
+        disp_req.harness = Some("mock".to_string());
+        core.handle_hud_actions(vec![HudAction::KanbanCreateCard(disp_req)]);
+        let cid2 = core
+            .kanban_snapshot
+            .as_ref()
+            .unwrap()
+            .cards
+            .iter()
+            .find(|c| c.title == "Monitor test card")
+            .unwrap()
+            .id
+            .clone();
+
+        core.handle_hud_actions(vec![HudAction::KanbanDispatchCard(cid2.clone())]);
+        assert!(
+            core.kanban_monitors.contains_key(&cid2),
+            "dispatching a card from UI must spawn and track a MonitorHandle"
+        );
+        core.kanban_monitors.clear();
     }
 }

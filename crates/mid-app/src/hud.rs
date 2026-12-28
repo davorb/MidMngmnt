@@ -1,4 +1,5 @@
 use crate::camera::{CameraMode, OfficeCamera};
+use crate::kanban_view::{KanbanUiState, draw_fullscreen_kanban_workspace};
 use crate::terminal_view::{
     FullscreenTerminalUiState, TerminalRenderSnapshot, draw_fullscreen_terminal_workspace,
 };
@@ -10,6 +11,7 @@ use mid_core::{
     AdapterStatus, AgentCounts, AgentSession, AgentState, HostInfo, OfficeLayout, PlayerState,
     WorkerBreakPhase, WorkerBreakSim,
 };
+use mid_kanban::{BoardSnapshot, CardEvent, NewCardRequest};
 use mid_voice::VoiceState;
 use std::collections::HashMap;
 
@@ -48,6 +50,28 @@ pub enum HudAction {
         command: String,
         host: Option<String>,
     },
+    SelectKanbanBoard,
+    OpenKanbanBoard {
+        open_create_modal: bool,
+    },
+    CloseKanbanBoard,
+    KanbanSelectCard(String),
+    KanbanCreateCard(NewCardRequest),
+    KanbanDispatchNext,
+    KanbanDispatchCard(String),
+    KanbanClaimCard(String),
+    KanbanApproveCard {
+        card_id: String,
+        note: Option<String>,
+    },
+    KanbanRejectAndResume {
+        card_id: String,
+        note: String,
+    },
+    KanbanClearAttention(String),
+    KanbanCleanupWorktree(String),
+    KanbanSweep,
+    KanbanAttachTerminal(String),
 }
 
 /// Active speech bubble shown above a cubicle after a nudge or voice reply.
@@ -71,7 +95,12 @@ pub struct HudState<'a> {
     pub selected_agent_id: Option<&'a str>,
     pub selected_host: Option<&'a str>,
     pub selected_cubicle_slot: Option<usize>,
+    pub selected_kanban_board: bool,
     pub inspect_open: bool,
+    pub kanban_open: bool,
+    pub kanban_snapshot: Option<&'a BoardSnapshot>,
+    pub kanban_selected_events: &'a [CardEvent],
+    pub kanban_ui: &'a mut KanbanUiState,
     pub terminal_snapshot: Option<&'a TerminalRenderSnapshot>,
     pub terminal_focused: bool,
     pub term_ui: &'a mut FullscreenTerminalUiState,
@@ -143,6 +172,22 @@ pub fn configure_retro_style(ctx: &Context) {
 pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
     let mut actions = Vec::new();
 
+    // When full-screen Kanban overlay is open, render the corporate-slate board workspace
+    // cleanly without any 3D office HUD clutter bleeding through.
+    if state.kanban_open {
+        draw_fullscreen_kanban_workspace(
+            ctx,
+            state.viewport_w,
+            state.viewport_h,
+            state.kanban_snapshot,
+            state.kanban_selected_events,
+            state.sessions,
+            state.kanban_ui,
+            &mut actions,
+        );
+        return actions;
+    }
+
     // When Inspect is open, switch cleanly into the full-screen herdr-inspired terminal workspace
     // with zero 3D world HUD clutter bleeding through.
     if state.inspect_open {
@@ -158,6 +203,9 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
 
     // 1. Floating World-Space Host Pod Banners (clickable to select a host/machine).
     draw_host_pod_banners(ctx, state, &mut actions);
+
+    // 1b. Clickable World-Space Wall Kanban Board Nameplate.
+    draw_kanban_world_label(ctx, state, &mut actions);
 
     // 2. Diegetic World-Space Cubicle Agent Labels + Speech Bubbles.
     draw_world_labels(ctx, state, &mut actions);
@@ -343,6 +391,131 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<
     }
 }
 
+fn draw_kanban_world_label(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudAction>) {
+    let kb = state.layout.kanban_board;
+    let Some(screen_pos) =
+        state
+            .camera
+            .world_to_screen(kb.label_anchor, state.viewport_w, state.viewport_h)
+    else {
+        return;
+    };
+    if screen_pos.x < 40.0
+        || screen_pos.x > state.viewport_w - 40.0
+        || screen_pos.y < 24.0
+        || screen_pos.y > state.viewport_h - 60.0
+    {
+        return;
+    }
+
+    let summary = state.kanban_snapshot.map(|s| &s.summary);
+    let todo = summary.map(|s| s.todo).unwrap_or(0);
+    let prog = summary.map(|s| s.in_progress).unwrap_or(0);
+    let rev = summary.map(|s| s.in_review).unwrap_or(0);
+    let done = summary.map(|s| s.done).unwrap_or(0);
+    let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
+
+    let border_col = if attn > 0 {
+        COL_BLOCKED
+    } else if state.selected_kanban_board {
+        COL_PHOSPHOR
+    } else {
+        Color32::from_rgb(96, 165, 250)
+    };
+    let stroke_w = if state.selected_kanban_board || attn > 0 {
+        2.0
+    } else {
+        1.4
+    };
+
+    let hud_exclusions = build_hud_exclusion_rects(
+        state.viewport_w,
+        state.viewport_h,
+        state.selected_agent_id.is_some()
+            || state.selected_host.is_some()
+            || state.selected_kanban_board,
+        state.memo_toast.is_some(),
+    );
+    let (label_pos, _) = place_world_rect(
+        Pos2::new(screen_pos.x, screen_pos.y - 4.0),
+        Vec2::new(194.0, 44.0),
+        state.viewport_w,
+        state.viewport_h,
+        &hud_exclusions,
+        &[],
+        &[],
+        &LABEL_CANDIDATE_OFFSETS,
+    );
+
+    egui::Area::new(egui::Id::unique("kanban_wall_world_label"))
+        .fade_in(false)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(label_pos)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            let resp = Frame::new()
+                .fill(if state.selected_kanban_board {
+                    Color32::from_rgba_premultiplied(20, 34, 42, 244)
+                } else {
+                    Color32::from_rgba_premultiplied(13, 21, 28, 228)
+                })
+                .stroke(Stroke::new(stroke_w, border_col))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("WALL KANBAN BOARD [B]")
+                                .font(FontId::monospace(10.5))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("T:{todo}"))
+                                    .font(FontId::monospace(9.5))
+                                    .color(Color32::from_rgb(96, 165, 250)),
+                            );
+                            ui.label(
+                                RichText::new(format!("P:{prog}"))
+                                    .font(FontId::monospace(9.5))
+                                    .color(COL_WORKING),
+                            );
+                            ui.label(
+                                RichText::new(format!("R:{rev}"))
+                                    .font(FontId::monospace(9.5))
+                                    .color(COL_SWARM),
+                            );
+                            ui.label(
+                                RichText::new(format!("D:{done}"))
+                                    .font(FontId::monospace(9.5))
+                                    .color(COL_IDLE),
+                            );
+                            if attn > 0 {
+                                ui.label(
+                                    RichText::new(format!("!{attn}"))
+                                        .font(FontId::monospace(9.5))
+                                        .strong()
+                                        .color(COL_BLOCKED),
+                                );
+                            }
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+            if resp.double_clicked() {
+                actions.push(HudAction::OpenKanbanBoard {
+                    open_create_modal: false,
+                });
+            } else if resp.clicked() {
+                actions.push(HudAction::SelectKanbanBoard);
+            }
+        });
+}
+
 fn draw_top_left_header(
     ctx: &Context,
     state: &HudState<'_>,
@@ -507,7 +680,9 @@ fn draw_world_labels(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudA
     let mut hud_exclusions = build_hud_exclusion_rects(
         state.viewport_w,
         state.viewport_h,
-        state.selected_agent_id.is_some() || state.selected_host.is_some(),
+        state.selected_agent_id.is_some()
+            || state.selected_host.is_some()
+            || state.selected_kanban_board,
         state.memo_toast.is_some(),
     );
     if state.inspect_open {
@@ -885,6 +1060,116 @@ fn draw_top_right_action_menu(
     state: &HudState<'_>,
     actions: &mut Vec<HudAction>,
 ) {
+    if state.selected_kanban_board {
+        let summary = state.kanban_snapshot.map(|s| &s.summary);
+        let max_wip = state.kanban_snapshot.map(|s| s.max_wip).unwrap_or(2);
+        let todo = summary.map(|s| s.todo).unwrap_or(0);
+        let prog = summary.map(|s| s.in_progress).unwrap_or(0);
+        let rev = summary.map(|s| s.in_review).unwrap_or(0);
+        let done = summary.map(|s| s.done).unwrap_or(0);
+        let attn = summary.map(|s| s.needs_attention).unwrap_or(0);
+        let border_col = if attn > 0 { COL_BLOCKED } else { COL_PHOSPHOR };
+
+        egui::Area::new(egui::Id::unique("context_action_menu"))
+            .fade_in(false)
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(BG_PANEL_DEEP)
+                    .stroke(Stroke::new(1.5, border_col))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(256.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("[×]")
+                                                    .font(FontId::monospace(10.5))
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .on_hover_text("Unselect [ESC]")
+                                        .clicked()
+                                    {
+                                        actions.push(HudAction::ClearSelection);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("> WALL KANBAN BOARD")
+                                                    .font(FontId::monospace(11.0))
+                                                    .strong()
+                                                    .color(border_col),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "WIP {prog}/{max_wip} | T:{todo} P:{prog} R:{rev} D:{done}"
+                            ))
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_MUTED),
+                        );
+                        if attn > 0 {
+                            ui.label(
+                                RichText::new(format!("! HUMAN ATTENTION: {attn} CARD(S)"))
+                                    .font(FontId::monospace(9.5))
+                                    .strong()
+                                    .color(COL_BLOCKED),
+                            );
+                        }
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        if menu_row(ui, "[E] INSPECT BOARD", COL_PHOSPHOR) {
+                            actions.push(HudAction::OpenKanbanBoard {
+                                open_create_modal: false,
+                            });
+                        }
+                        if menu_row(ui, "[+ NEW CARD]", Color32::from_rgb(96, 165, 250)) {
+                            actions.push(HudAction::OpenKanbanBoard {
+                                open_create_modal: true,
+                            });
+                        }
+                        if menu_row(ui, "[DISPATCH NEXT]", COL_IDLE) {
+                            actions.push(HudAction::KanbanDispatchNext);
+                        }
+                        if menu_row(ui, "[SWEEP]", COL_WORKING) {
+                            actions.push(HudAction::KanbanSweep);
+                        }
+
+                        ui.add_space(4.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("[ESC] UNSELECT")
+                                        .font(FontId::monospace(9.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            actions.push(HudAction::ClearSelection);
+                        }
+                    });
+            });
+        return;
+    }
+
     if let Some(sel_id) = state.selected_agent_id
         && let Some(agent) = state.sessions.iter().find(|a| a.id == sel_id)
     {
@@ -1361,6 +1646,30 @@ fn draw_bottom_right_minimap(
                         if small_btn_accent(ui, "[G] SWARM", state.swarm_enabled, COL_SWARM) {
                             actions.push(HudAction::ToggleSwarm);
                         }
+                        let kb_attn = state
+                            .kanban_snapshot
+                            .map(|s| s.summary.needs_attention)
+                            .unwrap_or(0);
+                        let kb_lbl = if kb_attn > 0 {
+                            format!("[B] BOARD !{kb_attn}")
+                        } else {
+                            "[B] BOARD".to_string()
+                        };
+                        let kb_accent = if kb_attn > 0 { COL_BLOCKED } else { COL_PHOSPHOR };
+                        if small_btn_accent(
+                            ui,
+                            &kb_lbl,
+                            state.selected_kanban_board || kb_attn > 0,
+                            kb_accent,
+                        ) {
+                            if state.selected_kanban_board {
+                                actions.push(HudAction::OpenKanbanBoard {
+                                    open_create_modal: false,
+                                });
+                            } else {
+                                actions.push(HudAction::SelectKanbanBoard);
+                            }
+                        }
                         if small_btn(ui, "[N] +AGENT", *state.spawn_open) {
                             if *state.spawn_open {
                                 *state.spawn_open = false;
@@ -1494,6 +1803,32 @@ fn draw_bottom_right_minimap(
                             ));
                         }
 
+                        // Wall Kanban Board icon on the North Back Wall (northwest alcove).
+                        let kb = state.layout.kanban_board;
+                        let kb_left = project_iso(kb.center.x - kb.width * 0.5, state.layout.min_z + 0.15);
+                        let kb_right = project_iso(kb.center.x + kb.width * 0.5, state.layout.min_z + 0.15);
+                        let kb_mid = project_iso(kb.center.x, state.layout.min_z + 0.35);
+                        let kb_attn = state
+                            .kanban_snapshot
+                            .map(|s| s.summary.needs_attention)
+                            .unwrap_or(0);
+                        let kb_col = if kb_attn > 0 {
+                            COL_BLOCKED
+                        } else if state.selected_kanban_board {
+                            COL_PHOSPHOR
+                        } else {
+                            Color32::from_rgb(96, 165, 250)
+                        };
+                        painter.line_segment(
+                            [kb_left, kb_right],
+                            Stroke::new(if state.selected_kanban_board { 4.2 } else { 3.0 }, kb_col),
+                        );
+                        painter.circle_filled(kb_mid, 3.0, kb_col);
+                        if state.selected_kanban_board {
+                            let r = 5.4 + (state.time_secs * 5.0).sin() * 0.9;
+                            painter.circle_stroke(kb_mid, r, Stroke::new(1.3, kb_col));
+                        }
+
                         // Cubicle slots
                         for slot in &state.layout.cubicles {
                             let c = slot.center;
@@ -1593,37 +1928,47 @@ fn draw_bottom_right_minimap(
                             TEXT_MUTED,
                         );
 
-                        // Clicking near an agent dot selects them; otherwise clicking inside a HostPod selects that host!
+                        // Clicking near the Wall Kanban icon or an agent dot selects them;
+                        // otherwise clicking inside a HostPod selects that host!
                         if resp.clicked()
                             && let Some(pos) = resp.interact_pointer_pos()
                         {
-                            let mut best: Option<(&str, f32)> = None;
-                            for agent in state.sessions {
-                                let wpos = state.worker_sim.worker_world_pos(agent, state.layout);
-                                let ap = project_iso(wpos.x, wpos.z);
-                                let d = ap.distance(pos);
-                                if d < 16.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
-                                    best = Some((agent.id.as_str(), d));
-                                }
-                            }
-                            if let Some((id, _)) = best {
-                                actions.push(HudAction::SelectAgent(id.to_string()));
+                            let kb_pos = project_iso(
+                                state.layout.kanban_board.center.x,
+                                state.layout.min_z + 0.35,
+                            );
+                            if kb_pos.distance(pos) < 14.0 {
+                                actions.push(HudAction::SelectKanbanBoard);
                             } else {
-                                // Invert isometric minimap projection back to world `(wx, wz)`.
-                                let u_raw = (pos.x - map_center.x) / scale + mid_u;
-                                let v_raw = ((pos.y - map_center.y) / scale + mid_v) / 0.55;
-                                let wx = 0.5 * (u_raw + v_raw);
-                                let wz = 0.5 * (v_raw - u_raw);
-                                if let Some(pod) = state.layout.host_pods.iter().find(|p| {
-                                    wx >= p.bounds.min_x
-                                        && wx <= p.bounds.max_x
-                                        && wz >= p.bounds.min_z
-                                        && wz <= p.bounds.max_z
-                                }) {
-                                    actions.push(HudAction::SelectHost {
-                                        host_name: pod.host_name.clone(),
-                                        cubicle_slot: None,
-                                    });
+                                let mut best: Option<(&str, f32)> = None;
+                                for agent in state.sessions {
+                                    let wpos =
+                                        state.worker_sim.worker_world_pos(agent, state.layout);
+                                    let ap = project_iso(wpos.x, wpos.z);
+                                    let d = ap.distance(pos);
+                                    if d < 16.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                                        best = Some((agent.id.as_str(), d));
+                                    }
+                                }
+                                if let Some((id, _)) = best {
+                                    actions.push(HudAction::SelectAgent(id.to_string()));
+                                } else {
+                                    // Invert isometric minimap projection back to world `(wx, wz)`.
+                                    let u_raw = (pos.x - map_center.x) / scale + mid_u;
+                                    let v_raw = ((pos.y - map_center.y) / scale + mid_v) / 0.55;
+                                    let wx = 0.5 * (u_raw + v_raw);
+                                    let wz = 0.5 * (v_raw - u_raw);
+                                    if let Some(pod) = state.layout.host_pods.iter().find(|p| {
+                                        wx >= p.bounds.min_x
+                                            && wx <= p.bounds.max_x
+                                            && wz >= p.bounds.min_z
+                                            && wz <= p.bounds.max_z
+                                    }) {
+                                        actions.push(HudAction::SelectHost {
+                                            host_name: pod.host_name.clone(),
+                                            cubicle_slot: None,
+                                        });
+                                    }
                                 }
                             }
                         }

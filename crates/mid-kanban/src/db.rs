@@ -1,0 +1,1229 @@
+use crate::config::FactoryConfig;
+use crate::model::{
+    ActorKind, Card, CardEvent, CardStatus, KanbanError, KanbanSummary, NewCardRequest,
+    PragmaStatus, ResourceProfile, SweepOutcome, UpdateCardRequest,
+};
+use crate::resources::{GateDecision, ResourceSnapshot, evaluate_resource_gate};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+pub fn now_epoch_secs() -> i64 {
+    Utc::now().timestamp()
+}
+
+/// Per-host SQLite store for Kanban cards and append-only `card_events`.
+pub struct KanbanStore {
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl KanbanStore {
+    /// Open (or create) the per-host SQLite database with WAL, busy_timeout=5000, foreign_keys=ON,
+    /// and apply schema migrations idempotently.
+    pub fn open(db_path: impl Into<PathBuf>) -> Result<Self, KanbanError> {
+        let db_path = db_path.into();
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut conn = Connection::open(&db_path)?;
+        // Set busy_timeout FIRST so concurrent opens/migrations wait cleanly instead of failing.
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+
+        run_migrations(&mut conn)?;
+
+        Ok(Self {
+            db_path,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Inspect live SQLite pragma values on this connection.
+    pub fn pragmas(&self) -> Result<PragmaStatus, KanbanError> {
+        let conn = self.lock_conn()?;
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        let busy_timeout_ms: i64 = conn.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?;
+        let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+        Ok(PragmaStatus {
+            journal_mode,
+            busy_timeout_ms,
+            foreign_keys: foreign_keys != 0,
+        })
+    }
+
+    pub fn create_card(
+        &self,
+        host_id: &str,
+        req: NewCardRequest,
+        default_harness: &str,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let title = req.title.trim().to_string();
+        if title.is_empty() {
+            return Err(KanbanError::Validation("card title cannot be empty".into()));
+        }
+        let repo_path = req.repo_path.trim().to_string();
+        if repo_path.is_empty() {
+            return Err(KanbanError::Validation(
+                "card repo_path cannot be empty".into(),
+            ));
+        }
+        let base_branch = if req.base_branch.trim().is_empty() {
+            "main".to_string()
+        } else {
+            req.base_branch.trim().to_string()
+        };
+        let harness = req
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_harness)
+            .to_string();
+        let use_worktree = req.use_worktree.unwrap_or(true);
+        let max_retries = req.max_retries.unwrap_or(2);
+        let weight = req.resource_profile.weight.max(1);
+        let est_ram_gb = sanitize_opt_nonneg(req.resource_profile.est_ram_gb, "est_ram_gb")?;
+        let est_vram_gb = sanitize_opt_nonneg(req.resource_profile.est_vram_gb, "est_vram_gb")?;
+
+        let card_id = generate_card_id();
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO cards (
+                id, host_id, title, spec, repo_path, base_branch, status, harness,
+                use_worktree, worktree_path, branch_name, weight, est_ram_gb, est_vram_gb,
+                herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
+                heartbeat_at, retry_count, max_retries, needs_human_attention,
+                created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, 'TODO', ?7,
+                ?8, NULL, NULL, ?9, ?10, ?11,
+                NULL, NULL, NULL, NULL,
+                NULL, 0, ?12, 0,
+                ?13, ?13
+            )",
+            params![
+                card_id,
+                host_id,
+                title,
+                req.spec,
+                repo_path,
+                base_branch,
+                harness,
+                bool_to_int(use_worktree),
+                weight as i64,
+                est_ram_gb,
+                est_vram_gb,
+                max_retries as i64,
+                now,
+            ],
+        )?;
+
+        insert_event(
+            &tx,
+            &card_id,
+            actor,
+            "card_created",
+            &json!({
+                "title": title,
+                "repo_path": repo_path,
+                "base_branch": base_branch,
+                "harness": harness,
+                "use_worktree": use_worktree,
+                "weight": weight,
+                "est_ram_gb": est_ram_gb,
+                "est_vram_gb": est_vram_gb,
+                "max_retries": max_retries,
+            }),
+            now,
+        )?;
+
+        let card = get_card_in_tx(&tx, &card_id)?;
+        tx.commit()?;
+        Ok(card)
+    }
+
+    pub fn update_card(
+        &self,
+        card_id: &str,
+        req: UpdateCardRequest,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut card = get_card_in_tx(&tx, card_id)?;
+
+        if let Some(title) = req.title {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(KanbanError::Validation("card title cannot be empty".into()));
+            }
+            card.title = trimmed.to_string();
+        }
+        if let Some(spec) = req.spec {
+            card.spec = spec;
+        }
+        if let Some(repo_path) = req.repo_path {
+            let trimmed = repo_path.trim();
+            if trimmed.is_empty() {
+                return Err(KanbanError::Validation(
+                    "card repo_path cannot be empty".into(),
+                ));
+            }
+            card.repo_path = trimmed.to_string();
+        }
+        if let Some(base_branch) = req.base_branch {
+            let trimmed = base_branch.trim();
+            if !trimmed.is_empty() {
+                card.base_branch = trimmed.to_string();
+            }
+        }
+        if let Some(harness) = req.harness {
+            let trimmed = harness.trim();
+            if !trimmed.is_empty() {
+                card.harness = trimmed.to_string();
+            }
+        }
+        if let Some(use_worktree) = req.use_worktree {
+            card.use_worktree = use_worktree;
+        }
+        if let Some(profile) = req.resource_profile {
+            card.resource_profile = ResourceProfile {
+                weight: profile.weight.max(1),
+                est_ram_gb: sanitize_opt_nonneg(profile.est_ram_gb, "est_ram_gb")?,
+                est_vram_gb: sanitize_opt_nonneg(profile.est_vram_gb, "est_vram_gb")?,
+            };
+        }
+        if let Some(max_retries) = req.max_retries {
+            card.max_retries = max_retries;
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                title = ?1, spec = ?2, repo_path = ?3, base_branch = ?4,
+                harness = ?5, use_worktree = ?6, weight = ?7, est_ram_gb = ?8,
+                est_vram_gb = ?9, max_retries = ?10, updated_at = ?11
+             WHERE id = ?12",
+            params![
+                card.title,
+                card.spec,
+                card.repo_path,
+                card.base_branch,
+                card.harness,
+                bool_to_int(card.use_worktree),
+                card.resource_profile.weight as i64,
+                card.resource_profile.est_ram_gb,
+                card.resource_profile.est_vram_gb,
+                card.max_retries as i64,
+                now,
+                card_id,
+            ],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "card_updated",
+            &json!({ "title": card.title, "harness": card.harness }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn get_card(&self, card_id: &str) -> Result<Card, KanbanError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&format!("{SELECT_CARD_COLS} FROM cards WHERE id = ?1"))?;
+        stmt.query_row(params![card_id], row_to_card)
+            .optional()?
+            .ok_or_else(|| KanbanError::NotFound(card_id.to_string()))
+    }
+
+    pub fn list_cards(&self, status: Option<CardStatus>) -> Result<Vec<Card>, KanbanError> {
+        let conn = self.lock_conn()?;
+        if let Some(st) = status {
+            let mut stmt = conn.prepare(&format!(
+                "{SELECT_CARD_COLS} FROM cards WHERE status = ?1 ORDER BY created_at ASC, id ASC"
+            ))?;
+            let rows = stmt.query_map(params![st.as_str()], row_to_card)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        } else {
+            let mut stmt = conn.prepare(&format!(
+                "{SELECT_CARD_COLS} FROM cards ORDER BY created_at ASC, id ASC"
+            ))?;
+            let rows = stmt.query_map([], row_to_card)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        }
+    }
+
+    /// Chronological (oldest-first) append-only audit trail for a single card.
+    pub fn list_card_events(&self, card_id: &str) -> Result<Vec<CardEvent>, KanbanError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, card_id, actor, event_type, payload_json, created_at
+             FROM card_events
+             WHERE card_id = ?1
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![card_id], row_to_event)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Most recent events across the board (newest-first, bounded by `limit`).
+    pub fn list_recent_events(&self, limit: usize) -> Result<Vec<CardEvent>, KanbanError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, card_id, actor, event_type, payload_json, created_at
+             FROM card_events
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], row_to_event)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn append_event(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        event_type: &str,
+        payload: &Value,
+        now: i64,
+    ) -> Result<CardEvent, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Ensure card exists so foreign key / NotFound error is clear.
+        let _ = get_card_in_tx(&tx, card_id)?;
+        let event = insert_event(&tx, card_id, actor, event_type, payload, now)?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// Atomically claim a specific `card_id` (or the next eligible `TODO` card when `None`)
+    /// inside a `BEGIN IMMEDIATE` transaction, enforcing both `max_wip` and the hybrid resource gate.
+    pub fn claim_card(
+        &self,
+        card_id: Option<&str>,
+        owner: &str,
+        actor: &ActorKind,
+        snap: &ResourceSnapshot,
+        cfg: &FactoryConfig,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(KanbanError::Validation(
+                "lease owner cannot be empty".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let active_in_progress: usize = tx.query_row(
+            "SELECT COUNT(*) FROM cards WHERE status = 'IN_PROGRESS'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+
+        if active_in_progress >= cfg.max_wip {
+            return Err(KanbanError::WipLimitReached {
+                active: active_in_progress,
+                max_wip: cfg.max_wip,
+            });
+        }
+
+        let chosen = if let Some(target_id) = card_id {
+            let card = get_card_in_tx(&tx, target_id)?;
+            if card.status != CardStatus::Todo {
+                return Err(KanbanError::InvalidTransition {
+                    card_id: card.id,
+                    from: card.status,
+                    to: CardStatus::InProgress,
+                    reason: "only TODO cards can be claimed".into(),
+                });
+            }
+            if card.needs_human_attention {
+                return Err(KanbanError::InvalidTransition {
+                    card_id: card.id,
+                    from: card.status,
+                    to: CardStatus::InProgress,
+                    reason: "card requires human attention before re-claiming".into(),
+                });
+            }
+            match evaluate_resource_gate(active_in_progress, &card.resource_profile, snap, cfg) {
+                GateDecision::Allow => card,
+                GateDecision::Deny(reason) => return Err(KanbanError::ResourceGateDenied(reason)),
+            }
+        } else {
+            let candidates = {
+                let mut stmt = tx.prepare(&format!(
+                    "{SELECT_CARD_COLS} FROM cards
+                     WHERE status = 'TODO' AND needs_human_attention = 0
+                     ORDER BY created_at ASC, id ASC"
+                ))?;
+                let rows = stmt.query_map([], row_to_card)?;
+                let mut vec = Vec::new();
+                for r in rows {
+                    vec.push(r?);
+                }
+                vec
+            };
+
+            if candidates.is_empty() {
+                return Err(KanbanError::NothingToClaim);
+            }
+
+            let mut first_denial: Option<String> = None;
+            let mut matched: Option<Card> = None;
+            for cand in candidates {
+                match evaluate_resource_gate(active_in_progress, &cand.resource_profile, snap, cfg)
+                {
+                    GateDecision::Allow => {
+                        matched = Some(cand);
+                        break;
+                    }
+                    GateDecision::Deny(reason) => {
+                        if first_denial.is_none() {
+                            first_denial = Some(reason);
+                        }
+                    }
+                }
+            }
+            match matched {
+                Some(c) => c,
+                None => {
+                    return Err(KanbanError::ResourceGateDenied(
+                        first_denial.unwrap_or_else(|| "resource gate denied all TODO cards".into()),
+                    ));
+                }
+            }
+        };
+
+        let lease_expires_at = now.saturating_add(cfg.lease_secs as i64);
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_PROGRESS',
+                lease_owner = ?1,
+                lease_expires_at = ?2,
+                heartbeat_at = ?3,
+                updated_at = ?3
+             WHERE id = ?4 AND status = 'TODO'",
+            params![owner, lease_expires_at, now, chosen.id],
+        )?;
+
+        insert_event(
+            &tx,
+            &chosen.id,
+            actor,
+            "card_claimed",
+            &json!({
+                "owner": owner,
+                "lease_expires_at": lease_expires_at,
+                "cpu_pct": snap.cpu_pct,
+                "free_ram_gb": snap.free_ram_gb,
+                "free_vram_gb": snap.free_vram_gb,
+            }),
+            now,
+        )?;
+
+        let claimed = get_card_in_tx(&tx, &chosen.id)?;
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    /// Extend the active lease on an `IN_PROGRESS` card for `owner`.
+    pub fn heartbeat(
+        &self,
+        card_id: &str,
+        owner: &str,
+        lease_secs: u64,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "heartbeat only applies to IN_PROGRESS cards".into(),
+            });
+        }
+        if card.lease_owner.as_deref() != Some(owner) {
+            return Err(KanbanError::LeaseConflict {
+                card_id: card.id,
+                owner: owner.to_string(),
+                expected: card.lease_owner,
+            });
+        }
+
+        let lease_expires_at = now.saturating_add(lease_secs as i64);
+        tx.execute(
+            "UPDATE cards SET
+                lease_expires_at = ?1,
+                heartbeat_at = ?2,
+                updated_at = ?2
+             WHERE id = ?3",
+            params![lease_expires_at, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            &ActorKind::agent(owner),
+            "heartbeat",
+            &json!({
+                "owner": owner,
+                "lease_expires_at": lease_expires_at,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Persist prepared git worktree path and branch name on the card.
+    pub fn set_worktree_info(
+        &self,
+        card_id: &str,
+        worktree_path: &str,
+        branch_name: &str,
+        reused: bool,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = get_card_in_tx(&tx, card_id)?;
+        tx.execute(
+            "UPDATE cards SET worktree_path = ?1, branch_name = ?2, updated_at = ?3 WHERE id = ?4",
+            params![worktree_path, branch_name, now, card_id],
+        )?;
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "worktree_prepared",
+            &json!({
+                "worktree_path": worktree_path,
+                "branch_name": branch_name,
+                "reused": reused,
+            }),
+            now,
+        )?;
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn clear_worktree_info(
+        &self,
+        card_id: &str,
+        removed_path: &str,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = get_card_in_tx(&tx, card_id)?;
+        tx.execute(
+            "UPDATE cards SET worktree_path = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, card_id],
+        )?;
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "worktree_cleaned",
+            &json!({ "worktree_path": removed_path }),
+            now,
+        )?;
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Update console (`herdr_session_id`) and/or harness resume (`harness_session_id`) links.
+    pub fn set_session_ids(
+        &self,
+        card_id: &str,
+        herdr_session_id: Option<Option<String>>,
+        harness_session_id: Option<Option<String>>,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut card = get_card_in_tx(&tx, card_id)?;
+
+        if let Some(h) = herdr_session_id {
+            card.herdr_session_id = h;
+        }
+        if let Some(hs) = harness_session_id {
+            card.harness_session_id = hs;
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                herdr_session_id = ?1,
+                harness_session_id = ?2,
+                updated_at = ?3
+             WHERE id = ?4",
+            params![card.herdr_session_id, card.harness_session_id, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "session_linked",
+            &json!({
+                "herdr_session_id": card.herdr_session_id,
+                "harness_session_id": card.harness_session_id,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Transition `IN_PROGRESS -> IN_REVIEW` with summary and optional diff/PR pointer.
+    pub fn submit_review(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        summary: &str,
+        diff_ref: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err(KanbanError::Validation(
+                "review summary cannot be empty".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InReview,
+                reason: "only IN_PROGRESS cards can be submitted for review".into(),
+            });
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_REVIEW',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "submitted_for_review",
+            &json!({
+                "summary": summary,
+                "diff_ref": diff_ref,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Record an execution failure on an `IN_PROGRESS` card, incrementing `retry_count`
+    /// and requeuing to `TODO` (or flagging `needs_human_attention = true` once retries are exhausted).
+    pub fn record_failure(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        reason: &str,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        let reason = reason.trim();
+        let reason = if reason.is_empty() {
+            "execution failed"
+        } else {
+            reason
+        };
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InProgress {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::Todo,
+                reason: "only IN_PROGRESS cards can record execution failures".into(),
+            });
+        }
+
+        let new_retry_count = card.retry_count.saturating_add(1);
+        let needs_attention = new_retry_count > card.max_retries;
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'TODO',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                retry_count = ?1,
+                needs_human_attention = ?2,
+                updated_at = ?3
+             WHERE id = ?4",
+            params![
+                new_retry_count as i64,
+                bool_to_int(needs_attention),
+                now,
+                card_id
+            ],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "execution_failed",
+            &json!({
+                "reason": reason,
+                "retry_count": new_retry_count,
+                "max_retries": card.max_retries,
+                "needs_human_attention": needs_attention,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// **Mandatory human-only** transition `IN_REVIEW -> DONE`.
+    /// Agents and system actors are strictly rejected in code.
+    pub fn approve(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "approve (IN_REVIEW -> DONE)".to_string(),
+            });
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InReview {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::Done,
+                reason: "only IN_REVIEW cards can be approved to DONE".into(),
+            });
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'DONE',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                needs_human_attention = 0,
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "approved",
+            &json!({ "note": note }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// **Mandatory human-only** transition `IN_REVIEW -> IN_PROGRESS`, appending a required
+    /// review note to `card_events` and optionally assigning a new lease owner.
+    pub fn reject(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        review_note: &str,
+        new_owner: Option<&str>,
+        lease_secs: u64,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "reject (IN_REVIEW -> IN_PROGRESS)".to_string(),
+            });
+        }
+
+        let note = review_note.trim();
+        if note.is_empty() {
+            return Err(KanbanError::Validation(
+                "review note is required when rejecting a card".into(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status != CardStatus::InReview {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: card.status,
+                to: CardStatus::InProgress,
+                reason: "only IN_REVIEW cards can be rejected".into(),
+            });
+        }
+
+        let owner_opt = new_owner.map(str::trim).filter(|s| !s.is_empty());
+        let lease_expires_at = owner_opt.map(|_| now.saturating_add(lease_secs as i64));
+        let heartbeat_at = owner_opt.map(|_| now);
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'IN_PROGRESS',
+                needs_human_attention = 0,
+                lease_owner = ?1,
+                lease_expires_at = ?2,
+                heartbeat_at = ?3,
+                updated_at = ?4
+             WHERE id = ?5",
+            params![owner_opt, lease_expires_at, heartbeat_at, now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "rejected",
+            &json!({
+                "note": note,
+                "owner": owner_opt,
+                "lease_expires_at": lease_expires_at,
+            }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Clear `needs_human_attention`, reset `retry_count` to 0, clear stale lease, and return
+    /// a non-`DONE` card to `TODO`. Requires a human actor.
+    pub fn clear_attention_and_requeue(
+        &self,
+        card_id: &str,
+        actor: &ActorKind,
+        note: Option<&str>,
+        now: i64,
+    ) -> Result<Card, KanbanError> {
+        if !actor.is_human() {
+            return Err(KanbanError::HumanApprovalRequired {
+                actor: actor.as_db_string(),
+                action: "clear_attention_and_requeue".to_string(),
+            });
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        if card.status == CardStatus::Done {
+            return Err(KanbanError::InvalidTransition {
+                card_id: card.id,
+                from: CardStatus::Done,
+                to: CardStatus::Todo,
+                reason: "DONE cards cannot be requeued".into(),
+            });
+        }
+
+        tx.execute(
+            "UPDATE cards SET
+                status = 'TODO',
+                needs_human_attention = 0,
+                retry_count = 0,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now, card_id],
+        )?;
+
+        insert_event(
+            &tx,
+            card_id,
+            actor,
+            "attention_cleared_requeued",
+            &json!({ "note": note }),
+            now,
+        )?;
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Sweep all `IN_PROGRESS` cards whose lease has expired (`lease_expires_at <= now`):
+    /// increments `retry_count`, logs `lease_expired`, requeues to `TODO` when
+    /// `retry_count <= max_retries`, otherwise sets `needs_human_attention = true` without looping.
+    pub fn sweep_expired_leases(&self, now: i64) -> Result<Vec<SweepOutcome>, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let expired: Vec<Card> = {
+            let mut stmt = tx.prepare(&format!(
+                "{SELECT_CARD_COLS} FROM cards
+                 WHERE status = 'IN_PROGRESS'
+                   AND lease_expires_at IS NOT NULL
+                   AND lease_expires_at <= ?1
+                 ORDER BY lease_expires_at ASC, id ASC"
+            ))?;
+            let rows = stmt.query_map(params![now], row_to_card)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let mut outcomes = Vec::with_capacity(expired.len());
+        let sweeper = ActorKind::system("lease-sweeper");
+
+        for card in expired {
+            let new_retry_count = card.retry_count.saturating_add(1);
+            let needs_attention = new_retry_count > card.max_retries;
+            let action = if needs_attention {
+                "needs_human_attention"
+            } else {
+                "requeued_todo"
+            };
+
+            tx.execute(
+                "UPDATE cards SET
+                    status = 'TODO',
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    retry_count = ?1,
+                    needs_human_attention = ?2,
+                    updated_at = ?3
+                 WHERE id = ?4",
+                params![
+                    new_retry_count as i64,
+                    bool_to_int(needs_attention),
+                    now,
+                    card.id
+                ],
+            )?;
+
+            insert_event(
+                &tx,
+                &card.id,
+                &sweeper,
+                "lease_expired",
+                &json!({
+                    "previous_owner": card.lease_owner,
+                    "expired_at": card.lease_expires_at,
+                    "retry_count": new_retry_count,
+                    "max_retries": card.max_retries,
+                    "needs_human_attention": needs_attention,
+                    "action": action,
+                }),
+                now,
+            )?;
+
+            outcomes.push(SweepOutcome {
+                card_id: card.id,
+                previous_owner: card.lease_owner,
+                previous_herdr_session_id: card.herdr_session_id,
+                retry_count: new_retry_count,
+                max_retries: card.max_retries,
+                needs_human_attention: needs_attention,
+            });
+        }
+
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
+    /// Compute aggregate column counts and active WIP weight.
+    pub fn summary(&self) -> Result<KanbanSummary, KanbanError> {
+        let cards = self.list_cards(None)?;
+        let mut s = KanbanSummary {
+            total: cards.len(),
+            ..KanbanSummary::default()
+        };
+        for c in cards {
+            match c.status {
+                CardStatus::Todo => s.todo += 1,
+                CardStatus::InProgress => {
+                    s.in_progress += 1;
+                    s.active_wip_weight = s.active_wip_weight.saturating_add(c.resource_profile.weight);
+                }
+                CardStatus::InReview => s.in_review += 1,
+                CardStatus::Done => s.done += 1,
+            }
+            if c.needs_human_attention {
+                s.needs_attention += 1;
+            }
+        }
+        Ok(s)
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KanbanError> {
+        self.conn
+            .lock()
+            .map_err(|_| KanbanError::Other("kanban store mutex poisoned".into()))
+    }
+}
+
+const SELECT_CARD_COLS: &str = "SELECT
+    id, host_id, title, spec, repo_path, base_branch, status, harness,
+    use_worktree, worktree_path, branch_name, weight, est_ram_gb, est_vram_gb,
+    herdr_session_id, harness_session_id, lease_owner, lease_expires_at,
+    heartbeat_at, retry_count, max_retries, needs_human_attention,
+    created_at, updated_at";
+
+fn get_card_in_tx(tx: &rusqlite::Transaction<'_>, card_id: &str) -> Result<Card, KanbanError> {
+    let mut stmt = tx.prepare(&format!("{SELECT_CARD_COLS} FROM cards WHERE id = ?1"))?;
+    stmt.query_row(params![card_id], row_to_card)
+        .optional()?
+        .ok_or_else(|| KanbanError::NotFound(card_id.to_string()))
+}
+
+fn insert_event(
+    tx: &rusqlite::Transaction<'_>,
+    card_id: &str,
+    actor: &ActorKind,
+    event_type: &str,
+    payload: &Value,
+    created_at: i64,
+) -> Result<CardEvent, KanbanError> {
+    let actor_str = actor.as_db_string();
+    let payload_json = serde_json::to_string(payload)
+        .map_err(|e| KanbanError::Other(format!("failed to serialize event payload: {e}")))?;
+    tx.execute(
+        "INSERT INTO card_events (card_id, actor, event_type, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![card_id, actor_str, event_type, payload_json, created_at],
+    )?;
+    let id = tx.last_insert_rowid();
+    Ok(CardEvent {
+        id,
+        card_id: card_id.to_string(),
+        actor: actor_str,
+        event_type: event_type.to_string(),
+        payload_json,
+        created_at,
+    })
+}
+
+fn row_to_card(row: &Row<'_>) -> rusqlite::Result<Card> {
+    let status_str: String = row.get(6)?;
+    let status = CardStatus::from_str(&status_str).unwrap_or(CardStatus::Todo);
+    Ok(Card {
+        id: row.get(0)?,
+        host_id: row.get(1)?,
+        title: row.get(2)?,
+        spec: row.get(3)?,
+        repo_path: row.get(4)?,
+        base_branch: row.get(5)?,
+        status,
+        harness: row.get(7)?,
+        use_worktree: row.get::<_, i64>(8)? != 0,
+        worktree_path: row.get(9)?,
+        branch_name: row.get(10)?,
+        resource_profile: ResourceProfile {
+            weight: row.get::<_, i64>(11)?.max(1) as u32,
+            est_ram_gb: row.get(12)?,
+            est_vram_gb: row.get(13)?,
+        },
+        herdr_session_id: row.get(14)?,
+        harness_session_id: row.get(15)?,
+        lease_owner: row.get(16)?,
+        lease_expires_at: row.get(17)?,
+        heartbeat_at: row.get(18)?,
+        retry_count: row.get::<_, i64>(19)?.max(0) as u32,
+        max_retries: row.get::<_, i64>(20)?.max(0) as u32,
+        needs_human_attention: row.get::<_, i64>(21)? != 0,
+        created_at: row.get(22)?,
+        updated_at: row.get(23)?,
+    })
+}
+
+fn row_to_event(row: &Row<'_>) -> rusqlite::Result<CardEvent> {
+    Ok(CardEvent {
+        id: row.get(0)?,
+        card_id: row.get(1)?,
+        actor: row.get(2)?,
+        event_type: row.get(3)?,
+        payload_json: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );",
+    )?;
+
+    let current: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    if current < 1 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cards (
+                id TEXT PRIMARY KEY,
+                host_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                base_branch TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE')),
+                harness TEXT NOT NULL DEFAULT 'agy',
+                use_worktree INTEGER NOT NULL DEFAULT 1,
+                worktree_path TEXT,
+                branch_name TEXT,
+                weight INTEGER NOT NULL DEFAULT 1,
+                est_ram_gb REAL,
+                est_vram_gb REAL,
+                herdr_session_id TEXT,
+                harness_session_id TEXT,
+                lease_owner TEXT,
+                lease_expires_at INTEGER,
+                heartbeat_at INTEGER,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 2,
+                needs_human_attention INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_cards_status_created
+                ON cards(status, created_at, id);
+            CREATE INDEX IF NOT EXISTS idx_cards_lease
+                ON cards(status, lease_expires_at);
+
+            CREATE TABLE IF NOT EXISTS card_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                actor TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_card_events_card_created
+                ON card_events(card_id, created_at, id);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn generate_card_id() -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    format!("card-{}", &raw[..12])
+}
+
+const fn bool_to_int(v: bool) -> i64 {
+    if v { 1 } else { 0 }
+}
+
+fn sanitize_opt_nonneg(val: Option<f64>, field: &str) -> Result<Option<f64>, KanbanError> {
+    match val {
+        None => Ok(None),
+        Some(v) if !v.is_finite() || v < 0.0 => Err(KanbanError::Validation(format!(
+            "{field} must be a non-negative finite number"
+        ))),
+        Some(v) => Ok(Some(v)),
+    }
+}

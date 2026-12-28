@@ -66,6 +66,9 @@ pub mod tiles {
     pub const WALL_BANNER: AtlasUv = AtlasUv::span(0, 4, 8, 1);
     pub const BREAK_SIGN: AtlasUv = AtlasUv::span(0, 5, 4, 1);
     pub const COFFEE_SIGN: AtlasUv = AtlasUv::span(4, 5, 4, 1);
+
+    // 4-column physical Wall Kanban Board (256x128 across unused atlas rows 6-7):
+    pub const KANBAN_BOARD: AtlasUv = AtlasUv::span(0, 6, 4, 2);
 }
 
 /// Generate the entire retro PS1/PS2 procedural nearest-neighbor texture atlas in memory.
@@ -103,6 +106,7 @@ pub fn build_office_atlas() -> RgbaImage {
     paint_work_is_important_banner(&mut img, 0, 4);
     paint_break_room_sign(&mut img, 0, 5);
     paint_coffee_station_sign(&mut img, 4, 5);
+    paint_kanban_board(&mut img, 0, 6);
 
     img
 }
@@ -735,6 +739,115 @@ fn paint_break_room_sign(img: &mut RgbaImage, col: u32, row: u32) {
     );
 }
 
+/// Procedural 256x128 retro corporate 4-column Wall Kanban Board (`TODO / PROG / REV / DONE`).
+fn paint_kanban_board(img: &mut RgbaImage, col: u32, row: u32) {
+    let (ox, oy) = cell_origin(col, row);
+    let w = CELL_PX * 4; // 256
+    let h = CELL_PX * 2; // 128
+
+    // Base dark slate frame + matte off-white magnetic board interior.
+    for y in 0..h {
+        for x in 0..w {
+            let outer_frame = x < 6 || x >= w - 6 || y < 6 || y >= h - 6;
+            let inner_bevel = !outer_frame && (x == 6 || x == w - 7 || y == 6 || y == h - 7);
+            let top_banner = !outer_frame && !inner_bevel && y < 23;
+            let c = if outer_frame {
+                let n = (hash2(x, y) & 3) as i16 - 1;
+                Rgba([
+                    (40 + n).clamp(24, 70) as u8,
+                    (48 + n).clamp(30, 80) as u8,
+                    (52 + n).clamp(34, 86) as u8,
+                    255,
+                ])
+            } else if inner_bevel {
+                Rgba([76, 88, 92, 255])
+            } else if top_banner {
+                if y == 22 {
+                    Rgba([74, 92, 96, 255])
+                } else {
+                    Rgba([22, 32, 38, 255])
+                }
+            } else {
+                // Subtle matte whiteboard enamel with faint horizontal tracking lines.
+                let n = (hash2(x / 2, y / 2) & 3) as i16 - 1;
+                let rule = if y > 40 && (y - 40) % 14 == 0 { -8 } else { 0 };
+                Rgba([
+                    (212 + n + rule).clamp(170, 235) as u8,
+                    (215 + n + rule).clamp(172, 238) as u8,
+                    (206 + n + rule).clamp(165, 230) as u8,
+                    255,
+                ])
+            };
+            img.put_pixel(ox + x, oy + y, c);
+        }
+    }
+
+    // Institutional board title strip.
+    let title = "FACTORY KANBAN";
+    let title_w = (title.len() as u32) * 6;
+    draw_text_5x7(
+        img,
+        ox + (w - title_w) / 2,
+        oy + 11,
+        title,
+        Rgba([224, 236, 232, 255]),
+        1,
+    );
+    // Decorative status pips on left & right of title strip.
+    for &(px, col_rgb) in &[
+        (14u32, Rgba([96, 165, 250, 255])),
+        (22, Rgba([242, 194, 78, 255])),
+        (30, Rgba([176, 132, 248, 255])),
+        (38, Rgba([82, 224, 134, 255])),
+    ] {
+        for dy in 0..4 {
+            for dx in 0..4 {
+                img.put_pixel(ox + px + dx, oy + 12 + dy, col_rgb);
+            }
+        }
+    }
+
+    // 4 equal columns spanning x = 8..248 (60px each): TODO | PROG | REV | DONE.
+    let cols_meta: [(&str, Rgba<u8>, Rgba<u8>); 4] = [
+        ("TODO", Rgba([86, 148, 232, 255]), Rgba([34, 46, 58, 255])),
+        ("PROG", Rgba([238, 188, 66, 255]), Rgba([52, 46, 30, 255])),
+        ("REV", Rgba([168, 122, 240, 255]), Rgba([44, 36, 56, 255])),
+        ("DONE", Rgba([74, 212, 126, 255]), Rgba([28, 50, 40, 255])),
+    ];
+
+    for (idx, &(label, accent, hdr_bg)) in cols_meta.iter().enumerate() {
+        let cx0 = 8 + (idx as u32) * 60;
+        let cx1 = cx0 + 60;
+
+        // Column header band (y = 23..40): top 4px accent bar + dark slate header plate.
+        for y in 23..40 {
+            for x in cx0..cx1 {
+                let c = if y < 27 {
+                    accent
+                } else if y == 39 {
+                    Rgba([88, 98, 100, 255])
+                } else {
+                    hdr_bg
+                };
+                img.put_pixel(ox + x, oy + y, c);
+            }
+        }
+
+        // Centered 5x7 column label.
+        let lw = (label.len() as u32) * 6;
+        let lx = cx0 + (60 - lw) / 2;
+        draw_text_5x7(img, ox + lx, oy + 30, label, Rgba([234, 240, 236, 255]), 1);
+
+        // Subtle vertical column divider rail between columns.
+        if idx > 0 {
+            for y in 23..(h - 7) {
+                img.put_pixel(ox + cx0, oy + y, Rgba([66, 76, 80, 255]));
+                img.put_pixel(ox + cx0 - 1, oy + y, Rgba([138, 144, 138, 255]));
+            }
+        }
+    }
+}
+
 /// Crisp embedded 5x7 uppercase bitmap font painter for signage & CRT textures.
 fn draw_text_5x7(
     img: &mut RgbaImage,
@@ -787,10 +900,14 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
         'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
         '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
         _ => [0; 7],
