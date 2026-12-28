@@ -12,7 +12,9 @@ use crate::terminal_view::{
     extract_selected_text, format_paste_payload, install_terminal_fonts, paste_from_clipboard,
 };
 use anyhow::{Context, Result};
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2 as EguiVec2};
+use egui::{
+    Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, RawInput, Rect, Vec2 as EguiVec2,
+};
 use glam::Vec2;
 use mid_core::dialogue;
 use mid_core::{
@@ -39,8 +41,44 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
+
+/// Abstraction over the window manager clipboard (CLIPBOARD + Linux PRIMARY selection) so
+/// both live window events and headless unit tests exercise identical copy/cut/paste paths.
+pub trait ClipboardBackend: Send + Sync {
+    fn read_text(&self, primary: bool) -> Option<String>;
+    fn write_text(&self, text: &str, primary: bool) -> bool;
+}
+
+struct SystemClipboard;
+
+impl ClipboardBackend for SystemClipboard {
+    fn read_text(&self, primary: bool) -> Option<String> {
+        paste_from_clipboard(primary)
+    }
+
+    fn write_text(&self, text: &str, primary: bool) -> bool {
+        copy_to_clipboard(text, primary)
+    }
+}
+
+/// Normalize clipboard line endings (`\r\n` and `\r` -> `\n`) before injecting into egui `TextEdit`.
+fn normalize_paste_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Filter out Unicode Private Use Area characters emitted by some platforms (e.g. macOS fn keys).
+fn is_private_use_char(c: char) -> bool {
+    ('\u{E000}'..='\u{F8FF}').contains(&c)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EguiClipboardCommand {
+    Copy,
+    Cut,
+    Paste,
+}
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -344,6 +382,8 @@ pub struct MidMngmntCore {
     pub pending_egui_events: Vec<Event>,
     pub modifiers: Modifiers,
     pub super_key: bool,
+    pub window_focused: bool,
+    clipboard: Arc<dyn ClipboardBackend>,
     pub pending_pty_resize: Option<((usize, usize), f32)>,
 }
 
@@ -482,6 +522,8 @@ impl MidMngmntCore {
             pending_egui_events: Vec::new(),
             modifiers: Modifiers::NONE,
             super_key: false,
+            window_focused: true,
+            clipboard: Arc::new(SystemClipboard),
             pending_pty_resize: None,
         };
 
@@ -1552,7 +1594,7 @@ impl MidMngmntCore {
                     self.paste_into_terminal(primary);
                 }
                 HudAction::CopyTerminalId(id) => {
-                    if copy_to_clipboard(&id, false) {
+                    if self.clipboard_write(&id, false) {
                         self.term_ui.copied_id_until = self.time_secs + 1.6;
                     }
                 }
@@ -2629,6 +2671,186 @@ impl MidMngmntCore {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_clipboard_backend(&mut self, backend: Arc<dyn ClipboardBackend>) {
+        self.clipboard = backend;
+    }
+
+    fn clipboard_read(&self, primary: bool) -> Option<String> {
+        self.clipboard.read_text(primary)
+    }
+
+    fn clipboard_write(&self, text: &str, primary: bool) -> bool {
+        self.clipboard.write_text(text, primary)
+    }
+
+    pub fn set_modifiers(&mut self, alt: bool, ctrl: bool, shift: bool, super_key: bool) {
+        self.super_key = super_key;
+        let mac_cmd = cfg!(target_os = "macos") && super_key;
+        self.modifiers = Modifiers {
+            alt,
+            ctrl,
+            shift,
+            mac_cmd,
+            command: if cfg!(target_os = "macos") {
+                mac_cmd
+            } else {
+                ctrl
+            },
+        };
+        self.pending_egui_events
+            .push(Event::ModifiersChanged(self.modifiers));
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if !focused {
+            self.pressed_keys.clear();
+            self.set_modifiers(false, false, false, false);
+        }
+        self.pending_egui_events
+            .push(Event::WindowFocused(focused));
+    }
+
+    pub fn handle_middle_click_paste(&mut self) {
+        if !self.inspect_open
+            && !self.kanban_open
+            && !self.cfo_open
+            && !self.egui_ctx.egui_wants_pointer_input()
+        {
+            return;
+        }
+        if let Some(text) = self.clipboard_read(true) {
+            let normalized = normalize_paste_text(&text);
+            if !normalized.is_empty() {
+                self.pending_egui_events.push(Event::MiddleClickPaste {
+                    pos: self.last_cursor_pos,
+                    text: normalized,
+                });
+            }
+        }
+    }
+
+    fn detect_egui_clipboard_command(&self, key: Option<Key>) -> Option<EguiClipboardCommand> {
+        let key = key?;
+        let cmd = self.modifiers.command;
+        let ctrl = self.modifiers.ctrl;
+        let shift = self.modifiers.shift;
+        let alt = self.modifiers.alt;
+
+        match key {
+            Key::Copy => Some(EguiClipboardCommand::Copy),
+            Key::Cut => Some(EguiClipboardCommand::Cut),
+            Key::Paste => Some(EguiClipboardCommand::Paste),
+            Key::C if cmd && !alt => Some(EguiClipboardCommand::Copy),
+            Key::X if cmd && !alt => Some(EguiClipboardCommand::Cut),
+            Key::V if cmd && !alt => Some(EguiClipboardCommand::Paste),
+            Key::Insert if ctrl && !shift && !alt => Some(EguiClipboardCommand::Copy),
+            Key::Insert if shift && !ctrl && !alt => Some(EguiClipboardCommand::Paste),
+            Key::Delete if shift && !ctrl && !alt => Some(EguiClipboardCommand::Cut),
+            _ => None,
+        }
+    }
+
+    /// Process a winit keyboard event across full-screen terminal PTY mode and all egui views/modals,
+    /// translating standard Copy/Cut/Paste shortcuts into `egui::Event::{Copy, Cut, Paste}` cleanly.
+    pub fn handle_keyboard_input(
+        &mut self,
+        physical_key: PhysicalKey,
+        logical_key: &WinitKey,
+        pressed: bool,
+        repeat: bool,
+        text: Option<&str>,
+    ) {
+        let phys_code = match physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let egui_phys = phys_code.and_then(map_winit_key);
+        let egui_key = map_winit_logical_key(logical_key).or(egui_phys);
+
+        if let Some(code) = phys_code {
+            if pressed {
+                self.pressed_keys.insert(code);
+                // In full-screen terminal inspect mode (unless typing in search/spawn modal):
+                // 1) Ignore WM Super+<key> combinations so they never leak stray letters into the PTY.
+                // 2) Check non-conflicting workspace shortcuts ALWAYS (even on key repeat!) so
+                //    holding Shift+PageUp / Ctrl+- never leaks escape garbage into the PTY.
+                // 3) Forward ALL remaining keys (Escape, Tab, Shift+Tab, Ctrl+A..Z, Alt/AltGr, Arrows, F1-F12) directly to the PTY!
+                if self.inspect_open
+                    && !self.spawn_open
+                    && !self.egui_ctx.egui_wants_keyboard_input()
+                {
+                    if self.super_key {
+                        return;
+                    }
+                    if self.handle_fullscreen_terminal_shortcut(code, repeat) {
+                        return;
+                    }
+                    if self.is_terminal_focused() {
+                        self.forward_focused_terminal_key(code, text);
+                        return;
+                    }
+                }
+            } else {
+                self.pressed_keys.remove(&code);
+            }
+        }
+
+        // Standard window-manager Copy/Cut/Paste shortcuts for all egui TextEdits & selectable labels
+        // (Create New Factory Card modal, Kanban review notes, WIP editor, Spawn modal, Search box, etc.).
+        if pressed && let Some(clip_cmd) = self.detect_egui_clipboard_command(egui_key) {
+            if !repeat {
+                match clip_cmd {
+                    EguiClipboardCommand::Copy => {
+                        self.pending_egui_events.push(Event::Copy);
+                    }
+                    EguiClipboardCommand::Cut => {
+                        self.pending_egui_events.push(Event::Cut);
+                    }
+                    EguiClipboardCommand::Paste => {
+                        if let Some(raw) = self.clipboard_read(false) {
+                            let normalized = normalize_paste_text(&raw);
+                            if !normalized.is_empty() {
+                                self.pending_egui_events.push(Event::Paste(normalized));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if pressed && !repeat && let Some(code) = phys_code {
+            self.handle_shortcut_key(code);
+        }
+
+        if let Some(ek) = egui_key {
+            self.pending_egui_events.push(Event::Key {
+                key: ek,
+                physical_key: egui_phys.or(Some(ek)),
+                pressed,
+                repeat,
+                modifiers: self.modifiers,
+            });
+        }
+
+        if pressed
+            && !self.modifiers.ctrl
+            && !self.modifiers.command
+            && !self.super_key
+            && let Some(txt) = text
+        {
+            let clean: String = txt
+                .chars()
+                .filter(|c| !c.is_control() && !is_private_use_char(*c))
+                .collect();
+            if !clean.is_empty() {
+                self.pending_egui_events.push(Event::Text(clean));
+            }
+        }
+    }
+
     pub fn copy_terminal_selection(&mut self) -> bool {
         let Some(sel) = self.term_ui.selection else {
             return false;
@@ -2641,7 +2863,7 @@ impl MidMngmntCore {
         };
         let snap = tv.render_snapshot();
         if let Some(text) = extract_selected_text(&snap, sel) {
-            if copy_to_clipboard(&text, false) {
+            if self.clipboard_write(&text, false) {
                 self.term_ui.copied_text_until = self.time_secs + 1.5;
                 return true;
             }
@@ -2653,7 +2875,7 @@ impl MidMngmntCore {
         if !self.is_terminal_focused() {
             return;
         }
-        let Some(text) = paste_from_clipboard(primary) else {
+        let Some(text) = self.clipboard_read(primary) else {
             return;
         };
         let bracketed = self
@@ -2970,6 +3192,7 @@ impl MidMngmntCore {
             )),
             time: Some(self.time_secs as f64),
             events: std::mem::take(&mut self.pending_egui_events),
+            focused: self.window_focused,
             ..Default::default()
         };
 
@@ -3036,6 +3259,22 @@ impl MidMngmntCore {
             };
             actions = draw_hud(ui.ctx(), &mut hud_state);
         });
+
+        for cmd in full_output.platform_output.commands {
+            match cmd {
+                OutputCommand::CopyText(text) => {
+                    if !text.is_empty() {
+                        self.clipboard_write(&text, false);
+                    }
+                }
+                OutputCommand::TextSelectionSettled(text) => {
+                    if !text.is_empty() {
+                        self.clipboard_write(&text, true);
+                    }
+                }
+                _ => {}
+            }
+        }
 
         self.handle_hud_actions(actions);
         let primitives = self
@@ -3204,7 +3443,14 @@ impl MidMngmntCore {
     }
 
     pub fn handle_shortcut_key(&mut self, code: KeyCode) {
+        let has_shortcut_mod = self.modifiers.ctrl
+            || self.modifiers.alt
+            || self.modifiers.command
+            || self.super_key;
         if self.cfo_open {
+            if has_shortcut_mod {
+                return;
+            }
             match code {
                 KeyCode::Escape | KeyCode::KeyO => self.close_cfo_office(),
                 KeyCode::Digit1 => self.cfo_ui.active_tab = CfoTab::Overview,
@@ -3228,6 +3474,9 @@ impl MidMngmntCore {
             return;
         }
         if self.kanban_open {
+            if has_shortcut_mod {
+                return;
+            }
             if code == KeyCode::Escape {
                 if self.kanban_ui.create_modal_open {
                     self.kanban_ui.create_modal_open = false;
@@ -3252,23 +3501,30 @@ impl MidMngmntCore {
         }
         if self.inspect_open {
             if self.spawn_open {
-                if code == KeyCode::Escape {
+                if !has_shortcut_mod && code == KeyCode::Escape {
                     self.spawn_open = false;
                 }
+                return;
+            }
+            if self.egui_ctx.egui_wants_keyboard_input() {
                 return;
             }
             if self.handle_fullscreen_terminal_shortcut(code, false) {
                 return;
             }
             // For read-only swarm feeds, Escape exits inspect cleanly.
-            if self
-                .terminal_view
-                .as_ref()
-                .is_some_and(|tv| tv.is_swarm_feed)
+            if !has_shortcut_mod
+                && self
+                    .terminal_view
+                    .as_ref()
+                    .is_some_and(|tv| tv.is_swarm_feed)
                 && code == KeyCode::Escape
             {
                 self.close_inspect();
             }
+            return;
+        }
+        if has_shortcut_mod {
             return;
         }
         if self.egui_ctx.egui_wants_keyboard_input() {
@@ -3796,10 +4052,7 @@ impl ApplicationHandler for WindowedApp {
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
-                if !focused {
-                    self.core.pressed_keys.clear();
-                    self.core.super_key = false;
-                }
+                self.core.set_window_focused(focused);
                 self.needs_immediate_redraw = true;
             }
             WindowEvent::Occluded(occluded) => {
@@ -3846,6 +4099,9 @@ impl ApplicationHandler for WindowedApp {
                         modifiers: self.core.modifiers,
                     });
                 }
+                if pressed && button == MouseButton::Middle {
+                    self.core.handle_middle_click_paste();
+                }
                 if pressed
                     && button == MouseButton::Left
                     && !self.core.inspect_open
@@ -3888,73 +4144,23 @@ impl ApplicationHandler for WindowedApp {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 let st = mods.state();
-                self.core.super_key = st.super_key();
-                self.core.modifiers = Modifiers {
-                    alt: st.alt_key(),
-                    ctrl: st.control_key(),
-                    shift: st.shift_key(),
-                    mac_cmd: false,
-                    command: st.control_key(),
-                };
+                self.core.set_modifiers(
+                    st.alt_key(),
+                    st.control_key(),
+                    st.shift_key(),
+                    st.super_key(),
+                );
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.note_user_input();
                 let pressed = event.state == ElementState::Pressed;
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    if pressed {
-                        self.core.pressed_keys.insert(code);
-                        // In full-screen terminal inspect mode (unless typing in search/spawn modal):
-                        // 1) Ignore WM Super+<key> combinations so they never leak stray letters into the PTY.
-                        // 2) Check non-conflicting workspace shortcuts ALWAYS (even on key repeat!) so
-                        //    holding Shift+PageUp / Ctrl+- never leaks escape garbage into the PTY.
-                        // 3) Forward ALL remaining keys (Escape, Tab, Shift+Tab, Ctrl+A..Z, Alt/AltGr, Arrows, F1-F12) directly to the PTY!
-                        if self.core.inspect_open
-                            && !self.core.spawn_open
-                            && !self.core.egui_ctx.egui_wants_keyboard_input()
-                        {
-                            if self.core.super_key {
-                                return;
-                            }
-                            if self
-                                .core
-                                .handle_fullscreen_terminal_shortcut(code, event.repeat)
-                            {
-                                return;
-                            }
-                            if self.core.is_terminal_focused() {
-                                self.core
-                                    .forward_focused_terminal_key(code, event.text.as_deref());
-                                return;
-                            }
-                            if !event.repeat {
-                                self.core.handle_shortcut_key(code);
-                            }
-                            return;
-                        }
-                        if !event.repeat {
-                            self.core.handle_shortcut_key(code);
-                        }
-                    } else {
-                        self.core.pressed_keys.remove(&code);
-                    }
-                    if let Some(ek) = map_winit_key(code) {
-                        self.core.pending_egui_events.push(Event::Key {
-                            key: ek,
-                            physical_key: Some(ek),
-                            pressed,
-                            repeat: event.repeat,
-                            modifiers: self.core.modifiers,
-                        });
-                    }
-                }
-                if pressed
-                    && let Some(txt) = &event.text
-                {
-                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                    if !clean.is_empty() {
-                        self.core.pending_egui_events.push(Event::Text(clean));
-                    }
-                }
+                self.core.handle_keyboard_input(
+                    event.physical_key,
+                    &event.logical_key,
+                    pressed,
+                    event.repeat,
+                    event.text.as_deref(),
+                );
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
@@ -4056,13 +4262,105 @@ impl ApplicationHandler for WindowedApp {
     }
 }
 
+fn map_winit_logical_key(key: &WinitKey) -> Option<Key> {
+    match key {
+        WinitKey::Named(named) => Some(match named {
+            NamedKey::ArrowDown => Key::ArrowDown,
+            NamedKey::ArrowLeft => Key::ArrowLeft,
+            NamedKey::ArrowRight => Key::ArrowRight,
+            NamedKey::ArrowUp => Key::ArrowUp,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Space => Key::Space,
+            NamedKey::Insert => Key::Insert,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::Copy => Key::Copy,
+            NamedKey::Cut => Key::Cut,
+            NamedKey::Paste => Key::Paste,
+            _ => return None,
+        }),
+        WinitKey::Character(s) => {
+            let mut chars = s.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Some(match ch.to_ascii_lowercase() {
+                'a' => Key::A,
+                'b' => Key::B,
+                'c' => Key::C,
+                'd' => Key::D,
+                'e' => Key::E,
+                'f' => Key::F,
+                'g' => Key::G,
+                'h' => Key::H,
+                'i' => Key::I,
+                'j' => Key::J,
+                'k' => Key::K,
+                'l' => Key::L,
+                'm' => Key::M,
+                'n' => Key::N,
+                'o' => Key::O,
+                'p' => Key::P,
+                'q' => Key::Q,
+                'r' => Key::R,
+                's' => Key::S,
+                't' => Key::T,
+                'u' => Key::U,
+                'v' => Key::V,
+                'w' => Key::W,
+                'x' => Key::X,
+                'y' => Key::Y,
+                'z' => Key::Z,
+                '0' => Key::Num0,
+                '1' => Key::Num1,
+                '2' => Key::Num2,
+                '3' => Key::Num3,
+                '4' => Key::Num4,
+                '5' => Key::Num5,
+                '6' => Key::Num6,
+                '7' => Key::Num7,
+                '8' => Key::Num8,
+                '9' => Key::Num9,
+                ':' => Key::Colon,
+                ',' => Key::Comma,
+                '\\' => Key::Backslash,
+                '/' => Key::Slash,
+                '|' => Key::Pipe,
+                '?' => Key::Questionmark,
+                '!' => Key::Exclamationmark,
+                '[' => Key::OpenBracket,
+                ']' => Key::CloseBracket,
+                '{' => Key::OpenCurlyBracket,
+                '}' => Key::CloseCurlyBracket,
+                '`' => Key::Backtick,
+                '-' => Key::Minus,
+                '.' => Key::Period,
+                '+' => Key::Plus,
+                '=' => Key::Equals,
+                ';' => Key::Semicolon,
+                '\'' => Key::Quote,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn map_winit_key(code: KeyCode) -> Option<Key> {
     Some(match code {
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Tab => Key::Tab,
-        KeyCode::Enter => Key::Enter,
+        KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
         KeyCode::Escape => Key::Escape,
         KeyCode::Space => Key::Space,
+        KeyCode::Insert => Key::Insert,
         KeyCode::Delete => Key::Delete,
         KeyCode::ArrowLeft => Key::ArrowLeft,
         KeyCode::ArrowRight => Key::ArrowRight,
@@ -4070,11 +4368,59 @@ fn map_winit_key(code: KeyCode) -> Option<Key> {
         KeyCode::ArrowDown => Key::ArrowDown,
         KeyCode::Home => Key::Home,
         KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Copy => Key::Copy,
+        KeyCode::Cut => Key::Cut,
+        KeyCode::Paste => Key::Paste,
         KeyCode::KeyA => Key::A,
+        KeyCode::KeyB => Key::B,
         KeyCode::KeyC => Key::C,
+        KeyCode::KeyD => Key::D,
+        KeyCode::KeyE => Key::E,
+        KeyCode::KeyF => Key::F,
+        KeyCode::KeyG => Key::G,
+        KeyCode::KeyH => Key::H,
+        KeyCode::KeyI => Key::I,
+        KeyCode::KeyJ => Key::J,
+        KeyCode::KeyK => Key::K,
+        KeyCode::KeyL => Key::L,
+        KeyCode::KeyM => Key::M,
+        KeyCode::KeyN => Key::N,
+        KeyCode::KeyO => Key::O,
+        KeyCode::KeyP => Key::P,
+        KeyCode::KeyQ => Key::Q,
+        KeyCode::KeyR => Key::R,
+        KeyCode::KeyS => Key::S,
+        KeyCode::KeyT => Key::T,
+        KeyCode::KeyU => Key::U,
         KeyCode::KeyV => Key::V,
+        KeyCode::KeyW => Key::W,
         KeyCode::KeyX => Key::X,
+        KeyCode::KeyY => Key::Y,
         KeyCode::KeyZ => Key::Z,
+        KeyCode::Digit0 | KeyCode::Numpad0 => Key::Num0,
+        KeyCode::Digit1 | KeyCode::Numpad1 => Key::Num1,
+        KeyCode::Digit2 | KeyCode::Numpad2 => Key::Num2,
+        KeyCode::Digit3 | KeyCode::Numpad3 => Key::Num3,
+        KeyCode::Digit4 | KeyCode::Numpad4 => Key::Num4,
+        KeyCode::Digit5 | KeyCode::Numpad5 => Key::Num5,
+        KeyCode::Digit6 | KeyCode::Numpad6 => Key::Num6,
+        KeyCode::Digit7 | KeyCode::Numpad7 => Key::Num7,
+        KeyCode::Digit8 | KeyCode::Numpad8 => Key::Num8,
+        KeyCode::Digit9 | KeyCode::Numpad9 => Key::Num9,
+        KeyCode::Minus | KeyCode::NumpadSubtract => Key::Minus,
+        KeyCode::Equal => Key::Equals,
+        KeyCode::NumpadAdd => Key::Plus,
+        KeyCode::BracketLeft => Key::OpenBracket,
+        KeyCode::BracketRight => Key::CloseBracket,
+        KeyCode::Backslash => Key::Backslash,
+        KeyCode::Semicolon => Key::Semicolon,
+        KeyCode::Quote => Key::Quote,
+        KeyCode::Backquote => Key::Backtick,
+        KeyCode::Comma => Key::Comma,
+        KeyCode::Period | KeyCode::NumpadDecimal => Key::Period,
+        KeyCode::Slash | KeyCode::NumpadDivide => Key::Slash,
         _ => return None,
     })
 }
@@ -5484,5 +5830,341 @@ mod tests {
         assert!(!core.kanban_open);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    struct MemoryClipboard {
+        clipboard: std::sync::Mutex<String>,
+        primary: std::sync::Mutex<String>,
+    }
+
+    impl MemoryClipboard {
+        fn new(clipboard: &str, primary: &str) -> Arc<Self> {
+            Arc::new(Self {
+                clipboard: std::sync::Mutex::new(clipboard.to_string()),
+                primary: std::sync::Mutex::new(primary.to_string()),
+            })
+        }
+
+        fn clipboard_text(&self) -> String {
+            self.clipboard.lock().unwrap().clone()
+        }
+
+        fn primary_text(&self) -> String {
+            self.primary.lock().unwrap().clone()
+        }
+
+        fn set_clipboard_text(&self, text: &str) {
+            *self.clipboard.lock().unwrap() = text.to_string();
+        }
+
+        fn set_primary_text(&self, text: &str) {
+            *self.primary.lock().unwrap() = text.to_string();
+        }
+    }
+
+    impl ClipboardBackend for MemoryClipboard {
+        fn read_text(&self, primary: bool) -> Option<String> {
+            if primary {
+                let p = self.primary.lock().unwrap().clone();
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+            let c = self.clipboard.lock().unwrap().clone();
+            (!c.is_empty()).then_some(c)
+        }
+
+        fn write_text(&self, text: &str, primary: bool) -> bool {
+            if text.is_empty() {
+                return false;
+            }
+            if primary {
+                *self.primary.lock().unwrap() = text.to_string();
+            } else {
+                *self.clipboard.lock().unwrap() = text.to_string();
+            }
+            true
+        }
+    }
+
+    fn step_ui(core: &mut MidMngmntCore) {
+        let (mut delta, _prims) = core.run_egui_frame(1280, 720, 1.0);
+        delta.clear();
+    }
+
+    fn click_at(core: &mut MidMngmntCore, pos: Pos2) {
+        core.last_cursor_pos = pos;
+        core.pending_egui_events.push(Event::PointerMoved(pos));
+        core.pending_egui_events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: core.modifiers,
+        });
+        step_ui(core);
+        core.pending_egui_events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: core.modifiers,
+        });
+        step_ui(core);
+    }
+
+    fn send_key(
+        core: &mut MidMngmntCore,
+        code: KeyCode,
+        logical: WinitKey,
+        text: Option<&str>,
+    ) {
+        core.handle_keyboard_input(PhysicalKey::Code(code), &logical, true, false, text);
+        step_ui(core);
+        core.handle_keyboard_input(PhysicalKey::Code(code), &logical, false, false, None);
+        step_ui(core);
+    }
+
+    #[test]
+    fn egui_copy_cut_paste_works_in_create_card_modal_and_all_text_boxes() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
+        let mem = MemoryClipboard::new("Add clipboard support", "primary-snippet");
+        core.set_clipboard_backend(mem.clone());
+
+        // 1. Open Kanban Create New Factory Card modal and render once to populate layout rects.
+        core.open_kanban_board(true);
+        assert!(core.kanban_open);
+        assert!(core.kanban_ui.create_modal_open);
+        step_ui(&mut core);
+
+        // Find the TITLE TextEdit rect via egui's TextEdit hint/area or Tab into first editable field:
+        // Clicking the TITLE field area inside the centered 470px modal (or pressing Tab to focus it).
+        // Let's click directly into the modal's TITLE TextEdit using the rendered widget positions,
+        // or focus via egui's Tab order / click probe across the modal center.
+        let mut title_pos = None;
+        for y in (180..360).step_by(8) {
+            let p = Pos2::new(640.0, y as f32);
+            click_at(&mut core, p);
+            if core.egui_ctx.egui_wants_keyboard_input() {
+                title_pos = Some(p);
+                break;
+            }
+        }
+        let title_pos = title_pos.expect("should focus TITLE TextEdit in Create New Factory Card modal");
+
+        // Paste into TITLE with Ctrl+V (even if winit passes text="v" alongside Ctrl!).
+        core.set_modifiers(false, true, false, false);
+        send_key(
+            &mut core,
+            KeyCode::KeyV,
+            WinitKey::Character("v".into()),
+            Some("v"),
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "Add clipboard support");
+
+        // Select All (Ctrl+A) and Copy (Ctrl+C) -> writes to system clipboard via OutputCommand::CopyText.
+        mem.set_clipboard_text("stale");
+        core.set_modifiers(false, true, false, false);
+        send_key(
+            &mut core,
+            KeyCode::KeyA,
+            WinitKey::Character("a".into()),
+            Some("a"),
+        );
+        send_key(
+            &mut core,
+            KeyCode::KeyC,
+            WinitKey::Character("c".into()),
+            Some("c"),
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(mem.clipboard_text(), "Add clipboard support");
+
+        // Cut with Ctrl+X -> clears TITLE and updates clipboard.
+        mem.set_clipboard_text("stale2");
+        core.set_modifiers(false, true, false, false);
+        send_key(
+            &mut core,
+            KeyCode::KeyX,
+            WinitKey::Character("x".into()),
+            Some("x"),
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "");
+        assert_eq!(mem.clipboard_text(), "Add clipboard support");
+
+        // Paste with Shift+Insert (universal X11/Wayland/Hyprland/Omarchy paste!).
+        core.set_modifiers(false, false, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Insert,
+            WinitKey::Named(NamedKey::Insert),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "Add clipboard support");
+
+        // Select All + Copy with Ctrl+Insert (universal X11/Wayland/Hyprland/Omarchy copy!).
+        mem.set_clipboard_text("stale3");
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyA, WinitKey::Character("a".into()), None);
+        send_key(
+            &mut core,
+            KeyCode::Insert,
+            WinitKey::Named(NamedKey::Insert),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(mem.clipboard_text(), "Add clipboard support");
+
+        // Select All + Cut with Shift+Delete -> removes text without deleting extra characters.
+        mem.set_clipboard_text("stale4");
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyA, WinitKey::Character("a".into()), None);
+        core.set_modifiers(false, false, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Delete,
+            WinitKey::Named(NamedKey::Delete),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "");
+        assert_eq!(mem.clipboard_text(), "Add clipboard support");
+
+        // Paste with Ctrl+Shift+V (terminal muscle-memory shortcut) and logical-key Dvorak mapping.
+        mem.set_clipboard_text("Card\r\nTitle");
+        core.set_modifiers(false, true, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Period, // physical key differs from logical 'v' (e.g. Dvorak)
+            WinitKey::Character("v".into()),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.kanban_ui.create_form.title, "Card Title");
+
+        // Middle-click paste inserts PRIMARY selection directly into hovered TextEdit.
+        // (Prior Ctrl+A already updated PRIMARY via `OutputCommand::TextSelectionSettled`!)
+        assert_eq!(mem.primary_text(), "Add clipboard support");
+        mem.set_primary_text("primary-snippet");
+        core.kanban_ui.create_form.title.clear();
+        step_ui(&mut core);
+        core.last_cursor_pos = title_pos;
+        core.pending_egui_events.push(Event::PointerMoved(title_pos));
+        core.handle_middle_click_paste();
+        step_ui(&mut core);
+        assert_eq!(core.kanban_ui.create_form.title, "primary-snippet");
+
+        // Dedicated hardware/XKB NamedKey::Paste also pastes cleanly.
+        core.kanban_ui.create_form.title.clear();
+        mem.set_clipboard_text("From XF86Paste");
+        step_ui(&mut core);
+        click_at(&mut core, title_pos);
+        send_key(
+            &mut core,
+            KeyCode::Paste,
+            WinitKey::Named(NamedKey::Paste),
+            None,
+        );
+        assert_eq!(core.kanban_ui.create_form.title, "From XF86Paste");
+
+        // Tab to the multiline SPECIFICATION box and paste multiline CRLF text -> normalized to '\n'.
+        send_key(&mut core, KeyCode::Tab, WinitKey::Named(NamedKey::Tab), None);
+        mem.set_clipboard_text("Line 1\r\nLine 2\nLine 3");
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyV, WinitKey::Character("v".into()), None);
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(
+            core.kanban_ui.create_form.spec,
+            "Line 1\nLine 2\nLine 3",
+            "multiline SPEC box should preserve newlines with CRLF normalized"
+        );
+        // Selecting text inside SPEC settles PRIMARY selection when selection finishes.
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyA, WinitKey::Character("a".into()), None);
+        core.set_modifiers(false, false, false, false);
+        step_ui(&mut core);
+        assert_eq!(mem.primary_text(), "Line 1\nLine 2\nLine 3");
+    }
+
+    #[test]
+    fn terminal_search_box_and_pty_clipboard_do_not_conflict_and_ctrl_shortcuts_are_isolated() {
+        let mut core = MidMngmntCore::new(test_mock_cfg(false, false, true));
+        let mem = MemoryClipboard::new("alpha-worker", "prim");
+        core.set_clipboard_backend(mem.clone());
+        step_ui(&mut core);
+
+        assert!(core.inspect_open);
+        assert!(core.is_terminal_focused());
+
+        // 1. Terminal focused: Shift+Insert pastes into PTY (mock_input_line), NOT search box.
+        core.set_modifiers(false, false, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Insert,
+            WinitKey::Named(NamedKey::Insert),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(
+            core.terminal_view.as_ref().unwrap().mock_input_line,
+            "alpha-worker"
+        );
+        assert!(core.term_ui.search_query.is_empty());
+
+        // 2. Focus terminal sidebar search via Ctrl+Shift+P, then paste with Ctrl+V AND Shift+Insert!
+        core.set_modifiers(false, true, true, false);
+        send_key(&mut core, KeyCode::KeyP, WinitKey::Character("P".into()), None);
+        core.set_modifiers(false, false, false, false);
+        step_ui(&mut core);
+        assert!(
+            core.egui_ctx.egui_wants_keyboard_input(),
+            "Ctrl+Shift+P should focus the sidebar search TextEdit"
+        );
+
+        let pty_before = core.terminal_view.as_ref().unwrap().mock_input_line.clone();
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyV, WinitKey::Character("v".into()), None);
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.term_ui.search_query, "alpha-worker");
+        assert_eq!(
+            core.terminal_view.as_ref().unwrap().mock_input_line,
+            pty_before,
+            "pasting into sidebar search box must never leak into PTY"
+        );
+
+        // Shift+Insert while search box is focused also pastes into search box, not PTY.
+        mem.set_clipboard_text("-2");
+        core.set_modifiers(false, false, true, false);
+        send_key(
+            &mut core,
+            KeyCode::Insert,
+            WinitKey::Named(NamedKey::Insert),
+            None,
+        );
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.term_ui.search_query, "alpha-worker-2");
+        assert_eq!(
+            core.terminal_view.as_ref().unwrap().mock_input_line,
+            pty_before
+        );
+
+        // 3. In 3D office view, Ctrl+C / Ctrl+V must NOT trigger single-letter camera/voice shortcuts.
+        core.close_inspect();
+        step_ui(&mut core);
+        let cam_before = core.camera.mode;
+        core.set_modifiers(false, true, false, false);
+        send_key(&mut core, KeyCode::KeyC, WinitKey::Character("c".into()), None);
+        send_key(&mut core, KeyCode::KeyV, WinitKey::Character("v".into()), None);
+        core.set_modifiers(false, false, false, false);
+        assert_eq!(core.camera.mode, cam_before);
+        assert!(!core.voice.is_listening());
+
+        // 4. Losing window focus clears held modifiers cleanly.
+        core.set_modifiers(true, true, true, true);
+        core.set_window_focused(false);
+        assert_eq!(core.modifiers, Modifiers::NONE);
+        assert!(!core.super_key);
+        assert!(!core.window_focused);
     }
 }
