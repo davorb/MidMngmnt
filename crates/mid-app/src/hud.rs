@@ -314,23 +314,7 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
 
     // 5. Top-Center Deadpan Memo Toast.
     if let Some(memo) = state.memo_toast {
-        egui::Area::new(egui::Id::unique("memo_toast"))
-            .fade_in(false)
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 14.0))
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(BG_PANEL_DEEP)
-                    .stroke(Stroke::new(1.2, COL_WORKING))
-                    .corner_radius(CornerRadius::same(2))
-                    .inner_margin(Margin::symmetric(14, 7))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(memo)
-                                .font(FontId::monospace(12.5))
-                                .color(Color32::from_rgb(240, 224, 174)),
-                        );
-                    });
-            });
+        draw_memo_toast(ctx, state.viewport_w, memo);
     }
 
     // 6. Bottom-Left Local Voice Interaction Indicator + Live Waveform.
@@ -345,6 +329,59 @@ pub fn draw_hud(ctx: &Context, state: &mut HudState<'_>) -> Vec<HudAction> {
     }
 
     actions
+}
+
+fn memo_toast_max_width(viewport_w: f32) -> f32 {
+    let available = (viewport_w - 32.0).max(240.0);
+    (viewport_w * 0.46).clamp(320.0, 960.0).min(available)
+}
+
+fn draw_memo_toast(ctx: &Context, viewport_w: f32, memo: &str) {
+    let max_box_w = memo_toast_max_width(viewport_w);
+    let frame = Frame::new()
+        .fill(BG_PANEL_DEEP)
+        .stroke(Stroke::new(1.2, COL_WORKING))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(14, 7));
+    let frame_margin_x = frame.total_margin().sum().x;
+    let max_text_w = (max_box_w - frame_margin_x).max(160.0);
+    let font_id = FontId::monospace(12.5);
+    let text_color = Color32::from_rgb(240, 224, 174);
+
+    // Measure the exact text width up to `max_text_w` so the toast hugs short messages,
+    // expands cleanly for longer memos without egui's persisted Area size ever trapping it
+    // narrow, and stays pixel-centered across resizes.
+    let measured_w = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout(memo.to_owned(), font_id.clone(), text_color, max_text_w)
+            .size()
+            .x
+    });
+    let text_w = (measured_w.ceil() + 2.0).min(max_text_w);
+    let box_w = (text_w + frame_margin_x).min(max_box_w);
+
+    egui::Area::new(egui::Id::unique("memo_toast"))
+        .fade_in(false)
+        .interactable(false)
+        .constrain(false)
+        .fixed_pos(Pos2::new((viewport_w - box_w) * 0.5, 14.0))
+        .default_width(box_w)
+        .show(ctx, |ui| {
+            ui.set_width(box_w);
+            frame.show(ui, |ui| {
+                ui.set_width(text_w);
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(memo)
+                                .font(font_id)
+                                .color(text_color),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+        });
 }
 
 fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<HudAction>) {
@@ -1268,9 +1305,10 @@ fn build_hud_exclusion_rects(
         ));
     }
     if has_memo_toast {
+        let half_w = memo_toast_max_width(viewport_w) * 0.5 + 8.0;
         rects.push(egui::Rect::from_min_max(
-            Pos2::new((viewport_w * 0.5 - 275.0).max(0.0), 0.0),
-            Pos2::new((viewport_w * 0.5 + 275.0).min(viewport_w), 58.0),
+            Pos2::new((viewport_w * 0.5 - half_w).max(0.0), 0.0),
+            Pos2::new((viewport_w * 0.5 + half_w).min(viewport_w), 64.0),
         ));
     }
     rects
@@ -3092,6 +3130,152 @@ mod tests {
         assert!(
             hud.iter().all(|r| !r.contains(old_horizontal_spot)),
             "vacated horizontal bar space {old_horizontal_spot:?} should no longer be excluded"
+        );
+    }
+
+    #[test]
+    fn memo_toast_scales_with_viewport_and_expands_after_short_messages() {
+        let ctx = egui::Context::default();
+        configure_retro_style(&ctx);
+
+        // Verify responsive max width across common viewport sizes.
+        assert!(
+            memo_toast_max_width(1920.0) > 850.0 && memo_toast_max_width(1920.0) <= 920.0,
+            "1080p max width should be ~46% of screen (~883px), got {}",
+            memo_toast_max_width(1920.0)
+        );
+        assert!(
+            memo_toast_max_width(1920.0) > memo_toast_max_width(1440.0),
+            "1080p toast max width should be wider than 1440px"
+        );
+        assert!(
+            memo_toast_max_width(1440.0) > memo_toast_max_width(1280.0),
+            "1440px toast max width should be wider than 1280px"
+        );
+        assert_eq!(memo_toast_max_width(2560.0), 960.0);
+        assert!(memo_toast_max_width(300.0) <= 268.0);
+
+        fn find_toast_frame_rect(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::Rect> {
+            fn walk(shape: &egui::epaint::Shape) -> Option<egui::Rect> {
+                match shape {
+                    egui::epaint::Shape::Rect(rs)
+                        if rs.fill == BG_PANEL_DEEP && rs.stroke.color == COL_WORKING =>
+                    {
+                        Some(rs.rect)
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(walk),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| walk(&c.shape))
+        }
+
+        fn render_toast_frames(
+            ctx: &egui::Context,
+            viewport_w: f32,
+            viewport_h: f32,
+            memo: &str,
+            frames: usize,
+        ) -> egui::Rect {
+            let mut rect = None;
+            for _ in 0..frames {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(viewport_w, viewport_h),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw_input, |ui| {
+                    draw_memo_toast(ui.ctx(), viewport_w, memo);
+                });
+                output.textures_delta.clear();
+                rect = find_toast_frame_rect(&output.shapes);
+            }
+            rect.expect("memo toast frame rect should be painted")
+        }
+
+        // 1. Render a very short toast first (previously this permanently shrunk egui's Area).
+        //    First two frames warm up egui's initial Area sizing pass.
+        let short_rect = render_toast_frames(&ctx, 1920.0, 1080.0, "CAMERA MODE: ISO", 2);
+        assert!(
+            short_rect.width() < 220.0,
+            "short toast should stay snugly fitted, got {short_rect:?}"
+        );
+        assert!(
+            (short_rect.center().x - 960.0).abs() <= 1.5,
+            "short toast should be horizontally centered at 960px, got {short_rect:?}"
+        );
+
+        // 2. Render every ambient memo on a single frame right after the short toast at both
+        //    1440x810 and 1920x1080 — each must expand immediately and fit on a single line.
+        for &(vw, vh) in &[(1440.0, 810.0), (1920.0, 1080.0)] {
+            for seed in 0..6 {
+                let ambient = mid_core::dialogue::pick_ambient_memo(seed);
+                let rect = render_toast_frames(&ctx, vw, vh, ambient, 1);
+                assert!(
+                    rect.height() < 42.0,
+                    "ambient memo {seed} ({ambient:?}) should fit on one line at {vw}x{vh}, got {rect:?}"
+                );
+                assert!(
+                    (rect.center().x - vw * 0.5).abs() <= 1.5,
+                    "ambient memo {seed} should stay centered at {vw}x{vh}, got {rect:?}"
+                );
+            }
+        }
+
+        // 3. Render a ~108-char toast at 1280x720 (wraps), then immediately maximize to 1920x1080
+        //    on the next single frame — must expand to a single line clear of side HUD panels.
+        let long_1080p = "MEMO: Quarterly synergy audit confirmed all 1080p executive banners now enjoy generous horizontal clearance.";
+        let wrapped_720p = render_toast_frames(&ctx, 1280.0, 720.0, long_1080p, 1);
+        assert!(
+            wrapped_720p.width() <= memo_toast_max_width(1280.0) + 2.0,
+            "720p toast should respect 1280px max width, got {wrapped_720p:?}"
+        );
+        assert!(
+            wrapped_720p.height() > 42.0,
+            "108-char toast should wrap cleanly at 1280px, got {wrapped_720p:?}"
+        );
+
+        let long_rect = render_toast_frames(&ctx, 1920.0, 1080.0, long_1080p, 1);
+        assert!(
+            long_rect.width() > 740.0 && long_rect.width() <= memo_toast_max_width(1920.0) + 2.0,
+            "long toast should use wider 1080p budget cleanly, got {long_rect:?}"
+        );
+        assert!(
+            long_rect.height() < 42.0,
+            "~108-char toast should fit on one line on a maximized 1080p monitor, got {long_rect:?}"
+        );
+        assert!(
+            (long_rect.center().x - 960.0).abs() <= 1.5,
+            "1080p toast should stay horizontally centered on resize frame, got {long_rect:?}"
+        );
+        assert!(
+            long_rect.left() > 476.0 && long_rect.right() < 1920.0 - 296.0,
+            "1080p toast {long_rect:?} must stay clear of top-left and top-right HUD panels"
+        );
+
+        // 4. Verify an extra-long toast wraps cleanly inside the max width instead of overflowing.
+        let huge = "FACILITIES NOTICE: ".to_string() + &"Please remain compliant and productive. ".repeat(5);
+        let huge_rect = render_toast_frames(&ctx, 1920.0, 1080.0, &huge, 1);
+        assert!(
+            huge_rect.width() <= memo_toast_max_width(1920.0) + 2.0,
+            "extra-long toast should cap at memo_toast_max_width, got {huge_rect:?}"
+        );
+        assert!(
+            huge_rect.height() > 42.0,
+            "extra-long toast should wrap cleanly onto multiple lines, got {huge_rect:?}"
+        );
+        assert!(
+            (huge_rect.center().x - 960.0).abs() <= 1.5,
+            "wrapped toast should remain horizontally centered, got {huge_rect:?}"
+        );
+
+        // 5. Verify HUD exclusion rect covers the single-line toast at 1080p.
+        let hud_1080p = build_hud_exclusion_rects(1920.0, 1080.0, true, true);
+        assert!(
+            hud_1080p.iter().any(|r| r.contains_rect(long_rect)),
+            "HUD exclusions {hud_1080p:?} must contain 1080p toast rect {long_rect:?}"
         );
     }
 }
