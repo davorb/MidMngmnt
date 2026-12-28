@@ -71,6 +71,8 @@ pub struct CreateCardForm {
     pub est_vram_gb_str: String,
     pub max_runtime_mins_str: String,
     pub max_idle_mins_str: String,
+    pub max_tokens_str: String,
+    pub max_cost_usd_str: String,
     pub verify_commands_text: String,
     pub validation_error: Option<String>,
 }
@@ -92,6 +94,8 @@ impl Default for CreateCardForm {
             est_vram_gb_str: String::new(),
             max_runtime_mins_str: String::new(),
             max_idle_mins_str: String::new(),
+            max_tokens_str: String::new(),
+            max_cost_usd_str: String::new(),
             verify_commands_text: String::new(),
             validation_error: None,
         }
@@ -165,6 +169,20 @@ impl CreateCardForm {
                 return None;
             }
         };
+        let max_tokens = match parse_optional_u64_override(&self.max_tokens_str) {
+            Ok(v) => v,
+            Err(err) => {
+                self.validation_error = Some(format!("Max tokens: {err}"));
+                return None;
+            }
+        };
+        let max_cost_usd = match parse_optional_cost_override(&self.max_cost_usd_str) {
+            Ok(v) => v,
+            Err(err) => {
+                self.validation_error = Some(format!("Max cost USD: {err}"));
+                return None;
+            }
+        };
         let base_branch = if self.base_branch.trim().is_empty() {
             "main".to_string()
         } else {
@@ -199,8 +217,8 @@ impl CreateCardForm {
             guardrails: GuardrailOverrides {
                 max_runtime_secs,
                 max_idle_secs,
-                max_tokens: None,
-                max_cost_usd: None,
+                max_tokens,
+                max_cost_usd,
             },
             verification_commands: (!parsed_verify_cmds.is_empty()).then_some(parsed_verify_cmds),
         })
@@ -218,6 +236,32 @@ pub fn parse_optional_minutes_override(raw: &str) -> Result<Option<u64>, String>
         Ok(0) => Ok(Some(0)),
         Ok(mins) => Ok(Some(mins.saturating_mul(60))),
         Err(_) => Err("enter blank (board default), 0 (unlimited), or minutes".to_string()),
+    }
+}
+
+/// Parse an optional integer token cap (`""` => inherit `None`, `"0"` => explicit unlimited `Some(0)`,
+/// positive integer `N` => `Some(N)`).
+pub fn parse_optional_u64_override(raw: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim().replace([',', '_'], "");
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(v) => Ok(Some(v)),
+        Err(_) => Err("enter blank (board default), 0 (unlimited), or token count".to_string()),
+    }
+}
+
+/// Parse an optional USD cost cap (`""` => inherit `None`, `"0"` => explicit unlimited `Some(0.0)`,
+/// positive float `N` => `Some(N)`). Accepts an optional leading `$`.
+pub fn parse_optional_cost_override(raw: &str) -> Result<Option<f64>, String> {
+    let trimmed = raw.trim().trim_start_matches('$').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(Some(v)),
+        _ => Err("enter blank (board default), 0 (unlimited), or USD amount (e.g. 2.50)".to_string()),
     }
 }
 
@@ -420,6 +464,8 @@ pub struct KanbanUiState {
     pub guardrails_modal_open: bool,
     pub guardrails_runtime_mins_input: String,
     pub guardrails_idle_mins_input: String,
+    pub guardrails_tokens_input: String,
+    pub guardrails_cost_usd_input: String,
     pub guardrails_error: Option<String>,
     pub gate_config_modal_open: bool,
     pub gate_config_form: GateConfigForm,
@@ -1546,6 +1592,46 @@ fn draw_kanban_column(
                                             TEXT_MUTED,
                                         );
                                     }
+                                    if let Some(cost) = card.telemetry.cost_usd {
+                                        let cost_col = if let Some(cap) = eff.max_cost_usd
+                                            && cap > 0.0
+                                        {
+                                            let pct = (cost / cap) * 100.0;
+                                            if pct >= 85.0 {
+                                                COL_RED
+                                            } else if pct >= 60.0 {
+                                                COL_PROG
+                                            } else {
+                                                COL_DONE
+                                            }
+                                        } else {
+                                            COL_DONE
+                                        };
+                                        let cost_lbl = if let Some(cap) = eff.max_cost_usd {
+                                            format!("${cost:.2}/${cap:.2}")
+                                        } else if cost < 0.01 {
+                                            format!("${cost:.4}")
+                                        } else {
+                                            format!("${cost:.2}")
+                                        };
+                                        mini_tag(ui, &cost_lbl, cost_col);
+                                    } else if let Some(tok) = card.telemetry.total_tokens() {
+                                        let tok_col = if let Some(cap) = eff.max_tokens
+                                            && cap > 0
+                                        {
+                                            let pct = (tok as f64 / cap as f64) * 100.0;
+                                            if pct >= 85.0 {
+                                                COL_RED
+                                            } else if pct >= 60.0 {
+                                                COL_PROG
+                                            } else {
+                                                TEXT_SECONDARY
+                                            }
+                                        } else {
+                                            TEXT_SECONDARY
+                                        };
+                                        mini_tag(ui, &format!("{tok} tok"), tok_col);
+                                    }
                                 });
                             })
                             .response;
@@ -2232,16 +2318,42 @@ fn draw_card_inspector(
                             idle_cap_lbl
                         ),
                     );
-                    let tok_cost_str = match (
-                        card.telemetry.total_tokens(),
-                        card.telemetry.cost_usd,
-                    ) {
-                        (Some(t), Some(c)) => format!("{t} tokens | ${c:.4}"),
-                        (Some(t), None) => format!("{t} tokens"),
-                        (None, Some(c)) => format!("${c:.4}"),
-                        (None, None) => "n/a (telemetry hook ready)".to_string(),
+                    let tok_cap_lbl = eff_g
+                        .max_tokens
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "unlimited".to_string());
+                    let tok_src = if card.guardrails.max_tokens.is_some() {
+                        "card override"
+                    } else {
+                        "board default"
                     };
-                    kv_row(ui, "TOKENS / COST", &tok_cost_str);
+                    let tok_str = match (
+                        card.telemetry.input_tokens,
+                        card.telemetry.output_tokens,
+                        card.telemetry.total_tokens(),
+                    ) {
+                        (Some(i), Some(o), Some(t)) => {
+                            format!("{t} total ({i} in / {o} out; cap: {tok_cap_lbl}, {tok_src})")
+                        }
+                        (_, _, Some(t)) => format!("{t} total (cap: {tok_cap_lbl}, {tok_src})"),
+                        _ => format!("awaiting telemetry (cap: {tok_cap_lbl}, {tok_src})"),
+                    };
+                    kv_row(ui, "TOKENS", &tok_str);
+
+                    let cost_cap_lbl = eff_g
+                        .max_cost_usd
+                        .map(|v| format!("${v:.2}"))
+                        .unwrap_or_else(|| "unlimited".to_string());
+                    let cost_src = if card.guardrails.max_cost_usd.is_some() {
+                        "card override"
+                    } else {
+                        "board default"
+                    };
+                    let cost_str = match card.telemetry.cost_usd {
+                        Some(c) => format!("${c:.4} (cap: {cost_cap_lbl}, {cost_src})"),
+                        None => format!("awaiting telemetry (cap: {cost_cap_lbl}, {cost_src})"),
+                    };
+                    kv_row(ui, "EST. COST", &cost_str);
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -2833,22 +2945,42 @@ fn draw_create_card_modal(
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            field_label(ui, "MAX ACTIVE MIN (OPT):");
+                            field_label(ui, "MAX ACTIVE (m):");
                             ui.add(
                                 TextEdit::singleline(&mut form.max_runtime_mins_str)
-                                    .desired_width(160.0)
-                                    .font(FontId::monospace(11.5))
-                                    .hint_text("default (0=off)"),
+                                    .desired_width(98.0)
+                                    .font(FontId::monospace(11.0))
+                                    .hint_text("def (0=off)"),
                             );
                         });
-                        ui.add_space(16.0);
+                        ui.add_space(8.0);
                         ui.vertical(|ui| {
-                            field_label(ui, "MAX IDLE MIN (OPT):");
+                            field_label(ui, "MAX IDLE (m):");
                             ui.add(
                                 TextEdit::singleline(&mut form.max_idle_mins_str)
-                                    .desired_width(160.0)
-                                    .font(FontId::monospace(11.5))
-                                    .hint_text("default (0=off)"),
+                                    .desired_width(98.0)
+                                    .font(FontId::monospace(11.0))
+                                    .hint_text("def (0=off)"),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            field_label(ui, "MAX TOKENS:");
+                            ui.add(
+                                TextEdit::singleline(&mut form.max_tokens_str)
+                                    .desired_width(106.0)
+                                    .font(FontId::monospace(11.0))
+                                    .hint_text("def (0=off)"),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            field_label(ui, "MAX COST ($):");
+                            ui.add(
+                                TextEdit::singleline(&mut form.max_cost_usd_str)
+                                    .desired_width(98.0)
+                                    .font(FontId::monospace(11.0))
+                                    .hint_text("e.g. 2.50"),
                             );
                         });
                     });
@@ -4589,8 +4721,19 @@ fn guardrails_header_control(
         .max_idle_secs
         .map(format_guardrail_duration)
         .unwrap_or_else(|| "OFF".to_string());
-    let lbl = format!("CAP: RUN {run_str} · IDL {idle_str}");
-    let accent = if policy.max_runtime_secs.is_some() || policy.max_idle_secs.is_some() {
+    let mut parts = vec![format!("RUN {run_str}"), format!("IDL {idle_str}")];
+    if let Some(tok) = policy.max_tokens {
+        parts.push(format!("TOK {tok}"));
+    }
+    if let Some(cost) = policy.max_cost_usd {
+        parts.push(format!("${cost:.2}"));
+    }
+    let lbl = format!("CAP: {}", parts.join(" · "));
+    let accent = if policy.max_runtime_secs.is_some()
+        || policy.max_idle_secs.is_some()
+        || policy.max_tokens.is_some()
+        || policy.max_cost_usd.is_some()
+    {
         COL_PHOSPHOR
     } else {
         TEXT_MUTED
@@ -4608,7 +4751,7 @@ fn guardrails_header_control(
             .corner_radius(CornerRadius::same(2)),
         )
         .on_hover_text(
-            "Configure board-wide active runtime and idle guardrails (click to edit). Tripped guardrails terminate the session and pause for human review with zero auto-retry.",
+            "Configure board-wide active runtime, idle, token, and USD spend guardrails (click to edit). Tripped guardrails terminate the session and pause for human review with zero auto-retry.",
         )
         .clicked()
     {
@@ -4621,6 +4764,14 @@ fn guardrails_header_control(
         ui_state.guardrails_idle_mins_input = policy
             .max_idle_secs
             .map(|s| s.div_ceil(60).to_string())
+            .unwrap_or_else(|| "0".to_string());
+        ui_state.guardrails_tokens_input = policy
+            .max_tokens
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "0".to_string());
+        ui_state.guardrails_cost_usd_input = policy
+            .max_cost_usd
+            .map(|c| format!("{c:.2}"))
             .unwrap_or_else(|| "0".to_string());
     }
 }
@@ -4690,6 +4841,24 @@ fn draw_guardrails_modal(
                             .font(FontId::monospace(11.5))
                             .hint_text("0 (recommended for idle agents)"),
                     );
+                    ui.add_space(6.0);
+
+                    field_label(ui, "MAX TOTAL TOKENS PER CARD (0 OR BLANK = OFF):");
+                    ui.add(
+                        TextEdit::singleline(&mut ui_state.guardrails_tokens_input)
+                            .desired_width(200.0)
+                            .font(FontId::monospace(11.5))
+                            .hint_text("e.g. 500000"),
+                    );
+                    ui.add_space(6.0);
+
+                    field_label(ui, "MAX ESTIMATED USD SPEND PER CARD (0 OR BLANK = OFF):");
+                    ui.add(
+                        TextEdit::singleline(&mut ui_state.guardrails_cost_usd_input)
+                            .desired_width(200.0)
+                            .font(FontId::monospace(11.5))
+                            .hint_text("e.g. 5.00"),
+                    );
 
                     if let Some(err) = &ui_state.guardrails_error {
                         ui.add_space(6.0);
@@ -4709,21 +4878,33 @@ fn draw_guardrails_modal(
                             let idl = parse_optional_minutes_override(
                                 &ui_state.guardrails_idle_mins_input,
                             );
-                            match (rt, idl) {
-                                (Ok(r), Ok(i)) => {
+                            let tok =
+                                parse_optional_u64_override(&ui_state.guardrails_tokens_input);
+                            let cost =
+                                parse_optional_cost_override(&ui_state.guardrails_cost_usd_input);
+                            match (rt, idl, tok, cost) {
+                                (Ok(r), Ok(i), Ok(t), Ok(c)) => {
                                     let mut next = current.clone();
                                     next.max_runtime_secs = r.filter(|&v| v > 0);
                                     next.max_idle_secs = i.filter(|&v| v > 0);
+                                    next.max_tokens = t.filter(|&v| v > 0);
+                                    next.max_cost_usd = c.filter(|&v| v.is_finite() && v > 0.0);
                                     actions.push(HudAction::KanbanSetGuardrails(next));
                                     ui_state.guardrails_error = None;
                                     ui_state.guardrails_modal_open = false;
                                 }
-                                (Err(e), _) => {
+                                (Err(e), _, _, _) => {
                                     ui_state.guardrails_error =
                                         Some(format!("Max active runtime: {e}"));
                                 }
-                                (_, Err(e)) => {
+                                (_, Err(e), _, _) => {
                                     ui_state.guardrails_error = Some(format!("Max idle: {e}"));
+                                }
+                                (_, _, Err(e), _) => {
+                                    ui_state.guardrails_error = Some(format!("Max tokens: {e}"));
+                                }
+                                (_, _, _, Err(e)) => {
+                                    ui_state.guardrails_error = Some(format!("Max cost USD: {e}"));
                                 }
                             }
                         }
@@ -5082,16 +5263,31 @@ mod tests {
         assert!(parse_optional_minutes_override("-5").is_err());
         assert!(parse_optional_minutes_override("abc").is_err());
 
+        assert_eq!(parse_optional_u64_override(""), Ok(None));
+        assert_eq!(parse_optional_u64_override("0"), Ok(Some(0)));
+        assert_eq!(parse_optional_u64_override("250,000"), Ok(Some(250_000)));
+        assert!(parse_optional_u64_override("-1").is_err());
+
+        assert_eq!(parse_optional_cost_override(""), Ok(None));
+        assert_eq!(parse_optional_cost_override("0"), Ok(Some(0.0)));
+        assert_eq!(parse_optional_cost_override("$2.50"), Ok(Some(2.5)));
+        assert!(parse_optional_cost_override("-1.0").is_err());
+        assert!(parse_optional_cost_override("nan").is_err());
+
         let mut form = CreateCardForm {
             title: "Guarded card".into(),
             repo_path: "/tmp/repo".into(),
             max_runtime_mins_str: "45".into(),
             max_idle_mins_str: "0".into(),
+            max_tokens_str: "500,000".into(),
+            max_cost_usd_str: "$3.25".into(),
             ..Default::default()
         };
         let req = form.try_build_request().expect("valid guardrail form");
         assert_eq!(req.guardrails.max_runtime_secs, Some(2700));
         assert_eq!(req.guardrails.max_idle_secs, Some(0));
+        assert_eq!(req.guardrails.max_tokens, Some(500_000));
+        assert_eq!(req.guardrails.max_cost_usd, Some(3.25));
 
         form.max_idle_mins_str = "bad".into();
         assert!(form.try_build_request().is_none());

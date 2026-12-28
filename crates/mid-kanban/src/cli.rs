@@ -599,8 +599,14 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                     } else {
                         String::new()
                     };
+                    let usage_str = match (c.telemetry.total_tokens(), c.telemetry.cost_usd) {
+                        (Some(t), Some(cost)) => format!(" tok={t} ${cost:.4}"),
+                        (Some(t), None) => format!(" tok={t}"),
+                        (None, Some(cost)) => format!(" ${cost:.4}"),
+                        (None, None) => String::new(),
+                    };
                     lines.push(format!(
-                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}{}{}{}",
+                        "{}  {:11}  {}  (harness={}, retries={}/{}){}{}{}{}{}{}",
                         c.id,
                         c.status.as_str(),
                         c.title,
@@ -609,6 +615,7 @@ pub fn execute(args: FactoryArgs) -> Result<String> {
                         c.max_retries,
                         owner,
                         dur,
+                        usage_str,
                         blocked,
                         guardrail,
                         attn
@@ -1558,6 +1565,9 @@ fn format_watch_summary(
             "guardrail_tripped={}",
             reconciled.guardrail_tripped.len()
         ));
+    }
+    if !reconciled.usage_synced.is_empty() {
+        parts.push(format!("usage_synced={}", reconciled.usage_synced.len()));
     }
     if !swept.is_empty() {
         parts.push(format!("swept={}", swept.len()));

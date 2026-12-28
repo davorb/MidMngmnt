@@ -339,13 +339,13 @@ pub struct CardTelemetry {
     /// Epoch seconds of the most recent telemetry accumulation tick.
     #[serde(default)]
     pub last_state_at: Option<i64>,
-    /// Optional cumulative input tokens reported for this card (future-ready hook).
+    /// Cumulative input tokens ingested for this card (from harness transcripts/output or manual usage).
     #[serde(default)]
     pub input_tokens: Option<u64>,
-    /// Optional cumulative output tokens reported for this card (future-ready hook).
+    /// Cumulative output tokens ingested for this card (from harness transcripts/output or manual usage).
     #[serde(default)]
     pub output_tokens: Option<u64>,
-    /// Optional cumulative estimated USD cost reported for this card (future-ready hook).
+    /// Cumulative estimated USD cost ingested for this card (from harness transcripts/output or manual usage).
     #[serde(default)]
     pub cost_usd: Option<f64>,
 }

@@ -368,6 +368,7 @@ fn human_only_review_approval_and_rejection_guards() {
 #[derive(Default)]
 struct MockLauncherState {
     sessions: BTreeMap<String, SessionState>,
+    outputs: BTreeMap<String, String>,
     followups: Vec<(String, String)>,
     launched_cmds: Vec<DispatchCommand>,
     next_id: usize,
@@ -381,6 +382,14 @@ struct MockSessionLauncher {
 impl MockSessionLauncher {
     fn set_state(&self, sid: &str, st: SessionState) {
         self.state.lock().unwrap().sessions.insert(sid.to_string(), st);
+    }
+
+    fn set_output(&self, sid: &str, output: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .outputs
+            .insert(sid.to_string(), output.into());
     }
 
     fn followups(&self) -> Vec<(String, String)> {
@@ -443,6 +452,20 @@ impl SessionLauncher for MockSessionLauncher {
             SessionState::Exited { code: Some(137) },
         );
         Ok(())
+    }
+
+    fn read_output(
+        &self,
+        console_session_id: &str,
+        _lines: usize,
+    ) -> Result<Option<String>, KanbanError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .outputs
+            .get(console_session_id)
+            .cloned())
     }
 }
 
@@ -5418,4 +5441,443 @@ fn per_machine_boards_are_strictly_isolated_and_target_machine_exclusively() {
         err.to_string().contains("macbookpro") && err.to_string().contains("refusing local fallback"),
         "expected remote machine exclusivity error, got: {err}"
     );
+}
+
+#[test]
+fn agy_transcript_usage_ingests_idempotently_across_restarts_and_trips_max_cost_kill_switch() {
+    let tmp = TempDir::new("agy-usage-killswitch");
+    let repo = init_temp_git_repo(tmp.path());
+    let brain_dir = tmp.path().join("agy-brain");
+    std::fs::create_dir_all(&brain_dir).unwrap();
+
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let collector = Arc::new(mid_kanban::UsageCollector::new(
+        mid_kanban::UsageDiscoveryConfig::isolated(vec![brain_dir.clone()], vec![], vec![]),
+    ));
+    let dispatcher = FactoryDispatcher::with_usage_collector(
+        Arc::clone(&svc),
+        launcher.clone(),
+        Arc::clone(&collector),
+    );
+
+    let mut req = NewCardRequest::new(
+        "Agy Real Usage Card",
+        "Test agy transcript ingestion",
+        repo.to_string_lossy(),
+    );
+    req.use_worktree = Some(false);
+    req.harness = Some("agy".into());
+    req.guardrails.max_cost_usd = Some(0.10);
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let disp = dispatcher.dispatch_card(&card.id, "w-agy").unwrap();
+    let sid = disp.session.herdr_session_id.clone().unwrap();
+    let t0 = disp.card.telemetry.last_state_at.unwrap();
+
+    // Write a real-format agy transcript.jsonl for this card (cost ~$0.026 < $0.10 cap).
+    let conv_id = "conv-agy-1111";
+    let logs_dir = brain_dir
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let transcript = logs_dir.join("transcript.jsonl");
+    let step0 = serde_json::json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": format!("# MidMngmnt Kanban Software Factory Assignment\n\n- **Card ID:** `{}`\n", card.id),
+    });
+    let step1 = serde_json::json!({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-4-neon-high",
+        "input_tokens": 16211,
+        "cache_read_tokens": 0,
+        "output_tokens": 610,
+    });
+    std::fs::write(&transcript, format!("{step0}\n{step1}\n")).unwrap();
+
+    // First reconcile ingests usage and auto-links harness_session_id.
+    let rec1 = dispatcher
+        .reconcile_active_sessions_at(t0 + 5, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(rec1.usage_synced, vec![card.id.clone()]);
+    assert!(rec1.guardrail_tripped.is_empty());
+
+    let c1 = svc.get_card(&card.id).unwrap();
+    assert_eq!(c1.status, CardStatus::InProgress);
+    assert_eq!(c1.harness_session_id.as_deref(), Some(conv_id));
+    assert_eq!(c1.telemetry.input_tokens, Some(16211));
+    assert_eq!(c1.telemetry.output_tokens, Some(610));
+    let cost1 = c1.telemetry.cost_usd.expect("cost_usd populated");
+    assert!(cost1 > 0.02 && cost1 < 0.05, "unexpected cost1={cost1}");
+
+    // Second reconcile on unchanged transcript must be a complete no-op (zero double counting).
+    let rec2 = dispatcher
+        .reconcile_active_sessions_at(t0 + 10, Duration::from_millis(5))
+        .unwrap();
+    assert!(rec2.usage_synced.is_empty());
+    let c2 = svc.get_card(&card.id).unwrap();
+    assert_eq!(c2.telemetry.input_tokens, c1.telemetry.input_tokens);
+    assert_eq!(c2.telemetry.output_tokens, c1.telemetry.output_tokens);
+    assert!((c2.telemetry.cost_usd.unwrap() - cost1).abs() < 1e-9);
+
+    // Simulate a fresh process restart (brand-new UsageCollector + FactoryDispatcher): must NOT double count!
+    let fresh_collector = Arc::new(mid_kanban::UsageCollector::new(
+        mid_kanban::UsageDiscoveryConfig::isolated(vec![brain_dir.clone()], vec![], vec![]),
+    ));
+    let fresh_dispatcher = FactoryDispatcher::with_usage_collector(
+        Arc::clone(&svc),
+        launcher.clone(),
+        fresh_collector,
+    );
+    let rec3 = fresh_dispatcher
+        .reconcile_active_sessions_at(t0 + 15, Duration::from_millis(5))
+        .unwrap();
+    assert!(rec3.usage_synced.is_empty());
+    let c3 = svc.get_card(&card.id).unwrap();
+    assert_eq!(c3.telemetry.input_tokens, Some(16211));
+    assert_eq!(c3.telemetry.output_tokens, Some(610));
+    assert!((c3.telemetry.cost_usd.unwrap() - cost1).abs() < 1e-9);
+
+    // Append a runaway step pushing estimated spend well above the $0.10 cap (~+$0.50).
+    let step2 = serde_json::json!({
+        "step_index": 6,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-4-neon-high",
+        "input_tokens": 100000,
+        "cache_read_tokens": 20000,
+        "output_tokens": 40000,
+    });
+    std::fs::write(&transcript, format!("{step0}\n{step1}\n{step2}\n")).unwrap();
+
+    let rec4 = fresh_dispatcher
+        .reconcile_active_sessions_at(t0 + 20, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(rec4.usage_synced, vec![card.id.clone()]);
+    assert_eq!(rec4.guardrail_tripped, vec![card.id.clone()]);
+
+    let tripped = svc.get_card(&card.id).unwrap();
+    assert_eq!(tripped.status, CardStatus::Todo);
+    assert!(tripped.needs_human_attention);
+    assert_eq!(tripped.retry_count, 0, "guardrail trip must have zero auto-retry");
+    assert_eq!(tripped.guardrail_kind.as_deref(), Some("max_cost"));
+    assert_eq!(tripped.telemetry.input_tokens, Some(16211 + 100000 + 20000));
+    assert_eq!(tripped.telemetry.output_tokens, Some(610 + 40000));
+    assert!(tripped.telemetry.cost_usd.unwrap() > 0.50);
+    assert!(!launcher.session_state(&sid).unwrap().is_live());
+
+    let evs = svc.list_card_events(&card.id).unwrap();
+    let trip_ev = evs
+        .iter()
+        .find(|e| e.event_type == "guardrail_tripped")
+        .expect("guardrail_tripped event recorded");
+    let payload: serde_json::Value = serde_json::from_str(&trip_ev.payload_json).unwrap();
+    assert_eq!(payload["guardrail"], "max_cost");
+    assert_eq!(payload["input_tokens"], 16211 + 100000 + 20000);
+    assert_eq!(payload["output_tokens"], 610 + 40000);
+}
+
+#[test]
+fn claude_session_jsonl_dedups_blocks_includes_subagents_and_trips_max_tokens_kill_switch() {
+    let tmp = TempDir::new("claude-usage-killswitch");
+    let repo = init_temp_git_repo(tmp.path());
+    let claude_projects = tmp.path().join("claude-projects");
+    std::fs::create_dir_all(&claude_projects).unwrap();
+
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let collector = Arc::new(mid_kanban::UsageCollector::new(
+        mid_kanban::UsageDiscoveryConfig::isolated(vec![], vec![claude_projects.clone()], vec![]),
+    ));
+    let dispatcher =
+        FactoryDispatcher::with_usage_collector(Arc::clone(&svc), launcher.clone(), collector);
+
+    let mut req = NewCardRequest::new(
+        "Claude Token Budget Card",
+        "Test claude JSONL ingestion",
+        repo.to_string_lossy(),
+    );
+    req.use_worktree = Some(true);
+    req.harness = Some("claude".into());
+    req.guardrails.max_tokens = Some(140_000);
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+    let disp = dispatcher.dispatch_card(&card.id, "w-claude").unwrap();
+    let sid = disp.session.herdr_session_id.clone().unwrap();
+    let t0 = disp.card.telemetry.last_state_at.unwrap();
+
+    let slug = mid_kanban::claude_project_slug(&disp.workdir);
+    let proj_dir = claude_projects.join(&slug);
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let session_uuid = "96202cb3-eacf-4005-a033-19accd09cee5";
+    let session_file = proj_dir.join(format!("{session_uuid}.jsonl"));
+
+    // Write 3 rows with the SAME message.id (`msg_01`: thinking + text + tool_use) plus `msg_02`.
+    // Deduplicated total = (2 + 47759 + 166) + (32 + 8889 + 62627 + 1671) = 121,146 (< 140,000 cap).
+    // Without deduping `msg_01`, this would falsely exceed 216,000 and trip prematurely!
+    let msg1_usage = r#"{"input_tokens":2,"cache_creation_input_tokens":47759,"cache_read_input_tokens":0,"output_tokens":166}"#;
+    let msg2_usage = r#"{"input_tokens":32,"cache_creation_input_tokens":8889,"cache_read_input_tokens":62627,"output_tokens":1671}"#;
+    let initial_jsonl = format!(
+        "{{\"type\":\"mode\",\"sessionId\":\"{session_uuid}\"}}\n\
+         {{\"message\":{{\"model\":\"claude-sonnet-4-5\",\"id\":\"msg_01\",\"role\":\"assistant\",\"usage\":{msg1_usage}}}}}\n\
+         {{\"message\":{{\"model\":\"claude-sonnet-4-5\",\"id\":\"msg_01\",\"role\":\"assistant\",\"usage\":{msg1_usage}}}}}\n\
+         {{\"message\":{{\"model\":\"claude-sonnet-4-5\",\"id\":\"msg_01\",\"role\":\"assistant\",\"usage\":{msg1_usage}}}}}\n\
+         {{\"message\":{{\"model\":\"claude-sonnet-4-5\",\"id\":\"msg_02\",\"role\":\"assistant\",\"usage\":{msg2_usage}}}}}\n"
+    );
+    std::fs::write(&session_file, &initial_jsonl).unwrap();
+
+    let rec1 = dispatcher
+        .reconcile_active_sessions_at(t0 + 5, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(rec1.usage_synced, vec![card.id.clone()]);
+    assert!(rec1.guardrail_tripped.is_empty(), "dedup must keep tokens below 140k cap");
+
+    let c1 = svc.get_card(&card.id).unwrap();
+    assert_eq!(c1.status, CardStatus::InProgress);
+    assert_eq!(c1.harness_session_id.as_deref(), Some(session_uuid));
+    assert_eq!(c1.telemetry.input_tokens, Some(47761 + 71548));
+    assert_eq!(c1.telemetry.output_tokens, Some(166 + 1671));
+    assert_eq!(c1.telemetry.total_tokens(), Some(121_146));
+    assert!(c1.telemetry.cost_usd.unwrap() > 0.20);
+
+    // Add a Claude subagent JSONL that pushes cumulative tokens over 140,000 (+25,000 = 146,146).
+    let subagents_dir = proj_dir.join(session_uuid).join("subagents");
+    std::fs::create_dir_all(&subagents_dir).unwrap();
+    let sub_file = subagents_dir.join("agent-sub1.jsonl");
+    std::fs::write(
+        &sub_file,
+        r#"{"message":{"model":"claude-haiku-4-5","id":"msg_sub1","role":"assistant","usage":{"input_tokens":20000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5000}}}"#,
+    )
+    .unwrap();
+
+    let rec2 = dispatcher
+        .reconcile_active_sessions_at(t0 + 10, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(rec2.guardrail_tripped, vec![card.id.clone()]);
+
+    let tripped = svc.get_card(&card.id).unwrap();
+    assert_eq!(tripped.status, CardStatus::Todo);
+    assert!(tripped.needs_human_attention);
+    assert_eq!(tripped.retry_count, 0);
+    assert_eq!(tripped.guardrail_kind.as_deref(), Some("max_tokens"));
+    assert_eq!(tripped.telemetry.total_tokens(), Some(146_146));
+    assert!(!launcher.session_state(&sid).unwrap().is_live());
+}
+
+#[test]
+fn codex_rollout_direct_log_and_console_output_ingest_usage_and_capture_final_spend() {
+    let tmp = TempDir::new("codex-usage-ingestion");
+    let repo = init_temp_git_repo(tmp.path());
+    let codex_home = tmp.path().join("codex-home");
+    let rollout_dir = codex_home.join("sessions").join("2026").join("12").join("28");
+    std::fs::create_dir_all(&rollout_dir).unwrap();
+
+    let mut cfg = test_config(tmp.path());
+    cfg.max_wip = 4;
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let collector = Arc::new(mid_kanban::UsageCollector::new(
+        mid_kanban::UsageDiscoveryConfig::isolated(vec![], vec![], vec![codex_home.clone()]),
+    ));
+    let dispatcher =
+        FactoryDispatcher::with_usage_collector(Arc::clone(&svc), launcher.clone(), collector);
+    let human = ActorKind::human("davor");
+
+    // Card 1: Codex rollout JSONL matched via worktree cwd.
+    let mut r1 = NewCardRequest::new("Codex Rollout Card", "Rollout test", repo.to_string_lossy());
+    r1.use_worktree = Some(true);
+    r1.harness = Some("codex".into());
+    let c1 = svc.create_card(r1, &human).unwrap();
+    let d1 = dispatcher.dispatch_card(&c1.id, "w-codex-1").unwrap();
+    let rollout_path = rollout_dir.join("rollout-2026-12-28-aaa.jsonl");
+    let meta = serde_json::json!({
+        "type": "session_meta",
+        "payload": {
+            "id": "codex-sess-aaa",
+            "cwd": d1.workdir.to_string_lossy(),
+            "model": "gpt-5.3-codex"
+        }
+    });
+    let tok = serde_json::json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {
+                    "input_tokens": 30000,
+                    "cached_input_tokens": 20000,
+                    "output_tokens": 1500,
+                    "total_tokens": 31500
+                }
+            }
+        }
+    });
+    std::fs::write(&rollout_path, format!("{meta}\n{tok}\n")).unwrap();
+
+    // Card 2: Codex direct log file (`<state_dir>/logs/<card_id>.log` with `--json` turn.completed).
+    let mut r2 = NewCardRequest::new("Codex Log Card", "Direct log test", repo.to_string_lossy());
+    r2.use_worktree = Some(false);
+    r2.harness = Some("codex".into());
+    let c2 = svc.create_card(r2, &human).unwrap();
+    let d2 = dispatcher.dispatch_card(&c2.id, "w-codex-2").unwrap();
+    let logs_dir = svc.config().logs_dir();
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join(format!("{}.log", c2.id)),
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12000,\"cached_input_tokens\":8000,\"output_tokens\":600}}\n",
+    )
+    .unwrap();
+
+    // Card 3: Codex console output via `SessionLauncher::read_output` (plain-text ANSI `codex exec`).
+    let mut r3 = NewCardRequest::new("Codex Console Card", "Console test", repo.to_string_lossy());
+    r3.use_worktree = Some(false);
+    r3.harness = Some("codex".into());
+    let c3 = svc.create_card(r3, &human).unwrap();
+    let d3 = dispatcher.dispatch_card(&c3.id, "w-codex-3").unwrap();
+    let sid3 = d3.session.herdr_session_id.clone().unwrap();
+    launcher.set_output(
+        &sid3,
+        "\x1b[1mOpenAI Codex\x1b[0m\nmodel: o3\nToken usage: total=15,000 input=12,500 (+ 5,000 cached) output=2,500\n",
+    );
+
+    let t0 = d1
+        .card
+        .telemetry
+        .last_state_at
+        .unwrap()
+        .max(d2.card.telemetry.last_state_at.unwrap())
+        .max(d3.card.telemetry.last_state_at.unwrap());
+    let rec = dispatcher
+        .reconcile_active_sessions_at(t0 + 5, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(rec.usage_synced.len(), 3);
+
+    let after1 = svc.get_card(&c1.id).unwrap();
+    assert_eq!(after1.telemetry.input_tokens, Some(30000));
+    assert_eq!(after1.telemetry.output_tokens, Some(1500));
+    assert!(after1.telemetry.cost_usd.unwrap() > 0.03);
+
+    let after2 = svc.get_card(&c2.id).unwrap();
+    assert_eq!(after2.telemetry.input_tokens, Some(12000));
+    assert_eq!(after2.telemetry.output_tokens, Some(600));
+    assert!(after2.telemetry.cost_usd.unwrap() > 0.01);
+
+    let after3 = svc.get_card(&c3.id).unwrap();
+    assert_eq!(after3.telemetry.input_tokens, Some(12500));
+    assert_eq!(after3.telemetry.output_tokens, Some(2500));
+    assert!(after3.telemetry.cost_usd.unwrap() > 0.03);
+
+    // Update Card 1 rollout with final turn right before `submit_review`, and verify submit_review captures it!
+    let tok_final = serde_json::json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {
+                    "input_tokens": 45000,
+                    "cached_input_tokens": 30000,
+                    "output_tokens": 2500,
+                    "total_tokens": 47500
+                }
+            }
+        }
+    });
+    std::fs::write(&rollout_path, format!("{meta}\n{tok}\n{tok_final}\n")).unwrap();
+    let rev = dispatcher
+        .submit_review(&c1.id, &ActorKind::agent("w-codex-1"), "Done", None)
+        .unwrap();
+    assert_eq!(rev.card.status, CardStatus::InReview);
+    assert_eq!(rev.card.telemetry.input_tokens, Some(45000));
+    assert_eq!(rev.card.telemetry.output_tokens, Some(2500));
+
+    let approved = dispatcher.approve(&c1.id, &human, Some("LGTM")).unwrap();
+    assert_eq!(approved.card.status, CardStatus::Done);
+    assert_eq!(approved.card.telemetry.total_tokens(), Some(47500));
+    assert!(approved.card.telemetry.cost_usd.unwrap() > 0.05);
+}
+
+#[test]
+fn multi_attempt_transcripts_and_manual_usage_accumulate_without_clobbering() {
+    let tmp = TempDir::new("multi-source-usage");
+    let repo = init_temp_git_repo(tmp.path());
+    let brain_dir = tmp.path().join("agy-brain");
+    std::fs::create_dir_all(&brain_dir).unwrap();
+
+    let cfg = test_config(tmp.path());
+    let svc = Arc::new(
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap(),
+    );
+    let launcher = Arc::new(MockSessionLauncher::default());
+    let collector = Arc::new(mid_kanban::UsageCollector::new(
+        mid_kanban::UsageDiscoveryConfig::isolated(vec![brain_dir.clone()], vec![], vec![]),
+    ));
+    let dispatcher =
+        FactoryDispatcher::with_usage_collector(Arc::clone(&svc), launcher, collector);
+
+    let mut req = NewCardRequest::new("Multi-attempt Card", "Spec", repo.to_string_lossy());
+    req.use_worktree = Some(false);
+    req.harness = Some("agy".into());
+    let card = svc.create_card(req, &ActorKind::human("davor")).unwrap();
+
+    // Manual baseline usage recorded via CLI/service.
+    svc.record_usage(
+        &card.id,
+        &ActorKind::agent("manual"),
+        Some(1_000),
+        Some(200),
+        Some(0.05),
+    )
+    .unwrap();
+
+    // Two distinct agy conversations for the same card (e.g. attempt 1 + retry attempt 2).
+    for (conv_id, inp, outp) in [("conv-a1", 5_000u64, 500u64), ("conv-a2", 8_000u64, 700u64)] {
+        let dir = brain_dir
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l0 = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": format!("- **Card ID:** `{}`", card.id),
+        });
+        let l1 = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-4-neon-high",
+            "input_tokens": inp,
+            "cache_read_tokens": 0,
+            "output_tokens": outp,
+        });
+        std::fs::write(dir.join("transcript.jsonl"), format!("{l0}\n{l1}\n")).unwrap();
+    }
+
+    let (synced1, changed1) = dispatcher.sync_card_usage(&card.id).unwrap();
+    assert!(changed1);
+    assert_eq!(synced1.telemetry.input_tokens, Some(1_000 + 5_000 + 8_000));
+    assert_eq!(synced1.telemetry.output_tokens, Some(200 + 500 + 700));
+    assert!(synced1.telemetry.cost_usd.unwrap() > 0.05);
+
+    // Second sync is idempotent.
+    let (synced2, changed2) = dispatcher.sync_card_usage(&card.id).unwrap();
+    assert!(!changed2);
+    assert_eq!(synced2.telemetry.input_tokens, synced1.telemetry.input_tokens);
+    assert_eq!(synced2.telemetry.output_tokens, synced1.telemetry.output_tokens);
+    assert!((synced2.telemetry.cost_usd.unwrap() - synced1.telemetry.cost_usd.unwrap()).abs() < 1e-9);
 }

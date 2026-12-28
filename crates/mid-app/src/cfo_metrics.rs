@@ -51,6 +51,9 @@ pub struct HarnessPerformance {
     pub active_secs: u64,
     pub idle_secs: u64,
     pub guardrail_trips: usize,
+    pub total_tokens: Option<u64>,
+    pub total_cost_usd: Option<f64>,
+    pub avg_cost_per_done: Option<f64>,
 }
 
 /// Compact row for recently completed Kanban deliverables.
@@ -63,6 +66,7 @@ pub struct CompletedCardRow {
     pub lead_secs: Option<f64>,
     pub active_secs: u64,
     pub idle_secs: u64,
+    pub total_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
     pub retries: u32,
     pub completed_at: i64,
@@ -111,6 +115,8 @@ pub struct TicketAnalytics {
     pub active_ratio_pct: Option<f64>,
     pub total_tokens: Option<u64>,
     pub total_cost_usd: Option<f64>,
+    pub avg_tokens_per_done: Option<u64>,
+    pub avg_cost_per_done: Option<f64>,
     pub total_retries: u32,
     pub avg_retries_per_done: f64,
     pub factory_merges_today: usize,
@@ -302,6 +308,10 @@ pub fn compute_cfo_report(
     let mut any_tokens = false;
     let mut sum_cost_usd: f64 = 0.0;
     let mut any_cost = false;
+    let mut done_tokens_sum: u64 = 0;
+    let mut done_tokens_count: usize = 0;
+    let mut done_cost_sum: f64 = 0.0;
+    let mut done_cost_count: usize = 0;
 
     #[derive(Default)]
     struct HarnessAccum {
@@ -317,6 +327,12 @@ pub fn compute_cfo_report(
         active_secs: u64,
         idle_secs: u64,
         guardrail_trips: usize,
+        tokens_sum: u64,
+        any_tokens: bool,
+        cost_sum: f64,
+        any_cost: bool,
+        done_cost_sum: f64,
+        done_cost_count: usize,
     }
     let mut harness_map: BTreeMap<String, HarnessAccum> = BTreeMap::new();
     let mut approved_total = 0usize;
@@ -378,11 +394,33 @@ pub fn compute_cfo_report(
             .idle_secs
             .saturating_add(card.telemetry.idle_secs)
             .saturating_add(card.telemetry.blocked_secs);
+        if let Some(tok) = card.telemetry.total_tokens() {
+            h_entry.tokens_sum = h_entry.tokens_sum.saturating_add(tok);
+            h_entry.any_tokens = true;
+        }
+        if let Some(cost) = card.telemetry.cost_usd
+            && cost.is_finite()
+        {
+            h_entry.cost_sum += cost;
+            h_entry.any_cost = true;
+        }
         match card.status {
             CardStatus::Done => {
                 h_entry.done += 1;
                 h_entry.done_retries_sum =
                     h_entry.done_retries_sum.saturating_add(card.retry_count);
+                if let Some(tok) = card.telemetry.total_tokens() {
+                    done_tokens_sum = done_tokens_sum.saturating_add(tok);
+                    done_tokens_count += 1;
+                }
+                if let Some(cost) = card.telemetry.cost_usd
+                    && cost.is_finite()
+                {
+                    done_cost_sum += cost;
+                    done_cost_count += 1;
+                    h_entry.done_cost_sum += cost;
+                    h_entry.done_cost_count += 1;
+                }
             }
             CardStatus::InProgress => h_entry.in_progress += 1,
             CardStatus::InReview => h_entry.in_review += 1,
@@ -536,6 +574,7 @@ pub fn compute_cfo_report(
                     .telemetry
                     .idle_secs
                     .saturating_add(card.telemetry.blocked_secs),
+                total_tokens: card.telemetry.total_tokens(),
                 cost_usd: card.telemetry.cost_usd,
                 retries: card.retry_count,
                 completed_at: done_ts,
@@ -598,6 +637,10 @@ pub fn compute_cfo_report(
     };
     tickets.total_tokens = any_tokens.then_some(sum_tokens);
     tickets.total_cost_usd = any_cost.then_some(sum_cost_usd);
+    tickets.avg_tokens_per_done = (done_tokens_count > 0)
+        .then(|| done_tokens_sum / (done_tokens_count as u64));
+    tickets.avg_cost_per_done =
+        (done_cost_count > 0).then(|| done_cost_sum / (done_cost_count as f64));
 
     let mut harness_stats: Vec<HarnessPerformance> = harness_map
         .into_iter()
@@ -622,6 +665,10 @@ pub fn compute_cfo_report(
             active_secs: acc.active_secs,
             idle_secs: acc.idle_secs,
             guardrail_trips: acc.guardrail_trips,
+            total_tokens: acc.any_tokens.then_some(acc.tokens_sum),
+            total_cost_usd: acc.any_cost.then_some(acc.cost_sum),
+            avg_cost_per_done: (acc.done_cost_count > 0)
+                .then(|| acc.done_cost_sum / (acc.done_cost_count as f64)),
         })
         .collect();
     harness_stats.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.harness.cmp(&b.harness)));
@@ -852,7 +899,28 @@ fn generate_executive_insights(
         }
     }
 
-    // 4. Top blocking category if friction exists
+    // 4. Spend & cost-per-ticket insight when token/cost telemetry is populated
+    if let Some(total_spend) = tickets.total_cost_usd
+        && total_spend > 0.0
+    {
+        let per_done = tickets
+            .avg_cost_per_done
+            .map(|c| format!(" (avg ${c:.3}/done ticket)"))
+            .unwrap_or_default();
+        let tok_note = tickets
+            .total_tokens
+            .map(|t| format!(" across {t} tokens"))
+            .unwrap_or_default();
+        out.push(ExecutiveInsight {
+            tone: InsightTone::Neutral,
+            tag: "SPEND".to_string(),
+            message: format!(
+                "Tracked agent spend is ${total_spend:.3}{per_done}{tok_note}."
+            ),
+        });
+    }
+
+    // 5. Top blocking category if friction exists
     if let Some((top_kind, count)) = tickets.blocked_by_kind.first()
         && *count >= 2
     {
@@ -1367,10 +1435,16 @@ mod tests {
         assert_eq!(report.tickets.total_blocked_secs, 120);
         assert_eq!(report.tickets.total_tokens, Some(12_500));
         assert!((report.tickets.total_cost_usd.unwrap() - 0.42).abs() < 1e-6);
+        assert_eq!(report.tickets.avg_tokens_per_done, Some(12_500));
+        assert!((report.tickets.avg_cost_per_done.unwrap() - 0.42).abs() < 1e-6);
         assert_eq!(report.tickets.harness_stats[0].guardrail_trips, 1);
         assert_eq!(report.tickets.harness_stats[0].active_secs, 4_020);
+        assert_eq!(report.tickets.harness_stats[0].total_tokens, Some(12_500));
+        assert!((report.tickets.harness_stats[0].total_cost_usd.unwrap() - 0.42).abs() < 1e-6);
+        assert!((report.tickets.harness_stats[0].avg_cost_per_done.unwrap() - 0.42).abs() < 1e-6);
         assert_eq!(report.tickets.recent_completed[0].active_secs, 420);
         assert_eq!(report.tickets.recent_completed[0].idle_secs, 180);
+        assert_eq!(report.tickets.recent_completed[0].total_tokens, Some(12_500));
         assert_eq!(report.tickets.recent_completed[0].cost_usd, Some(0.42));
         assert!(
             report

@@ -5,6 +5,7 @@ use crate::model::{
     ReviewStage, SweepOutcome, TelemetryState, UpdateCardRequest,
 };
 use crate::resources::{GateDecision, ResourceSnapshot, evaluate_resource_gate};
+use crate::usage::UsageSnapshot;
 use crate::verify::{VerificationCommand, VerificationConfig};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -2354,6 +2355,188 @@ impl KanbanStore {
         Ok(updated)
     }
 
+    /// Idempotently synchronize cumulative token/cost telemetry observed from an external
+    /// harness source (`agy` transcript, `claude` session JSONL, or `codex` rollout/output).
+    ///
+    /// Tracks per-`(card_id, source_key)` high-water marks in `card_usage_sources` so repeated
+    /// reconciliation passes or process restarts never double-count usage, while multiple
+    /// sessions/retries on the same card accumulate cleanly onto `cards.{input_tokens,output_tokens,cost_usd}`
+    /// without clobbering manual `record_usage` adjustments.
+    ///
+    /// Returns `(card, changed)` where `changed` is `true` when new usage or a session link was persisted.
+    pub fn sync_usage_source(
+        &self,
+        card_id: &str,
+        snapshot: &UsageSnapshot,
+        link_harness_session_id: bool,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<(Card, bool), KanbanError> {
+        let source_key = snapshot.source_key.trim();
+        if source_key.is_empty() {
+            return Err(KanbanError::Validation(
+                "usage source_key cannot be empty".into(),
+            ));
+        }
+        let observed_cost = if snapshot.cost_usd.is_finite() && snapshot.cost_usd >= 0.0 {
+            snapshot.cost_usd
+        } else {
+            0.0
+        };
+        if !snapshot.has_usage() && observed_cost <= 0.0 {
+            let card = self.get_card(card_id)?;
+            return Ok((card, false));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let card = get_card_in_tx(&tx, card_id)?;
+
+        let existing: Option<(i64, i64, i64, i64, f64)> = tx
+            .query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd
+                 FROM card_usage_sources
+                 WHERE card_id = ?1 AND source_key = ?2",
+                params![card_id, source_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        let (prev_in, prev_out, prev_cr, prev_cw, prev_cost) = existing
+            .map(|(i, o, cr, cw, c)| {
+                (
+                    i.max(0) as u64,
+                    o.max(0) as u64,
+                    cr.max(0) as u64,
+                    cw.max(0) as u64,
+                    if c.is_finite() && c >= 0.0 { c } else { 0.0 },
+                )
+            })
+            .unwrap_or((0, 0, 0, 0, 0.0));
+
+        let next_in = snapshot.input_tokens.max(prev_in);
+        let next_out = snapshot.output_tokens.max(prev_out);
+        let next_cr = snapshot.cache_read_tokens.max(prev_cr);
+        let next_cw = snapshot.cache_write_tokens.max(prev_cw);
+        let next_cost = observed_cost.max(prev_cost);
+
+        let delta_in = next_in.saturating_sub(prev_in);
+        let delta_out = next_out.saturating_sub(prev_out);
+        let delta_cost = (next_cost - prev_cost).max(0.0);
+
+        let newly_linked_session = if link_harness_session_id
+            && card.harness_session_id.is_none()
+            && let Some(hsid) = snapshot
+                .harness_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            Some(hsid.to_string())
+        } else {
+            None
+        };
+
+        let is_new_source = existing.is_none();
+        let usage_advanced = delta_in > 0 || delta_out > 0 || delta_cost > 1e-9;
+
+        if !is_new_source && !usage_advanced && newly_linked_session.is_none() {
+            return Ok((card, false));
+        }
+
+        tx.execute(
+            "INSERT INTO card_usage_sources (
+                card_id, source_key, harness, model,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                cost_usd, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(card_id, source_key) DO UPDATE SET
+                harness = excluded.harness,
+                model = COALESCE(excluded.model, card_usage_sources.model),
+                input_tokens = excluded.input_tokens,
+                output_tokens = excluded.output_tokens,
+                cache_read_tokens = excluded.cache_read_tokens,
+                cache_write_tokens = excluded.cache_write_tokens,
+                cost_usd = excluded.cost_usd,
+                updated_at = excluded.updated_at",
+            params![
+                card_id,
+                source_key,
+                snapshot.harness,
+                snapshot.model,
+                next_in as i64,
+                next_out as i64,
+                next_cr as i64,
+                next_cw as i64,
+                next_cost,
+                now,
+            ],
+        )?;
+
+        let new_input = if usage_advanced || card.telemetry.input_tokens.is_some() || next_in > 0 {
+            Some(card.telemetry.input_tokens.unwrap_or(0).saturating_add(delta_in))
+        } else {
+            card.telemetry.input_tokens
+        };
+        let new_output =
+            if usage_advanced || card.telemetry.output_tokens.is_some() || next_out > 0 {
+                Some(card.telemetry.output_tokens.unwrap_or(0).saturating_add(delta_out))
+            } else {
+                card.telemetry.output_tokens
+            };
+        let new_cost = if delta_cost > 0.0 || (is_new_source && next_cost > 0.0) {
+            Some(card.telemetry.cost_usd.unwrap_or(0.0) + delta_cost)
+        } else {
+            card.telemetry.cost_usd
+        };
+        let eff_hsid = newly_linked_session
+            .as_deref()
+            .or(card.harness_session_id.as_deref());
+
+        tx.execute(
+            "UPDATE cards SET
+                input_tokens = ?1,
+                output_tokens = ?2,
+                cost_usd = ?3,
+                harness_session_id = ?4,
+                updated_at = ?5
+             WHERE id = ?6",
+            params![
+                new_input.map(|v| v as i64),
+                new_output.map(|v| v as i64),
+                new_cost,
+                eff_hsid,
+                now,
+                card_id,
+            ],
+        )?;
+
+        if is_new_source {
+            insert_event(
+                &tx,
+                card_id,
+                actor,
+                "usage_source_linked",
+                &json!({
+                    "source_key": source_key,
+                    "harness": snapshot.harness,
+                    "model": snapshot.model,
+                    "harness_session_id": newly_linked_session,
+                    "input_tokens": next_in,
+                    "output_tokens": next_out,
+                    "cache_read_tokens": next_cr,
+                    "cache_write_tokens": next_cw,
+                    "cost_usd": next_cost,
+                }),
+                now,
+            )?;
+        }
+
+        let updated = get_card_in_tx(&tx, card_id)?;
+        tx.commit()?;
+        Ok((updated, true))
+    }
+
     /// Trip a hard guardrail on an `IN_PROGRESS` card: pauses it back to `TODO` with
     /// `needs_human_attention = true`, **without incrementing `retry_count`** (zero auto-retry),
     /// clears the lease, records the guardrail kind/reason, and appends a typed `guardrail_tripped`
@@ -2872,6 +3055,30 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+            params![now_epoch_secs()],
+        )?;
+    }
+
+    if current < 8 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS card_usage_sources (
+                card_id            TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                source_key         TEXT NOT NULL,
+                harness            TEXT NOT NULL,
+                model              TEXT,
+                input_tokens       INTEGER NOT NULL DEFAULT 0,
+                output_tokens      INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd           REAL NOT NULL DEFAULT 0.0,
+                updated_at         INTEGER NOT NULL,
+                PRIMARY KEY (card_id, source_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_card_usage_sources_card
+                ON card_usage_sources(card_id);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
             params![now_epoch_secs()],
         )?;
     }

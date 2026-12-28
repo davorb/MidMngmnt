@@ -7,6 +7,7 @@ pub mod model;
 pub mod resources;
 pub mod review;
 pub mod service;
+pub mod usage;
 pub mod verify;
 pub mod worktree;
 
@@ -41,6 +42,14 @@ pub use review::{
     collect_review_preview, format_review_summary_for_prompt,
 };
 pub use service::{BoardService, CardArtifactCleanup};
+pub use usage::{
+    ENV_AG_BRAIN_DIR, ENV_CLAUDE_PROJECTS_DIR, ENV_CODEX_HOME, ModelPricing, UsageCollector,
+    UsageDiscoveryConfig, UsageHarnessFamily, UsageSnapshot, claude_project_slug,
+    default_agy_brain_dirs, default_claude_projects_dirs, default_codex_home_dirs,
+    extract_card_id_from_prompt, parse_agy_transcript, parse_agy_transcript_file,
+    parse_claude_session_file, parse_claude_session_jsonl, parse_codex_output, pricing_for_model,
+    strip_ansi_escapes,
+};
 pub use verify::{
     DEFAULT_MAX_PRE_REVIEW_ROUNDS, DEFAULT_PRE_REVIEW_ROLE, DEFAULT_VERIFY_TIMEOUT_SECS,
     MAX_VERIFY_OUTPUT_BYTES, PreReviewConfig, REPO_FACTORY_CONFIG_FILE, RepoVerificationOverride,

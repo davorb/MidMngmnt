@@ -7,6 +7,7 @@ use crate::model::{
 };
 use crate::resources::{ResourceProbe, ResourceSnapshot, SystemResourceProbe};
 use crate::review::{ReviewPreview, collect_review_preview};
+use crate::usage::UsageSnapshot;
 use crate::verify::{
     VerificationConfig, VerificationReport, check_clean_worktree_step, resolve_verification_config,
     run_verification,
@@ -190,6 +191,37 @@ impl BoardService {
             cost_usd_delta,
             now,
         )
+    }
+
+    /// Idempotently sync cumulative token & USD cost telemetry parsed from an external harness
+    /// transcript/session source (`agy`, `claude`, or `codex`).
+    pub fn sync_usage_source(
+        &self,
+        card_id: &str,
+        snapshot: &UsageSnapshot,
+        link_harness_session_id: bool,
+        actor: &ActorKind,
+    ) -> Result<(Card, bool), KanbanError> {
+        self.store.sync_usage_source(
+            card_id,
+            snapshot,
+            link_harness_session_id,
+            actor,
+            now_epoch_secs(),
+        )
+    }
+
+    /// Deterministic-timestamp variant of `sync_usage_source`.
+    pub fn sync_usage_source_at(
+        &self,
+        card_id: &str,
+        snapshot: &UsageSnapshot,
+        link_harness_session_id: bool,
+        actor: &ActorKind,
+        now: i64,
+    ) -> Result<(Card, bool), KanbanError> {
+        self.store
+            .sync_usage_source(card_id, snapshot, link_harness_session_id, actor, now)
     }
 
     /// Trip a hard guardrail on an `IN_PROGRESS` card (pauses with `needs_human_attention = true`, zero auto-retry).

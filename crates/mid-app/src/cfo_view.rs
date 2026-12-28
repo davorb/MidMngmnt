@@ -226,6 +226,18 @@ fn draw_cfo_header(
                         "PENDING".to_string()
                     };
                     badge_pill(ui, &format!("SYNC: {age}"), TEXT_MUTED);
+                    if let Some(spend) = rep.tickets.total_cost_usd {
+                        let spend_lbl = if let Some(avg) = rep.tickets.avg_cost_per_done {
+                            format!(
+                                "SPEND: {} ({}/DONE)",
+                                format_usd_compact(spend),
+                                format_usd_compact(avg)
+                            )
+                        } else {
+                            format!("SPEND: {}", format_usd_compact(spend))
+                        };
+                        badge_pill(ui, &spend_lbl, COL_EMERALD);
+                    }
                 }
                 if !adapter_status.is_live() {
                     badge_pill(ui, "MOCK FLEET", COL_AMBER);
@@ -1107,8 +1119,8 @@ fn draw_delivery_quality_tab(
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Grid::new("harness_perf_grid")
-                            .num_columns(11)
-                            .spacing([11.0, 6.0])
+                            .num_columns(12)
+                            .spacing([10.0, 6.0])
                             .striped(true)
                             .show(ui, |ui| {
                                 for h in [
@@ -1119,6 +1131,7 @@ fn draw_delivery_quality_tab(
                                     "ACTIVE",
                                     "CYCLE P50",
                                     "ACT TIME",
+                                    "SPEND",
                                     "RETRIES/DONE",
                                     "1ST-PASS",
                                     "BLOCKS",
@@ -1167,6 +1180,19 @@ fn draw_delivery_quality_tab(
                                     } else {
                                         "--".into()
                                     }));
+                                    ui.label(
+                                        RichText::new(
+                                            row.total_cost_usd
+                                                .map(format_usd_compact)
+                                                .unwrap_or_else(|| "--".into()),
+                                        )
+                                        .font(FontId::monospace(10.5))
+                                        .color(if row.total_cost_usd.is_some() {
+                                            COL_EMERALD
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                    );
                                     ui.label(
                                         RichText::new(format!("{:.2}", row.avg_retries))
                                             .font(FontId::monospace(10.5))
@@ -1294,6 +1320,15 @@ fn draw_delivery_quality_tab(
                         ),
                         TEXT_SECONDARY,
                     );
+                }
+                if let Some(spend) = t.total_cost_usd {
+                    stat_chip(ui, "TOTAL SPEND", &format_usd_compact(spend), COL_EMERALD);
+                }
+                if let Some(avg_cost) = t.avg_cost_per_done {
+                    stat_chip(ui, "COST / DONE", &format_usd_compact(avg_cost), COL_GOLD);
+                }
+                if let Some(tok) = t.total_tokens {
+                    stat_chip(ui, "TOKENS", &compact_count(tok), COL_CYAN);
                 }
             });
 
@@ -1595,10 +1630,28 @@ fn draw_delivery_quality_tab(
                                                 );
                                             }
                                             if let Some(cost) = row.cost_usd {
+                                                let lbl = if let Some(tok) = row.total_tokens {
+                                                    format!(
+                                                        "{} · {} tok",
+                                                        format_usd_compact(cost),
+                                                        compact_count(tok)
+                                                    )
+                                                } else {
+                                                    format_usd_compact(cost)
+                                                };
                                                 ui.label(
-                                                    RichText::new(format!("${cost:.2}"))
+                                                    RichText::new(lbl)
                                                         .font(FontId::monospace(9.0))
                                                         .color(COL_EMERALD),
+                                                );
+                                            } else if let Some(tok) = row.total_tokens {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} tok",
+                                                        compact_count(tok)
+                                                    ))
+                                                    .font(FontId::monospace(9.0))
+                                                    .color(COL_CYAN),
                                                 );
                                             }
                                         },
@@ -2297,6 +2350,18 @@ fn compact_count(n: u64) -> String {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+fn format_usd_compact(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        "$0.00".to_string()
+    } else if cost < 0.01 {
+        format!("${cost:.4}")
+    } else if cost < 100.0 {
+        format!("${cost:.2}")
+    } else {
+        format!("${cost:.0}")
     }
 }
 

@@ -10,6 +10,7 @@ use crate::model::{
 };
 use crate::review::MergeReadiness;
 use crate::service::BoardService;
+use crate::usage::{UsageCollector, UsageHarnessFamily};
 use crate::verify::{VerificationReport, VerificationStepResult};
 use crate::worktree::MergeResult;
 use serde::{Deserialize, Serialize};
@@ -260,6 +261,16 @@ pub trait SessionLauncher: Send + Sync {
         _preferred_paths: &[&Path],
     ) -> Result<bool, KanbanError> {
         Ok(false)
+    }
+
+    /// Read recent console output for a session (used by log-less transports like `herdr-core`
+    /// when parsing CLI output such as `codex exec`).
+    fn read_output(
+        &self,
+        _console_session_id: &str,
+        _lines: usize,
+    ) -> Result<Option<String>, KanbanError> {
+        Ok(None)
     }
 }
 
@@ -783,6 +794,27 @@ impl SessionLauncher for HerdrSessionLauncher {
         );
         Ok(true)
     }
+
+    fn read_output(
+        &self,
+        console_session_id: &str,
+        lines: usize,
+    ) -> Result<Option<String>, KanbanError> {
+        match self.call_rpc(
+            "terminal.read",
+            json!({
+                "terminal": console_session_id,
+                "lines": lines.max(1),
+            }),
+        ) {
+            Ok(val) => Ok(val
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)),
+            Err(KanbanError::Harness(msg)) if msg.contains("not_found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 struct HerdrRpcClient {
@@ -1204,6 +1236,18 @@ impl SessionLauncher for AutoSessionLauncher {
                 .ensure_visible_in_herdr_app(console_session_id, preferred_paths)
         }
     }
+
+    fn read_output(
+        &self,
+        console_session_id: &str,
+        lines: usize,
+    ) -> Result<Option<String>, KanbanError> {
+        if console_session_id.starts_with("direct:") {
+            self.direct.read_output(console_session_id, lines)
+        } else {
+            self.herdr.read_output(console_session_id, lines)
+        }
+    }
 }
 
 /// Outcome of human approval (`IN_REVIEW -> DONE`) including merge, session closure, and
@@ -1323,6 +1367,9 @@ pub struct ReconcileOutcome {
     /// Cards paused with `needs_human_attention` (zero auto-retry) because a wall-clock or budget guardrail tripped.
     #[serde(default)]
     pub guardrail_tripped: Vec<String>,
+    /// Cards whose token/cost usage was updated from harness transcripts, session JSONL, or CLI output.
+    #[serde(default)]
+    pub usage_synced: Vec<String>,
 }
 
 impl ReconcileOutcome {
@@ -1334,6 +1381,7 @@ impl ReconcileOutcome {
             && self.unblocked.is_empty()
             && self.failed.is_empty()
             && self.guardrail_tripped.is_empty()
+            && self.usage_synced.is_empty()
     }
 }
 
@@ -1508,6 +1556,7 @@ struct StatusCheckRecord {
 pub struct FactoryDispatcher {
     service: Arc<BoardService>,
     launcher: Arc<dyn SessionLauncher>,
+    usage_collector: Arc<UsageCollector>,
     idle_since: Mutex<HashMap<String, Instant>>,
     auto_blocked: Mutex<HashSet<String>>,
     status_checks: Mutex<HashMap<String, StatusCheckRecord>>,
@@ -1515,13 +1564,45 @@ pub struct FactoryDispatcher {
 
 impl FactoryDispatcher {
     pub fn new(service: Arc<BoardService>, launcher: Arc<dyn SessionLauncher>) -> Self {
+        Self::with_usage_collector(service, launcher, Arc::new(UsageCollector::default()))
+    }
+
+    /// Construct a dispatcher with a custom `UsageCollector` (useful for isolated tests or
+    /// non-standard transcript/session directories).
+    pub fn with_usage_collector(
+        service: Arc<BoardService>,
+        launcher: Arc<dyn SessionLauncher>,
+        usage_collector: Arc<UsageCollector>,
+    ) -> Self {
         Self {
             service,
             launcher,
+            usage_collector,
             idle_since: Mutex::new(HashMap::new()),
             auto_blocked: Mutex::new(HashSet::new()),
             status_checks: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn usage_collector(&self) -> &Arc<UsageCollector> {
+        &self.usage_collector
+    }
+
+    /// Parse and idempotently persist token & USD cost usage for a single card from its harness
+    /// transcript (`agy`), session JSONL (`claude`), or rollout/log/terminal output (`codex`).
+    pub fn sync_card_usage(&self, card_id: &str) -> Result<(Card, bool), KanbanError> {
+        let card = self.service.get_card(card_id)?;
+        let sid = card.herdr_session_id.clone();
+        Ok(sync_card_usage_with_collector(
+            &self.service,
+            &self.launcher,
+            &self.usage_collector,
+            card,
+            sid.as_deref(),
+            None,
+            true,
+            now_epoch_secs(),
+        ))
     }
 
     /// Clear the automatic status-check suppression state for `card_id` (e.g. after a human
@@ -1646,6 +1727,17 @@ impl FactoryDispatcher {
         diff_ref: Option<&str>,
     ) -> Result<SubmitReviewOutcome, KanbanError> {
         let card = self.service.submit_review(card_id, actor, summary, diff_ref)?;
+        let sid = card.herdr_session_id.clone();
+        let (card, _) = sync_card_usage_with_collector(
+            &self.service,
+            &self.launcher,
+            &self.usage_collector,
+            card,
+            sid.as_deref(),
+            None,
+            true,
+            now_epoch_secs(),
+        );
         if card.status == CardStatus::InReview && card.has_pending_approval() {
             return self.complete_pending_approval(&card, actor, false);
         }
@@ -2139,6 +2231,21 @@ impl FactoryDispatcher {
     ) -> Result<Card, KanbanError> {
         let before = self.service.get_card(card_id)?;
         let reviewer_sid = before.reviewer_session_id.clone();
+        let reviewer_harness = self
+            .service
+            .resolve_verification_config(&before)
+            .ok()
+            .and_then(|v| v.pre_review.harness);
+        let _ = sync_card_usage_with_collector(
+            &self.service,
+            &self.launcher,
+            &self.usage_collector,
+            before,
+            reviewer_sid.as_deref(),
+            reviewer_harness.as_deref(),
+            false,
+            now_epoch_secs(),
+        );
         let updated = self.service.pre_review_pass(card_id, actor, qa_summary)?;
         if let Some(rsid) = reviewer_sid
             .as_deref()
@@ -2164,6 +2271,21 @@ impl FactoryDispatcher {
     ) -> Result<PreReviewBounceOutcome, KanbanError> {
         let before = self.service.get_card(card_id)?;
         let reviewer_sid = before.reviewer_session_id.clone();
+        let reviewer_harness = self
+            .service
+            .resolve_verification_config(&before)
+            .ok()
+            .and_then(|v| v.pre_review.harness);
+        let _ = sync_card_usage_with_collector(
+            &self.service,
+            &self.launcher,
+            &self.usage_collector,
+            before.clone(),
+            reviewer_sid.as_deref(),
+            reviewer_harness.as_deref(),
+            false,
+            now_epoch_secs(),
+        );
         let owner = before
             .lease_owner
             .as_deref()
@@ -2521,6 +2643,7 @@ impl FactoryDispatcher {
         let stop_clone = Arc::clone(&stop);
         let service = Arc::clone(&self.service);
         let launcher = Arc::clone(&self.launcher);
+        let usage_collector = Arc::clone(&self.usage_collector);
         let hb_interval = heartbeat_interval
             .unwrap_or_else(|| Duration::from_secs(service.config().heartbeat_secs.max(1)));
 
@@ -2528,6 +2651,7 @@ impl FactoryDispatcher {
             monitor_loop(
                 &service,
                 &launcher,
+                &usage_collector,
                 &card_id,
                 &owner,
                 &console_session_id,
@@ -2676,6 +2800,19 @@ impl FactoryDispatcher {
             }
             Err(e) => return Err(e),
         };
+
+        // Final usage sync before closing the console session so DONE cards have exact final cost.
+        let pre_close_sid = card.herdr_session_id.clone();
+        let (card, _) = sync_card_usage_with_collector(
+            &self.service,
+            &self.launcher,
+            &self.usage_collector,
+            card,
+            pre_close_sid.as_deref(),
+            None,
+            true,
+            now_epoch_secs(),
+        );
 
         let Some(sid) = card
             .herdr_session_id
@@ -2979,9 +3116,9 @@ impl FactoryDispatcher {
                 SessionState::Running
                 | SessionState::Blocked { .. }
                 | SessionState::Idle { .. } => {
-                    // 0. For primary IN_PROGRESS sessions, accumulate active/idle/blocked duration
-                    //    telemetry & enforce guardrails BEFORE extending the lease so runaway/capped
-                    //    sessions are never renewed.
+                    // 0. Accumulate duration telemetry (primary), ingest live token/cost usage
+                    //    from harness transcripts/JSONL/output, & enforce guardrails BEFORE
+                    //    extending the lease so runaway/budget-capped sessions are never renewed.
                     let card = if !is_reviewer {
                         let tel_state = match &state {
                             SessionState::Running => TelemetryState::Running,
@@ -3006,6 +3143,19 @@ impl FactoryDispatcher {
                         };
                         if updated.status != CardStatus::InProgress {
                             continue;
+                        }
+                        let (updated, usage_changed) = sync_card_usage_with_collector(
+                            &self.service,
+                            &self.launcher,
+                            &self.usage_collector,
+                            updated,
+                            Some(sid),
+                            None,
+                            true,
+                            now,
+                        );
+                        if usage_changed {
+                            outcome.usage_synced.push(updated.id.clone());
                         }
                         if let Some(trip) = evaluate_guardrails(&updated, &board_policy, tel_state)
                         {
@@ -3032,7 +3182,47 @@ impl FactoryDispatcher {
                         }
                         updated
                     } else {
-                        card.clone()
+                        let reviewer_harness = self
+                            .service
+                            .resolve_verification_config(card)
+                            .ok()
+                            .and_then(|v| v.pre_review.harness);
+                        let (updated, usage_changed) = sync_card_usage_with_collector(
+                            &self.service,
+                            &self.launcher,
+                            &self.usage_collector,
+                            card.clone(),
+                            Some(sid),
+                            reviewer_harness.as_deref(),
+                            false,
+                            now,
+                        );
+                        if usage_changed {
+                            outcome.usage_synced.push(updated.id.clone());
+                        }
+                        if let Some(trip) = evaluate_guardrails(
+                            &updated,
+                            &board_policy,
+                            TelemetryState::Running,
+                        )
+                        .filter(|t| matches!(t.kind, GuardrailKind::MaxTokens | GuardrailKind::MaxCost))
+                        {
+                            if matches!(
+                                enforce_guardrail_trip(
+                                    &self.service,
+                                    &self.launcher,
+                                    &updated.id,
+                                    sid,
+                                    &trip,
+                                    now
+                                ),
+                                Ok(true)
+                            ) {
+                                outcome.guardrail_tripped.push(updated.id.clone());
+                            }
+                            continue;
+                        }
+                        updated
                     };
 
                     // 1. Renew lease on schedule, or recover an already-expired lease because the
@@ -3256,6 +3446,28 @@ impl FactoryDispatcher {
                         Err(KanbanError::NotFound(_)) => continue,
                         Err(e) => return Err(e),
                     };
+                    // Capture final token/cost usage even if the session exited or crashed.
+                    let rev_harness = if is_reviewer {
+                        self.service
+                            .resolve_verification_config(&latest)
+                            .ok()
+                            .and_then(|v| v.pre_review.harness)
+                    } else {
+                        None
+                    };
+                    let (latest, usage_changed) = sync_card_usage_with_collector(
+                        &self.service,
+                        &self.launcher,
+                        &self.usage_collector,
+                        latest,
+                        Some(sid),
+                        rev_harness.as_deref(),
+                        !is_reviewer,
+                        now,
+                    );
+                    if usage_changed {
+                        outcome.usage_synced.push(latest.id.clone());
+                    }
                     if is_reviewer {
                         if latest.status == CardStatus::InProgress
                             && latest.review_stage == ReviewStage::AutoReviewing
@@ -3309,6 +3521,27 @@ impl FactoryDispatcher {
                         Err(KanbanError::NotFound(_)) => continue,
                         Err(e) => return Err(e),
                     };
+                    let rev_harness = if is_reviewer {
+                        self.service
+                            .resolve_verification_config(&latest)
+                            .ok()
+                            .and_then(|v| v.pre_review.harness)
+                    } else {
+                        None
+                    };
+                    let (latest, usage_changed) = sync_card_usage_with_collector(
+                        &self.service,
+                        &self.launcher,
+                        &self.usage_collector,
+                        latest,
+                        Some(sid),
+                        rev_harness.as_deref(),
+                        !is_reviewer,
+                        now,
+                    );
+                    if usage_changed {
+                        outcome.usage_synced.push(latest.id.clone());
+                    }
                     if is_reviewer {
                         if latest.status == CardStatus::InProgress
                             && latest.review_stage == ReviewStage::AutoReviewing
@@ -3512,9 +3745,75 @@ impl FactoryDispatcher {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn sync_card_usage_with_collector(
+    service: &BoardService,
+    launcher: &Arc<dyn SessionLauncher>,
+    usage_collector: &UsageCollector,
+    mut card: Card,
+    console_session_id: Option<&str>,
+    harness_override: Option<&str>,
+    link_harness_session_id: bool,
+    now: i64,
+) -> (Card, bool) {
+    let harness_name = harness_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(card.harness.as_str());
+    let executable = service
+        .config()
+        .harness_config(harness_name)
+        .map(|h| h.executable.as_str());
+    let family = UsageHarnessFamily::detect(harness_name, executable);
+
+    let captured_console: Option<(String, String)> = if family == Some(UsageHarnessFamily::Codex)
+        && let Some(sid) = console_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("direct:"))
+    {
+        launcher
+            .read_output(sid, 400)
+            .ok()
+            .flatten()
+            .filter(|t| !t.trim().is_empty())
+            .map(|text| (sid.to_string(), text))
+    } else {
+        None
+    };
+
+    let console_ref = captured_console
+        .as_ref()
+        .map(|(sid, text)| (sid.as_str(), text.as_str()));
+    let snapshots =
+        usage_collector.collect_for_card(&card, service.config(), harness_override, console_ref);
+    let mut any_changed = false;
+    let actor = ActorKind::system("usage");
+    for snap in &snapshots {
+        match service.sync_usage_source_at(&card.id, snap, link_harness_session_id, &actor, now) {
+            Ok((updated, changed)) => {
+                card = updated;
+                if changed {
+                    any_changed = true;
+                }
+            }
+            Err(KanbanError::NotFound(_)) => break,
+            Err(e) => {
+                tracing::debug!(
+                    "usage sync skipped for card {} source {}: {}",
+                    card.id,
+                    snap.source_key,
+                    e
+                );
+            }
+        }
+    }
+    (card, any_changed)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn monitor_loop(
     service: &BoardService,
     launcher: &Arc<dyn SessionLauncher>,
+    usage_collector: &Arc<UsageCollector>,
     card_id: &str,
     owner: &str,
     console_session_id: &str,
@@ -3545,6 +3844,16 @@ fn monitor_loop(
                 let card = service
                     .tick_card_telemetry_at(card_id, TelemetryState::Running, now)
                     .unwrap_or(card);
+                let (card, _) = sync_card_usage_with_collector(
+                    service,
+                    launcher,
+                    usage_collector,
+                    card,
+                    Some(console_session_id),
+                    None,
+                    true,
+                    now,
+                );
                 let board_policy = service
                     .guardrails()
                     .unwrap_or_else(|_| service.config().default_guardrails());
@@ -3582,6 +3891,16 @@ fn monitor_loop(
                 let card = service
                     .tick_card_telemetry_at(card_id, TelemetryState::Blocked, now)
                     .unwrap_or(card);
+                let (card, _) = sync_card_usage_with_collector(
+                    service,
+                    launcher,
+                    usage_collector,
+                    card,
+                    Some(console_session_id),
+                    None,
+                    true,
+                    now,
+                );
                 let board_policy = service
                     .guardrails()
                     .unwrap_or_else(|_| service.config().default_guardrails());
@@ -3614,6 +3933,16 @@ fn monitor_loop(
                 let card = service
                     .tick_card_telemetry_at(card_id, TelemetryState::Idle, now)
                     .unwrap_or(card);
+                let (card, _) = sync_card_usage_with_collector(
+                    service,
+                    launcher,
+                    usage_collector,
+                    card,
+                    Some(console_session_id),
+                    None,
+                    true,
+                    now,
+                );
                 let board_policy = service
                     .guardrails()
                     .unwrap_or_else(|_| service.config().default_guardrails());
@@ -3691,6 +4020,16 @@ fn monitor_loop(
                     Err(KanbanError::NotFound(_)) => return Ok(()),
                     Err(e) => return Err(e),
                 };
+                let (latest, _) = sync_card_usage_with_collector(
+                    service,
+                    launcher,
+                    usage_collector,
+                    latest,
+                    Some(console_session_id),
+                    None,
+                    true,
+                    now_epoch_secs(),
+                );
                 if latest.status == CardStatus::InProgress {
                     let reason = match code {
                         Some(0) => {
@@ -3711,6 +4050,16 @@ fn monitor_loop(
                     Err(KanbanError::NotFound(_)) => return Ok(()),
                     Err(e) => return Err(e),
                 };
+                let (latest, _) = sync_card_usage_with_collector(
+                    service,
+                    launcher,
+                    usage_collector,
+                    latest,
+                    Some(console_session_id),
+                    None,
+                    true,
+                    now_epoch_secs(),
+                );
                 if latest.status == CardStatus::InProgress {
                     let _ = service.record_failure(
                         card_id,
