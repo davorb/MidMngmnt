@@ -23,8 +23,8 @@ pub use model::{
 };
 pub use office::{
     BreakRoomSpot, BreakRoomSpotKind, CfoCorridor, CfoOffice, ColliderAabb, CubicleSlot,
-    FilingCabinet, HostPod, HostPodSpec, LightFixture, OfficeLayout, PlayerState, WallKanbanBoard,
-    WallKind, WallRect,
+    FilingCabinet, FloorZone, FloorZoneKind, HostCorridor, HostPod, HostPodSpec, LightFixture,
+    OfficeLayout, PlayerState, WallKanbanBoard, WallKind, WallRect,
 };
 pub use workers::{
     BreakSimConfig, WorkerBreakPhase, WorkerBreakSim, WorkerMotionState, WorkerSimEvent,

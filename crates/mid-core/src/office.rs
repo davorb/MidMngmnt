@@ -110,7 +110,42 @@ pub enum WallKind {
     CfoOfficePartition,
     CorridorGlassWall,
     CorridorCutawayRail,
+    CorridorWall,
+    HostOfficeWall,
     CubicleDivider,
+}
+
+/// Floor surface category for rendering distinct rooms, corridors, and cutaway diorama slabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorZoneKind {
+    CommonHallway,
+    BreakRoom,
+    CfoCorridor,
+    CfoOffice,
+    HostCorridor { pod_index: usize },
+    HostOffice { pod_index: usize },
+}
+
+/// A rectangular walkable floor zone belonging to a room or connecting corridor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloorZone {
+    pub bounds: ColliderAabb,
+    pub kind: FloorZoneKind,
+}
+
+/// Dedicated connecting corridor leading from the central spine hallway to a host's private office.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostCorridor {
+    /// Walkable interior footprint of the connecting corridor.
+    pub bounds: ColliderAabb,
+    /// Center of the spine-side corridor entrance threshold.
+    pub spine_entry: Vec3,
+    /// Center of the host-office-side doorway threshold.
+    pub office_doorway: Vec3,
+    /// Clear open width of the corridor & office doorway in meters.
+    pub width: f32,
+    /// Height of the host office west wall framing the doorway lintel.
+    pub doorway_wall_height: f32,
 }
 
 /// Input specification for generating one host's dedicated cubicle pod in the office.
@@ -133,13 +168,16 @@ impl HostPodSpec {
     }
 }
 
-/// A dedicated office pod grouping all cubicles belonging to a single machine/host.
+/// A dedicated private office room (with its own connecting corridor) for a single machine/host.
 #[derive(Debug, Clone)]
 pub struct HostPod {
     pub host_name: String,
     pub is_local: bool,
     pub connected: bool,
+    /// Interior walkable footprint of this host's dedicated private office room.
     pub bounds: ColliderAabb,
+    /// Dedicated corridor connecting the central hallway spine to this host's office.
+    pub corridor: HostCorridor,
     pub sign_pos: Vec3,
     pub cubicle_indices: Vec<usize>,
     pub accent_color: [f32; 4],
@@ -240,7 +278,7 @@ pub struct CfoOffice {
     pub doorway_center: Vec3,
 }
 
-// Parametric cubicle & corridor geometry constants (meters).
+// Parametric cubicle, office, & corridor geometry constants (meters).
 const DIV_T: f32 = 0.11;
 const DIV_H: f32 = 1.38;
 const CUBICLE_W: f32 = 2.76;
@@ -248,14 +286,28 @@ const CUBICLE_BACK_OFFSET: f32 = 1.31; // outer -Z edge of back divider relative
 const CUBICLE_FRONT_OFFSET: f32 = 0.85; // outer +Z edge of side walls & front stub relative to cz
 const CUBICLE_DEPTH: f32 = CUBICLE_BACK_OFFSET + CUBICLE_FRONT_OFFSET; // 2.16m
 const FRONT_RETURN_LEN: f32 = 0.58; // short -X doorway framing return wall on +Z face
-const INTERNAL_AISLE_Z: f32 = 1.89; // clear walking aisle between stacked rows inside a pod
+const INTERNAL_AISLE_Z: f32 = 1.89; // clear walking aisle between stacked rows inside an office
 const ROW_PITCH_Z: f32 = CUBICLE_DEPTH + INTERNAL_AISLE_Z; // 4.05m
 
-const BULLPEN_MIN_X: f32 = -3.20; // leaves 1.85m corridor outside Break Room + filing cabinets
-const BULLPEN_START_Z: f32 = -5.45; // leaves 1.20m passage behind Shelf 0 along back cabinets
-const POD_GAP_X: f32 = 2.00;
-const POD_GAP_Z: f32 = 2.00;
-const SHELF_MAX_WIDTH: f32 = 14.00;
+const WALL_T: f32 = 0.16; // structural corridor & host-office partition wall thickness
+const CUT_T: f32 = 0.18; // cutaway diorama trim thickness
+const CUT_H: f32 = 0.24; // low cutaway trim height for unobstructed isometric sightlines
+const CORR_WALL_H: f32 = 2.35; // corridor north wall & south spine west wall height
+const OFFICE_WALL_H: f32 = 2.45; // remote/secondary host office back wall height (< void gap for zero iso occlusion)
+const OUTER_WALL_H: f32 = 3.15; // full-height diorama back walls on North/West outer shell
+
+const SPINE_MIN_X: f32 = -5.80; // flush with Break Room & CFO Office east partition walls
+const SPINE_MAX_X: f32 = -3.20; // 2.60m wide central spine corridor
+const CORRIDOR_LEN: f32 = 3.60; // distinct Severance hallway leading from spine to each host office
+const CORRIDOR_W: f32 = 2.00; // clear interior width of each host corridor & doorway
+const OFFICE_MIN_X: f32 = SPINE_MAX_X + CORRIDOR_LEN; // 0.40m
+
+const OFFICE_PAD_LEFT: f32 = 1.25; // generous west interior aisle inside each host office
+const OFFICE_PAD_RIGHT: f32 = 0.90; // clean east margin inside each host office
+const OFFICE_PAD_NORTH: f32 = 1.00; // north wall clearance behind cubicles (fits back filing cabinets)
+const OFFICE_AISLE_TO_CORR: f32 = 0.05; // offset from last cubicle row front to corridor north edge
+const OFFICE_CORR_SOUTH_NIB: f32 = 0.25; // south doorway jamb pilaster width on host office west wall
+const OFFICE_VOID_GAP_Z: f32 = 2.65; // empty dark void separating neighboring host offices (> OFFICE_WALL_H)
 
 const NAV_CELL_SIZE: f32 = 0.25;
 const DEFAULT_NAV_RADIUS: f32 = 0.36;
@@ -278,6 +330,7 @@ impl NavGrid {
         max_x: f32,
         min_z: f32,
         max_z: f32,
+        floor_zones: &[FloorZone],
         colliders: &[ColliderAabb],
         void_blockers: &[ColliderAabb],
         radius: f32,
@@ -285,21 +338,21 @@ impl NavGrid {
         let cell_size = NAV_CELL_SIZE;
         let nx = (((max_x - min_x) / cell_size).ceil() as usize).max(1);
         let nz = (((max_z - min_z) / cell_size).ceil() as usize).max(1);
-        let pad = radius + 0.12;
         let mut walkable = vec![false; nx * nz];
 
         for iz in 0..nz {
             let wz = min_z + (iz as f32 + 0.5) * cell_size;
-            if wz < min_z + pad || wz > max_z - pad {
+            if wz < min_z + radius || wz > max_z - radius {
                 continue;
             }
             for ix in 0..nx {
                 let wx = min_x + (ix as f32 + 0.5) * cell_size;
-                if wx < min_x + pad || wx > max_x - pad {
+                if wx < min_x + radius || wx > max_x - radius {
                     continue;
                 }
                 let p = Vec2::new(wx, wz);
-                if !colliders.iter().any(|c| c.intersects_circle(p, radius))
+                if floor_zones.iter().any(|z| z.bounds.contains_point(p))
+                    && !colliders.iter().any(|c| c.intersects_circle(p, radius))
                     && !void_blockers.iter().any(|c| c.intersects_circle(p, radius))
                 {
                     walkable[iz * nx + ix] = true;
@@ -526,6 +579,10 @@ pub struct OfficeLayout {
     pub max_x: f32,
     pub min_z: f32,
     pub max_z: f32,
+    /// Walkable footprint of the central hallway spine connecting common rooms & host corridors.
+    pub spine_bounds: ColliderAabb,
+    /// Disjoint/connected rectangular floor slabs forming the non-rectangular room-and-corridor layout.
+    pub floor_zones: Vec<FloorZone>,
     pub break_room_bounds: ColliderAabb,
     /// World-space center of the coffee maker resting on the Break Room left counter.
     pub coffee_maker_pos: Vec3,
@@ -779,79 +836,255 @@ impl OfficeLayout {
             doorway_center: Vec3::new(CFO_MAX_X + 0.09, 0.0, CORRIDOR_CENTER_Z),
         };
 
-        // Shelf-pack host pods into the bullpen (X >= BULLPEN_MIN_X, Z >= BULLPEN_START_Z).
-        struct PlacedPod {
+        // Place each host/machine in its own dedicated enclosed office east of the central spine,
+        // connected by its own dedicated corridor and separated by dark void from other machines.
+        struct PlacedOffice {
             spec: HostPodSpec,
             cubicle_count: usize,
             cols: usize,
             rows: usize,
-            x_start: f32,
-            z_start: f32,
-            width: f32,
-            depth: f32,
+            office_min_x: f32,
+            office_max_x: f32,
+            office_min_z: f32,
+            office_max_z: f32,
+            cubicles_x_start: f32,
+            cubicles_z_start: f32,
+            corr_min_z: f32,
+            corr_max_z: f32,
+            wall_height: f32,
         }
 
         let mut placed = Vec::with_capacity(specs.len());
-        let mut cursor_x = BULLPEN_MIN_X;
-        let mut shelf_z = BULLPEN_START_Z;
-        let mut shelf_max_depth = 0.0f32;
-        let mut content_max_x = BULLPEN_MIN_X;
-        let mut content_max_z = BULLPEN_START_Z;
+        let mut cursor_z = min_z;
+        let mut content_max_x = OFFICE_MIN_X;
+        let mut content_max_z = 7.50f32;
 
-        for spec in specs {
+        for (idx, spec) in specs.into_iter().enumerate() {
             let cubicle_count = Self::pod_cubicle_count(spec.agent_count);
             let (cols, rows) = pod_grid_dims(cubicle_count);
-            let width = cols as f32 * CUBICLE_W;
-            let depth = (rows.saturating_sub(1)) as f32 * ROW_PITCH_Z + CUBICLE_DEPTH;
+            let cubicles_w = cols as f32 * CUBICLE_W;
+            let cubicles_d = (rows.saturating_sub(1)) as f32 * ROW_PITCH_Z + CUBICLE_DEPTH;
 
-            let shelf_used = cursor_x - BULLPEN_MIN_X;
-            if shelf_used > 0.01 && (shelf_used + width) > SHELF_MAX_WIDTH {
-                // Start a new shelf row below with a clear horizontal corridor.
-                cursor_x = BULLPEN_MIN_X;
-                shelf_z += shelf_max_depth + POD_GAP_Z;
-                shelf_max_depth = 0.0;
-            }
+            let office_min_x = OFFICE_MIN_X;
+            let cubicles_x_start = office_min_x + OFFICE_PAD_LEFT;
+            let office_max_x = cubicles_x_start + cubicles_w + OFFICE_PAD_RIGHT;
 
-            let x_start = cursor_x;
-            let z_start = shelf_z;
-            content_max_x = content_max_x.max(x_start + width + DIV_T * 0.5);
-            content_max_z = content_max_z.max(z_start + depth);
+            let office_min_z = cursor_z;
+            let cubicles_z_start = office_min_z + OFFICE_PAD_NORTH;
+            let last_row_front_z = cubicles_z_start + cubicles_d;
+            let corr_min_z = last_row_front_z + OFFICE_AISLE_TO_CORR;
+            let corr_max_z = corr_min_z + CORRIDOR_W;
+            let office_max_z = corr_max_z + OFFICE_CORR_SOUTH_NIB;
+            let wall_height = if idx == 0 {
+                OUTER_WALL_H
+            } else {
+                OFFICE_WALL_H
+            };
 
-            cursor_x += width + POD_GAP_X;
-            shelf_max_depth = shelf_max_depth.max(depth);
+            content_max_x = content_max_x.max(office_max_x);
+            content_max_z = content_max_z.max(office_max_z);
+            cursor_z = office_max_z + OFFICE_VOID_GAP_Z;
 
-            placed.push(PlacedPod {
+            placed.push(PlacedOffice {
                 spec,
                 cubicle_count,
                 cols,
                 rows,
-                x_start,
-                z_start,
-                width,
-                depth,
+                office_min_x,
+                office_max_x,
+                office_min_z,
+                office_max_z,
+                cubicles_x_start,
+                cubicles_z_start,
+                corr_min_z,
+                corr_max_z,
+                wall_height,
             });
         }
+
+        // Central Spine Corridor extends from north wall (-7.50) down past the Break Room and
+        // flush with the southernmost host office/corridor.
+        let spine_max_z = placed
+            .last()
+            .map(|p| p.office_max_z.max(7.50))
+            .unwrap_or(7.50);
+        let spine_bounds = ColliderAabb::new(SPINE_MIN_X, SPINE_MAX_X, min_z, spine_max_z);
+        let max_x = content_max_x.max(10.0);
+        let max_z = content_max_z.max(spine_max_z).max(7.50);
+
+        // Floor zones forming the non-rectangular room-and-corridor diorama
+        // (Main Hub Lobby + Break Room + Spine + CFO Skybridge + CFO Building + per-host corridors & offices).
+        let mut floor_zones = Vec::with_capacity(5 + placed.len() * 2);
+        // Open Northwest Lobby (Wall Kanban Gallery + CFO Skybridge Corridor portal)
+        floor_zones.push(FloorZone {
+            bounds: ColliderAabb::new(min_x, SPINE_MIN_X, min_z, 0.05),
+            kind: FloorZoneKind::CommonHallway,
+        });
+        // Executive Skybridge Corridor linking Main Hub West Wall to separate CFO Building
+        floor_zones.push(FloorZone {
+            bounds: cfo_corridor.bounds,
+            kind: FloorZoneKind::CfoCorridor,
+        });
+        // Separate CFO Executive Building
+        floor_zones.push(FloorZone {
+            bounds: cfo_bounds,
+            kind: FloorZoneKind::CfoOffice,
+        });
+        // Break Room
+        floor_zones.push(FloorZone {
+            bounds: ColliderAabb::new(min_x, SPINE_MIN_X, 0.05, 7.50),
+            kind: FloorZoneKind::BreakRoom,
+        });
+        // Central Spine Corridor
+        floor_zones.push(FloorZone {
+            bounds: spine_bounds,
+            kind: FloorZoneKind::CommonHallway,
+        });
+
+        // Helper to push a structural wall + matching collider.
+        let add_wall = |walls: &mut Vec<WallRect>,
+                        colliders: &mut Vec<ColliderAabb>,
+                        min_x: f32,
+                        max_x: f32,
+                        min_z: f32,
+                        max_z: f32,
+                        height: f32,
+                        kind: WallKind| {
+            if max_x <= min_x + 1e-4 || max_z <= min_z + 1e-4 {
+                return;
+            }
+            let w = WallRect {
+                min_x,
+                max_x,
+                min_z,
+                max_z,
+                height,
+                kind,
+            };
+            walls.push(w);
+            colliders.push(w.as_aabb());
+        };
 
         // Helper to push a cubicle divider wall & matching collider.
         let add_divider =
             |walls: &mut Vec<WallRect>, colliders: &mut Vec<ColliderAabb>, x0: f32, x1: f32, z0: f32, z1: f32| {
-                let w = WallRect {
-                    min_x: x0,
-                    max_x: x1,
-                    min_z: z0,
-                    max_z: z1,
-                    height: DIV_H,
-                    kind: WallKind::CubicleDivider,
-                };
-                walls.push(w);
-                colliders.push(w.as_aabb());
+                add_wall(walls, colliders, x0, x1, z0, z1, DIV_H, WallKind::CubicleDivider);
             };
+
+        // Common Wing Outer Back Walls (North wall over Kanban + Spine; West wall split cleanly
+        // around the Executive Skybridge Corridor portal `Z in [-3.40, -1.40]`).
+        add_wall(
+            &mut walls,
+            &mut colliders,
+            min_x - 0.20,
+            SPINE_MAX_X + CUT_T,
+            min_z - 0.20,
+            min_z,
+            OUTER_WALL_H,
+            WallKind::OuterBack,
+        );
+        add_wall(
+            &mut walls,
+            &mut colliders,
+            min_x - 0.20,
+            min_x,
+            min_z,
+            CORRIDOR_MIN_Z,
+            OUTER_WALL_H,
+            WallKind::OuterBack,
+        );
+        add_wall(
+            &mut walls,
+            &mut colliders,
+            min_x - 0.20,
+            min_x,
+            CORRIDOR_MAX_Z,
+            7.50 + CUT_T,
+            OUTER_WALL_H,
+            WallKind::OuterBack,
+        );
+
+        // Break Room South cutaway closure wall (stops cleanly before Spine West wall if spine extends south).
+        let br_south_max_x = if spine_max_z > 7.50 + 1e-3 {
+            SPINE_MIN_X - WALL_T
+        } else {
+            SPINE_MIN_X
+        };
+        add_wall(
+            &mut walls,
+            &mut colliders,
+            min_x,
+            br_south_max_x,
+            7.50,
+            7.50 + CUT_T,
+            CUT_H,
+            WallKind::OuterCutawayTrim,
+        );
+
+        // Spine West wall south of Break Room (frames spine cleanly against south-west void).
+        if spine_max_z > 7.50 + 1e-3 {
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                SPINE_MIN_X - WALL_T,
+                SPINE_MIN_X,
+                7.50,
+                spine_max_z + CUT_T,
+                CORR_WALL_H,
+                WallKind::CorridorWall,
+            );
+        }
+
+        // Spine South cutaway closure wall.
+        add_wall(
+            &mut walls,
+            &mut colliders,
+            SPINE_MIN_X,
+            SPINE_MAX_X + CUT_T,
+            spine_max_z,
+            spine_max_z + CUT_T,
+            CUT_H,
+            WallKind::OuterCutawayTrim,
+        );
+
+        // Spine East cutaway wall segments between corridor openings (sealed cleanly against void).
+        let mut spine_east_cursor_z = min_z;
+        for po in &placed {
+            let seg_end_z = po.corr_min_z - WALL_T;
+            if seg_end_z > spine_east_cursor_z + 1e-3 {
+                add_wall(
+                    &mut walls,
+                    &mut colliders,
+                    SPINE_MAX_X,
+                    SPINE_MAX_X + CUT_T,
+                    spine_east_cursor_z,
+                    seg_end_z,
+                    CUT_H,
+                    WallKind::OuterCutawayTrim,
+                );
+            }
+            spine_east_cursor_z = po.corr_max_z + CUT_T;
+        }
+        if spine_max_z > spine_east_cursor_z + 1e-3 {
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                SPINE_MAX_X,
+                SPINE_MAX_X + CUT_T,
+                spine_east_cursor_z,
+                spine_max_z,
+                CUT_H,
+                WallKind::OuterCutawayTrim,
+            );
+        }
 
         let mut remote_palette_idx = 0usize;
         let mut pod_light_positions: Vec<(Vec3, f32)> = Vec::new();
+        let mut corridor_light_positions: Vec<(Vec3, f32)> = Vec::new();
+        let mut filing_cabinets = Vec::new();
 
-        for (pod_idx, pp) in placed.into_iter().enumerate() {
-            let accent_color = if pp.spec.is_local {
+        for (pod_idx, po) in placed.into_iter().enumerate() {
+            let accent_color = if po.spec.is_local {
                 LOCAL_ACCENT_COLOR
             } else {
                 let c = REMOTE_ACCENT_PALETTE[remote_palette_idx % REMOTE_ACCENT_PALETTE.len()];
@@ -859,26 +1092,134 @@ impl OfficeLayout {
                 c
             };
 
-            let mut cubicle_indices = Vec::with_capacity(pp.cubicle_count);
-            let mut remaining = pp.cubicle_count;
+            // Register this host's dedicated corridor & private office floor zones.
+            let corr_bounds =
+                ColliderAabb::new(SPINE_MAX_X, po.office_min_x, po.corr_min_z, po.corr_max_z);
+            let office_bounds = ColliderAabb::new(
+                po.office_min_x,
+                po.office_max_x,
+                po.office_min_z,
+                po.office_max_z,
+            );
+            floor_zones.push(FloorZone {
+                bounds: corr_bounds,
+                kind: FloorZoneKind::HostCorridor { pod_index: pod_idx },
+            });
+            floor_zones.push(FloorZone {
+                bounds: office_bounds,
+                kind: FloorZoneKind::HostOffice { pod_index: pod_idx },
+            });
 
-            for r in 0..pp.rows {
-                let cols_in_row = remaining.min(pp.cols);
+            // Corridor walls: tall North corridor wall + low cutaway South corridor wall.
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                SPINE_MAX_X,
+                po.office_min_x - WALL_T,
+                po.corr_min_z - WALL_T,
+                po.corr_min_z,
+                CORR_WALL_H,
+                WallKind::CorridorWall,
+            );
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                SPINE_MAX_X,
+                po.office_min_x - WALL_T,
+                po.corr_max_z,
+                po.corr_max_z + CUT_T,
+                CUT_H,
+                WallKind::OuterCutawayTrim,
+            );
+
+            // Host Office North back wall (full 3.15m on Office 0 for the banner; 2.45m on subsequent offices).
+            let north_t = if pod_idx == 0 { 0.20 } else { WALL_T };
+            let north_kind = if pod_idx == 0 {
+                WallKind::OuterBack
+            } else {
+                WallKind::HostOfficeWall
+            };
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                po.office_min_x - WALL_T,
+                po.office_max_x + CUT_T,
+                po.office_min_z - north_t,
+                po.office_min_z,
+                po.wall_height,
+                north_kind,
+            );
+
+            // Host Office West wall split cleanly around the corridor doorway opening `[corr_min_z, corr_max_z]`.
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                po.office_min_x - WALL_T,
+                po.office_min_x,
+                po.office_min_z,
+                po.corr_min_z,
+                po.wall_height,
+                WallKind::HostOfficeWall,
+            );
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                po.office_min_x - WALL_T,
+                po.office_min_x,
+                po.corr_max_z,
+                po.office_max_z + CUT_T,
+                po.wall_height,
+                WallKind::HostOfficeWall,
+            );
+
+            // Host Office East & South cutaway perimeter walls (unobstructed isometric sightlines).
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                po.office_max_x,
+                po.office_max_x + CUT_T,
+                po.office_min_z,
+                po.office_max_z,
+                CUT_H,
+                WallKind::OuterCutawayTrim,
+            );
+            add_wall(
+                &mut walls,
+                &mut colliders,
+                po.office_min_x,
+                po.office_max_x + CUT_T,
+                po.office_max_z,
+                po.office_max_z + CUT_T,
+                CUT_H,
+                WallKind::OuterCutawayTrim,
+            );
+
+            // Corridor overhead fluorescent light centered above the connecting hallway.
+            let corr_mid_x = (SPINE_MAX_X + po.office_min_x) * 0.5;
+            let corr_mid_z = (po.corr_min_z + po.corr_max_z) * 0.5;
+            corridor_light_positions.push((Vec3::new(corr_mid_x, 2.95, corr_mid_z), 1.65));
+
+            // Cubicles inside this host's private office.
+            let mut cubicle_indices = Vec::with_capacity(po.cubicle_count);
+            let mut remaining = po.cubicle_count;
+
+            for r in 0..po.rows {
+                let cols_in_row = remaining.min(po.cols);
                 remaining = remaining.saturating_sub(cols_in_row);
                 if cols_in_row == 0 {
                     break;
                 }
 
-                let row_z_back = pp.z_start + r as f32 * ROW_PITCH_Z;
+                let row_z_back = po.cubicles_z_start + r as f32 * ROW_PITCH_Z;
                 let cz = row_z_back + CUBICLE_BACK_OFFSET;
                 let row_z_front = cz + CUBICLE_FRONT_OFFSET;
-                let row_x_end = pp.x_start + cols_in_row as f32 * CUBICLE_W;
+                let row_x_end = po.cubicles_x_start + cols_in_row as f32 * CUBICLE_W;
 
                 // Continuous back divider wall along -Z for this row.
                 add_divider(
                     &mut walls,
                     &mut colliders,
-                    pp.x_start - DIV_T * 0.5,
+                    po.cubicles_x_start - DIV_T * 0.5,
                     row_x_end + DIV_T * 0.5,
                     row_z_back,
                     row_z_back + DIV_T,
@@ -886,7 +1227,7 @@ impl OfficeLayout {
 
                 // Shared vertical side dividers between/around cubicles in this row.
                 for d in 0..=cols_in_row {
-                    let dx = pp.x_start + d as f32 * CUBICLE_W;
+                    let dx = po.cubicles_x_start + d as f32 * CUBICLE_W;
                     add_divider(
                         &mut walls,
                         &mut colliders,
@@ -899,7 +1240,7 @@ impl OfficeLayout {
 
                 // Individual open-entrance cubicles along this row.
                 for c in 0..cols_in_row {
-                    let col_x0 = pp.x_start + c as f32 * CUBICLE_W;
+                    let col_x0 = po.cubicles_x_start + c as f32 * CUBICLE_W;
                     let cx = col_x0 + CUBICLE_W * 0.5;
                     let left_inner_x = col_x0 + DIV_T * 0.5;
                     let right_inner_x = col_x0 + CUBICLE_W - DIV_T * 0.5;
@@ -959,107 +1300,77 @@ impl OfficeLayout {
                     cubicle_indices.push(slot_index);
                 }
 
-                // Overhead fluorescent tube centered above this row of the pod.
-                let row_mid_x = (pp.x_start + row_x_end) * 0.5;
+                // Overhead fluorescent tube centered above this row of the office.
+                let row_mid_x = (po.cubicles_x_start + row_x_end) * 0.5;
                 let tube_len = ((cols_in_row as f32) * 1.1).clamp(1.9, 3.2);
                 pod_light_positions.push((Vec3::new(row_mid_x, 3.05, cz - 0.15), tube_len));
             }
 
-            let pod_x0 = pp.x_start - DIV_T * 0.5;
-            let pod_x1 = pp.x_start + pp.width + DIV_T * 0.5;
-            let pod_z0 = pp.z_start;
-            let pod_z1 = pp.z_start + pp.depth;
+            // Filing cabinets neatly tucked along each host office's North back wall (clear of cubicles).
+            if pod_idx == 0 {
+                let office0_mid_x = (po.office_min_x + po.office_max_x) * 0.5;
+                for &fx in &[
+                    office0_mid_x - 3.25,
+                    office0_mid_x - 3.90,
+                    office0_mid_x + 3.25,
+                    office0_mid_x + 3.90,
+                ] {
+                    if fx >= po.office_min_x + 0.45 && fx <= po.office_max_x - 0.45 {
+                        filing_cabinets.push(FilingCabinet {
+                            pos: Vec3::new(fx, 0.0, po.office_min_z + 0.42),
+                            yaw: 0.0,
+                        });
+                        colliders.push(ColliderAabb::new(
+                            fx - 0.30,
+                            fx + 0.30,
+                            po.office_min_z + 0.05,
+                            po.office_min_z + 0.80,
+                        ));
+                    }
+                }
+            } else {
+                for &fx in &[po.office_min_x + 0.55, po.office_max_x - 0.55] {
+                    filing_cabinets.push(FilingCabinet {
+                        pos: Vec3::new(fx, 0.0, po.office_min_z + 0.42),
+                        yaw: 0.0,
+                    });
+                    colliders.push(ColliderAabb::new(
+                        fx - 0.30,
+                        fx + 0.30,
+                        po.office_min_z + 0.05,
+                        po.office_min_z + 0.80,
+                    ));
+                }
+            }
+
+            let corridor = HostCorridor {
+                bounds: corr_bounds,
+                spine_entry: Vec3::new(SPINE_MAX_X, 0.0, corr_mid_z),
+                office_doorway: Vec3::new(po.office_min_x - WALL_T * 0.5, 0.0, corr_mid_z),
+                width: CORRIDOR_W,
+                doorway_wall_height: po.wall_height,
+            };
 
             host_pods.push(HostPod {
-                host_name: pp.spec.host_name,
-                is_local: pp.spec.is_local,
-                connected: pp.spec.connected,
-                bounds: ColliderAabb::new(
-                    pod_x0 - 0.20,
-                    pod_x1 + 0.20,
-                    pod_z0 - 0.20,
-                    pod_z1 + 0.20,
-                ),
-                sign_pos: Vec3::new((pod_x0 + pod_x1) * 0.5, 2.48, pod_z0 - 0.06),
+                host_name: po.spec.host_name,
+                is_local: po.spec.is_local,
+                connected: po.spec.connected,
+                bounds: office_bounds,
+                corridor,
+                sign_pos: Vec3::new(corr_mid_x, 2.10, po.corr_min_z),
                 cubicle_indices,
                 accent_color,
             });
         }
 
-        // Dynamically size office floor to comfortably enclose all pods + perimeter corridors.
-        let max_x = (content_max_x + 1.65).max(10.0);
-        let max_z = (content_max_z + 2.25).max(7.5);
-
-        // If office floor grew beyond the break room's south edge, close the break room south wall.
-        if max_z > 7.55 {
-            let br_south = WallRect {
-                min_x: -10.0,
-                max_x: -5.8,
-                min_z: 7.34,
-                max_z: 7.50,
-                height: 2.35,
-                kind: WallKind::BreakRoomPartition,
-            };
-            walls.push(br_south);
-            colliders.push(br_south.as_aabb());
-        }
-
-        // Main Building outer back walls (full height 3.15m, cutaway diorama silhouette).
-        // The West back wall splits cleanly around the Executive Corridor portal (`Z in [-3.40, -1.40]`).
-        let main_north_wall = WallRect {
-            min_x: min_x - 0.2,
-            max_x: max_x + 0.2,
-            min_z: min_z - 0.2,
-            max_z: min_z,
-            height: 3.15,
-            kind: WallKind::OuterBack,
-        };
-        let main_west_north = WallRect {
-            min_x: min_x - 0.2,
-            max_x: min_x,
-            min_z,
-            max_z: CORRIDOR_MIN_Z,
-            height: 3.15,
-            kind: WallKind::OuterBack,
-        };
-        let main_west_south = WallRect {
-            min_x: min_x - 0.2,
-            max_x: min_x,
-            min_z: CORRIDOR_MAX_Z,
-            max_z: max_z + 0.2,
-            height: 3.15,
-            kind: WallKind::OuterBack,
-        };
-        for w in [main_north_wall, main_west_north, main_west_south] {
-            walls.push(w);
-            colliders.push(w.as_aabb());
-        }
-
-        // Low cutaway trim on front (+X, +Z) edges so isometric sightlines stay unobstructed.
-        walls.push(WallRect {
-            min_x: max_x,
-            max_x: max_x + 0.18,
-            min_z,
-            max_z: max_z + 0.18,
-            height: 0.22,
-            kind: WallKind::OuterCutawayTrim,
-        });
-        walls.push(WallRect {
-            min_x,
-            max_x: max_x + 0.18,
-            min_z: max_z,
-            max_z: max_z + 0.18,
-            height: 0.22,
-            kind: WallKind::OuterCutawayTrim,
-        });
-
-        // "THE WORK IS IMPORTANT" banner centered above the bullpen on the back wall.
-        let banner_x = ((BULLPEN_MIN_X + max_x) * 0.5).clamp(min_x + 3.1, max_x - 3.1);
+        // "THE WORK IS IMPORTANT" banner centered on the flagship local host office's North back wall.
+        let banner_x = host_pods
+            .first()
+            .map(|p| (p.bounds.min_x + p.bounds.max_x) * 0.5)
+            .unwrap_or(4.5);
         let banner_center = Vec3::new(banner_x, 2.15, min_z + 0.05);
 
         // Wall-mounted 4-column Kanban board on the North Back Wall in the wide-open northwest alcove.
-        // Clear of west wall (-10.0), left filing cabinets (x >= -1.25), Break Room (z >= 0.05),
-        // and bullpen pods (x >= -3.20).
         let kanban_board = WallKanbanBoard {
             center: Vec3::new(-6.60, 1.72, min_z + 0.04),
             width: 3.20,
@@ -1069,40 +1380,7 @@ impl OfficeLayout {
             label_anchor: Vec3::new(-6.60, 2.75, min_z + 0.08),
         };
 
-        // Filing cabinets along back wall flanking the banner + two beside the Break Room.
-        let mut filing_cabinets = Vec::new();
-        let left_cab_end = banner_x - 3.05;
-        for i in 0..3 {
-            let fx = left_cab_end - i as f32 * 0.65;
-            if fx >= min_x + 0.85 {
-                filing_cabinets.push(FilingCabinet {
-                    pos: Vec3::new(fx, 0.0, min_z + 0.45),
-                    yaw: 0.0,
-                });
-                colliders.push(ColliderAabb::new(
-                    fx - 0.30,
-                    fx + 0.30,
-                    min_z + 0.05,
-                    min_z + 0.85,
-                ));
-            }
-        }
-        let right_cab_start = banner_x + 3.05;
-        for i in 0..4 {
-            let fx = right_cab_start + i as f32 * 0.65;
-            if fx <= max_x - 0.85 {
-                filing_cabinets.push(FilingCabinet {
-                    pos: Vec3::new(fx, 0.0, min_z + 0.45),
-                    yaw: 0.0,
-                });
-                colliders.push(ColliderAabb::new(
-                    fx - 0.30,
-                    fx + 0.30,
-                    min_z + 0.05,
-                    min_z + 0.85,
-                ));
-            }
-        }
+        // Two filing cabinets beside the Break Room in the Spine Corridor.
         for &fz in &[4.55, 5.25] {
             filing_cabinets.push(FilingCabinet {
                 pos: Vec3::new(-5.42, 0.0, fz),
@@ -1111,10 +1389,10 @@ impl OfficeLayout {
             colliders.push(ColliderAabb::new(-5.80, -5.05, fz - 0.30, fz + 0.30));
         }
 
-        // Suspended overhead fluorescent ceiling lights:
-        // Place pod lights + corridor light + break room light so the first 7 shader lights
-        // illuminate all pods and the break room evenly.
-        let mut lights = Vec::with_capacity(pod_light_positions.len() + 2);
+        // Suspended overhead fluorescent ceiling lights prioritized so the shader's 16 local
+        // light pools evenly illuminate all host offices, common rooms, corridors, and spine.
+        let mut lights =
+            Vec::with_capacity(pod_light_positions.len() + corridor_light_positions.len() + 6);
         for (pos, length) in pod_light_positions {
             lights.push(LightFixture {
                 pos,
@@ -1122,9 +1400,9 @@ impl OfficeLayout {
                 along_z: false,
             });
         }
-        // Main corridor light outside the Break Room doorway.
+        // Main spine corridor light outside the Break Room doorway.
         lights.push(LightFixture {
-            pos: Vec3::new(-4.15, 3.05, 1.8),
+            pos: Vec3::new(-4.50, 3.05, 1.8),
             length: 2.0,
             along_z: true,
         });
@@ -1152,12 +1430,30 @@ impl OfficeLayout {
             length: 1.8,
             along_z: true,
         });
+        // Dedicated overhead fluorescent tubes down each host's connecting corridor.
+        for (pos, length) in corridor_light_positions {
+            lights.push(LightFixture {
+                pos,
+                length,
+                along_z: false,
+            });
+        }
+        // Additional spine corridor lights when many host offices extend the spine southward.
+        let mut spine_lz = 9.5f32;
+        while spine_lz < spine_max_z - 1.5 {
+            lights.push(LightFixture {
+                pos: Vec3::new(-4.50, 3.05, spine_lz),
+                length: 2.0,
+                along_z: true,
+            });
+            spine_lz += 7.5;
+        }
 
-        // Manager spawns in the open main corridor right outside the Break Room doorway.
+        // Manager spawns in the open central spine corridor right outside the Break Room doorway.
         let spawn_pos = Vec3::new(-4.20, 0.0, 3.10);
 
         // Break Room coffee station & well-spaced standing spots (all clear of counters,
-        // fridge, doorway, ajar door leaf, break table + chair meshes, and optional south wall).
+        // fridge, doorway, ajar door leaf, break table + chair meshes, and south wall).
         let coffee_maker_pos = Vec3::new(-9.55, 0.94, 3.58);
         let coffee_xz = Vec2::new(coffee_maker_pos.x, coffee_maker_pos.z);
         let table_xz = Vec2::new(-7.80, 5.35);
@@ -1182,7 +1478,7 @@ impl OfficeLayout {
             make_spot(BreakRoomSpotKind::Lounge, -6.50, 6.50, table_xz),
         ];
 
-        // Exterior void blockers outside the two buildings & connecting corridor so neither
+        // Exterior void blockers outside the two buildings & connecting CFO corridor so neither
         // player movement nor A* pathfinding can cut across the open exterior gap.
         let void_blockers = vec![
             ColliderAabb::new(CFO_MAX_X, min_x, min_z, CORRIDOR_MIN_Z),
@@ -1201,6 +1497,7 @@ impl OfficeLayout {
             world_max_x,
             world_min_z,
             world_max_z,
+            &floor_zones,
             &colliders,
             &void_blockers,
             DEFAULT_NAV_RADIUS,
@@ -1211,6 +1508,8 @@ impl OfficeLayout {
             max_x,
             min_z,
             max_z,
+            spine_bounds,
+            floor_zones,
             break_room_bounds,
             coffee_maker_pos,
             break_room_spots,
@@ -1340,17 +1639,42 @@ impl OfficeLayout {
         }
     }
 
-    /// Return `true` if a circle of `radius` at `pos` fits inside the office floor
-    /// (Main Building, Executive Corridor, or separate CFO Building) without intersecting any
-    /// wall, furniture collider, or exterior void.
+    /// Return `true` if `pos` lies inside at least one walkable room or corridor floor zone
+    /// (i.e. not inside an empty void gap between offices/corridors).
+    pub fn is_in_floor_zones(&self, pos: Vec2) -> bool {
+        self.floor_zones
+            .iter()
+            .any(|z| z.bounds.contains_point(pos))
+    }
+
+    fn nearest_point_in_floor_zones(&self, pos: Vec2) -> Vec2 {
+        let mut best = Vec2::new(self.spawn_pos.x, self.spawn_pos.z);
+        let mut best_d2 = f32::INFINITY;
+        for z in &self.floor_zones {
+            let b = z.bounds;
+            let clamped = Vec2::new(pos.x.clamp(b.min_x, b.max_x), pos.y.clamp(b.min_z, b.max_z));
+            let d2 = (clamped - pos).length_squared();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = clamped;
+            }
+        }
+        best
+    }
+
+    /// Return `true` if a circle of `radius` at `pos` fits inside a valid room or corridor floor
+    /// (Main Hub, Executive Corridor, separate CFO Building, or any Host Corridor/Office) without
+    /// intersecting any wall, furniture collider, or exterior void.
     pub fn is_point_walkable(&self, pos: Vec2, radius: f32) -> bool {
         let world = self.world_bounds();
-        let pad = radius + 0.12;
-        if pos.x < world.min_x + pad
-            || pos.x > world.max_x - pad
-            || pos.y < world.min_z + pad
-            || pos.y > world.max_z - pad
+        if pos.x < world.min_x + radius
+            || pos.x > world.max_x - radius
+            || pos.y < world.min_z + radius
+            || pos.y > world.max_z - radius
         {
+            return false;
+        }
+        if !self.is_in_floor_zones(pos) {
             return false;
         }
         !self.colliders.iter().any(|c| c.intersects_circle(pos, radius))
@@ -1363,16 +1687,18 @@ impl OfficeLayout {
     /// Return `true` if a circle of `radius` can move in a straight line from `a` to `b`
     /// without clipping any wall, desk, chair, exterior void, or floor boundary.
     pub fn has_clear_line_of_sight(&self, a: Vec2, b: Vec2, radius: f32) -> bool {
+        if !self.is_in_floor_zones(a) || !self.is_in_floor_zones(b) {
+            return false;
+        }
         let world = self.world_bounds();
-        let pad = radius + 0.12;
-        if a.x < world.min_x + pad
-            || a.x > world.max_x - pad
-            || a.y < world.min_z + pad
-            || a.y > world.max_z - pad
-            || b.x < world.min_x + pad
-            || b.x > world.max_x - pad
-            || b.y < world.min_z + pad
-            || b.y > world.max_z - pad
+        if a.x < world.min_x + radius
+            || a.x > world.max_x - radius
+            || a.y < world.min_z + radius
+            || a.y > world.max_z - radius
+            || b.x < world.min_x + radius
+            || b.x > world.max_x - radius
+            || b.y < world.min_z + radius
+            || b.y > world.max_z - radius
         {
             return false;
         }
@@ -1386,14 +1712,12 @@ impl OfficeLayout {
 
     /// Compute a smooth, obstacle-avoiding waypoint path from `start` to `goal` using
     /// 8-directional grid A* with octile heuristic, no diagonal corner-cutting, nearest-walkable
-    /// goal snapping when clicking inside an obstacle, and circle-swept LOS string-pulling.
+    /// goal snapping when clicking inside an obstacle or void, and circle-swept LOS string-pulling.
     pub fn find_path(&self, start: Vec2, goal: Vec2, radius: f32) -> Vec<Vec2> {
         let world = self.world_bounds();
         let clamped_goal = Vec2::new(
-            goal.x
-                .clamp(world.min_x + radius + 0.12, world.max_x - radius - 0.12),
-            goal.y
-                .clamp(world.min_z + radius + 0.12, world.max_z - radius - 0.12),
+            goal.x.clamp(world.min_x + radius, world.max_x - radius),
+            goal.y.clamp(world.min_z + radius, world.max_z - radius),
         );
 
         // Fast path: straight line is completely clear and goal is walkable.
@@ -1417,6 +1741,7 @@ impl OfficeLayout {
                 world.max_x,
                 world.min_z,
                 world.max_z,
+                &self.floor_zones,
                 &self.colliders,
                 &self.void_blockers,
                 radius,
@@ -1491,26 +1816,30 @@ impl OfficeLayout {
         smoothed
     }
 
-    /// Resolve player XZ movement against outer bounds, exterior voids, and all interior colliders.
+    /// Resolve player XZ movement against floor zones, exterior voids, walls, and interior colliders.
     pub fn clamp_and_collide(&self, pos: Vec2, radius: f32) -> Vec2 {
         let world = self.world_bounds();
         let mut p = Vec2::new(
-            pos.x
-                .clamp(world.min_x + radius + 0.12, world.max_x - radius - 0.12),
-            pos.y
-                .clamp(world.min_z + radius + 0.12, world.max_z - radius - 0.12),
+            pos.x.clamp(world.min_x + radius, world.max_x - radius),
+            pos.y.clamp(world.min_z + radius, world.max_z - radius),
         );
-        // Two relaxation passes prevent corner tunneling.
-        for _ in 0..2 {
+        if !self.is_in_floor_zones(p) {
+            p = self.nearest_point_in_floor_zones(p);
+        }
+        // Three relaxation passes prevent corner tunneling at corridor junctions.
+        for _ in 0..3 {
             for c in self.colliders.iter().chain(&self.void_blockers) {
                 p = c.resolve_circle(p, radius);
             }
-            p.x = p
-                .x
-                .clamp(world.min_x + radius + 0.12, world.max_x - radius - 0.12);
-            p.y = p
-                .y
-                .clamp(world.min_z + radius + 0.12, world.max_z - radius - 0.12);
+            p.x = p.x.clamp(world.min_x + radius, world.max_x - radius);
+            p.y = p.y.clamp(world.min_z + radius, world.max_z - radius);
+        }
+        if !self.is_in_floor_zones(p) {
+            if let Some((ix, iz)) = self.nav_grid.nearest_walkable_cell(p) {
+                p = self.nav_grid.cell_center(ix, iz);
+            } else {
+                p = Vec2::new(self.spawn_pos.x, self.spawn_pos.z);
+            }
         }
         p
     }
@@ -1653,7 +1982,7 @@ impl PlayerState {
     pub fn new(spawn: Vec3) -> Self {
         Self {
             pos: spawn,
-            yaw: 2.15,
+            yaw: 1.20,
             walk_cycle: 0.0,
             is_moving: false,
             walk_path: VecDeque::new(),
@@ -2513,6 +2842,143 @@ mod tests {
         assert!(
             (final_pos - stand_xz).length() < 0.25,
             "manager stopped at {final_pos:?} instead of CFO stand_pos {stand_xz:?}"
+        );
+    }
+
+    #[test]
+    fn every_host_has_separate_office_with_dedicated_corridor_and_void_separation() {
+        let specs = [
+            HostPodSpec {
+                host_name: "alkonost".into(),
+                is_local: true,
+                connected: true,
+                agent_count: 3,
+            },
+            HostPodSpec {
+                host_name: "macbookpro".into(),
+                is_local: false,
+                connected: true,
+                agent_count: 2,
+            },
+            HostPodSpec {
+                host_name: "matrix".into(),
+                is_local: false,
+                connected: true,
+                agent_count: 4,
+            },
+            HostPodSpec {
+                host_name: "swarm:demo".into(),
+                is_local: true,
+                connected: true,
+                agent_count: 3,
+            },
+        ];
+        let layout = OfficeLayout::build_for_hosts(&specs);
+        assert_eq!(layout.host_pods.len(), 4);
+        assert_layout_invariants(&layout, "4-host-separate-offices");
+
+        for (i, pod) in layout.host_pods.iter().enumerate() {
+            // Corridor must have generous width and connect central spine directly to host office.
+            assert!(
+                pod.corridor.width >= 1.8,
+                "corridor for '{}' too narrow: {:.2}m",
+                pod.host_name,
+                pod.corridor.width
+            );
+            assert!(
+                (pod.corridor.bounds.min_x - layout.spine_bounds.max_x).abs() < 0.01,
+                "corridor for '{}' must connect to spine_bounds.max_x",
+                pod.host_name
+            );
+            assert!(
+                (pod.corridor.bounds.max_x - pod.bounds.min_x).abs() < 0.01,
+                "corridor for '{}' must connect to office bounds.min_x",
+                pod.host_name
+            );
+
+            // Swept walk straight down the center of the corridor into the office must be 100% clear.
+            let corr_start = Vec2::new(
+                pod.corridor.spine_entry.x - 0.30,
+                pod.corridor.spine_entry.z,
+            );
+            let corr_end = Vec2::new(
+                pod.corridor.office_doorway.x + 0.65,
+                pod.corridor.office_doorway.z,
+            );
+            assert!(
+                layout.has_clear_line_of_sight(corr_start, corr_end, DEFAULT_NAV_RADIUS),
+                "corridor for '{}' blocked between {corr_start:?} and {corr_end:?}",
+                pod.host_name
+            );
+
+            // Every pair of host offices must be disjoint and have no direct floor LOS.
+            for (offset, other) in layout.host_pods.iter().skip(i + 1).enumerate() {
+                assert!(!pod.bounds.overlaps(&other.bounds));
+                assert!(!pod.corridor.bounds.overlaps(&other.corridor.bounds));
+                assert!(!pod.corridor.bounds.overlaps(&other.bounds));
+                assert!(!other.corridor.bounds.overlaps(&pod.bounds));
+
+                // Consecutive offices must be separated by an explicit empty dark void band.
+                if offset == 0 {
+                    let gap_z = (pod.bounds.max_z + other.bounds.min_z) * 0.5;
+                    let gap_pt = Vec2::new(pod.bounds.center().x, gap_z);
+                    assert!(
+                        other.bounds.min_z - pod.bounds.max_z >= 2.0,
+                        "expected >= 2.0m void gap between '{}' and '{}'",
+                        pod.host_name,
+                        other.host_name
+                    );
+                    assert!(
+                        !layout.is_in_floor_zones(gap_pt),
+                        "expected empty void at {gap_pt:?} between '{}' and '{}'",
+                        pod.host_name,
+                        other.host_name
+                    );
+                    assert!(
+                        !layout.is_point_walkable(gap_pt, DEFAULT_NAV_RADIUS),
+                        "void midpoint {gap_pt:?} between '{}' and '{}' must not be walkable",
+                        pod.host_name,
+                        other.host_name
+                    );
+                }
+
+                // Direct straight-line LOS between cubicles in different host offices must be blocked.
+                let a = layout.cubicles[pod.cubicle_indices[0]].inspect_stand_pos;
+                let b = layout.cubicles[other.cubicle_indices[0]].inspect_stand_pos;
+                let a_xz = Vec2::new(a.x, a.z);
+                let b_xz = Vec2::new(b.x, b.z);
+                assert!(
+                    !layout.has_clear_line_of_sight(a_xz, b_xz, DEFAULT_NAV_RADIUS),
+                    "different host offices '{}' and '{}' should not have direct floor LOS",
+                    pod.host_name,
+                    other.host_name
+                );
+
+                // A* path between the two offices MUST traverse the spine corridor!
+                let path = layout.find_path(a_xz, b_xz, DEFAULT_NAV_RADIUS);
+                assert!(!path.is_empty());
+                let visits_spine = path.iter().any(|&p| layout.spine_bounds.contains_point(p));
+                assert!(
+                    visits_spine,
+                    "path from '{}' to '{}' must route through central spine corridor, got {:?}",
+                    pod.host_name,
+                    other.host_name,
+                    path
+                );
+            }
+        }
+
+        // Clicking inside the void gap between offices 0 and 1 must snap onto valid walkable floor.
+        let void_click = Vec2::new(
+            layout.host_pods[0].bounds.center().x,
+            (layout.host_pods[0].bounds.max_z + layout.host_pods[1].bounds.min_z) * 0.5,
+        );
+        assert!(!layout.is_point_walkable(void_click, DEFAULT_NAV_RADIUS));
+        let mut player = PlayerState::new(layout.spawn_pos);
+        let landed = simulate_walk_to(&layout, &mut player, void_click);
+        assert!(
+            layout.is_point_walkable(landed, player.radius),
+            "void click snapped to non-walkable point {landed:?}"
         );
     }
 }

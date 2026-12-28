@@ -345,12 +345,13 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<
     };
 
     for (idx, pod) in state.layout.host_pods.iter().enumerate() {
-        // Anchor the host pod banner along the pod's open front aisle edge (`+Z`) so it sits
-        // cleanly on the open corridor facing the isometric camera without obscuring nameplates.
+        // Anchor each host office banner directly above its dedicated connecting corridor
+        // wall/doorway so every machine's hallway is unmistakably labeled without colliding
+        // with neighboring offices' agent nameplates.
         let world_anchor = Vec3::new(
-            pod.sign_pos.x,
-            0.06,
-            pod.bounds.max_z + 0.34,
+            pod.corridor.bounds.center().x,
+            1.78,
+            pod.corridor.bounds.min_z,
         );
         let Some(screen_pos) =
             state
@@ -360,10 +361,10 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<
             continue;
         };
 
-        if screen_pos.x < 60.0
-            || screen_pos.x > state.viewport_w - 60.0
+        if screen_pos.x < 40.0
+            || screen_pos.x > state.viewport_w - 40.0
             || screen_pos.y < 18.0
-            || screen_pos.y > state.viewport_h - 60.0
+            || screen_pos.y > state.viewport_h - 48.0
         {
             continue;
         }
@@ -393,11 +394,11 @@ fn draw_host_pod_banners(ctx: &Context, state: &HudState<'_>, actions: &mut Vec<
         };
         let approx_half_w = (label.len() as f32 * 3.4 + 14.0).min(130.0);
 
-        // Nudge slightly down if close to any projected agent nameplate.
-        let mut y = screen_pos.y - 10.0;
+        // Nudge slightly up/down if close to any projected agent nameplate.
+        let mut y = screen_pos.y - 12.0;
         for ap in &agent_anchors {
-            if (ap.x - screen_pos.x).abs() < 110.0 && (ap.y - y).abs() < 34.0 {
-                y = ap.y + 34.0;
+            if (ap.x - screen_pos.x).abs() < 110.0 && (ap.y - y).abs() < 32.0 {
+                y = ap.y - 34.0;
             }
         }
 
@@ -2237,57 +2238,45 @@ fn draw_bottom_right_minimap(
                             Pos2::new(map_center.x + u * scale, map_center.y + v * scale)
                         };
 
-                        // Office floor diamond polygon
-                        let corners = [
-                            project_iso(state.layout.min_x, state.layout.min_z),
-                            project_iso(state.layout.max_x, state.layout.min_z),
-                            project_iso(state.layout.max_x, state.layout.max_z),
-                            project_iso(state.layout.min_x, state.layout.max_z),
-                        ];
-                        painter.add(egui::Shape::convex_polygon(
-                            corners.to_vec(),
-                            Color32::from_rgb(46, 58, 56),
-                            Stroke::new(1.2, Color32::from_rgb(120, 138, 134)),
-                        ));
+                        // Discrete room-and-corridor floorplan (common wing + spine + per-host corridors & offices).
+                        let draw_zone_poly = |b: mid_core::ColliderAabb, fill: Color32, stroke: Stroke| {
+                            let pts = [
+                                project_iso(b.min_x, b.min_z),
+                                project_iso(b.max_x, b.min_z),
+                                project_iso(b.max_x, b.max_z),
+                                project_iso(b.min_x, b.max_z),
+                            ];
+                            painter.add(egui::Shape::convex_polygon(pts.to_vec(), fill, stroke));
+                        };
+
+                        // Common hallway zones (Northwest Kanban gallery + Central Spine Corridor).
+                        for zone in &state.layout.floor_zones {
+                            if zone.kind == mid_core::FloorZoneKind::CommonHallway {
+                                draw_zone_poly(
+                                    zone.bounds,
+                                    Color32::from_rgb(46, 58, 56),
+                                    Stroke::new(1.0, Color32::from_rgb(112, 130, 126)),
+                                );
+                            }
+                        }
 
                         // Break room floor diamond
-                        let br = state.layout.break_room_bounds;
-                        let br_pts = [
-                            project_iso(br.min_x, br.min_z),
-                            project_iso(br.max_x, br.min_z),
-                            project_iso(br.max_x, br.max_z),
-                            project_iso(br.min_x, br.max_z),
-                        ];
-                        painter.add(egui::Shape::convex_polygon(
-                            br_pts.to_vec(),
+                        draw_zone_poly(
+                            state.layout.break_room_bounds,
                             Color32::from_rgb(84, 82, 74),
-                            Stroke::new(0.8, Color32::from_rgb(138, 138, 128)),
-                        ));
+                            Stroke::new(0.9, Color32::from_rgb(138, 138, 128)),
+                        );
 
-                        // Executive Skybridge Corridor linking Main Building to CFO Building
-                        let corr_b = state.layout.cfo_corridor.bounds;
-                        let corr_pts = [
-                            project_iso(corr_b.min_x, corr_b.min_z),
-                            project_iso(corr_b.max_x, corr_b.min_z),
-                            project_iso(corr_b.max_x, corr_b.max_z),
-                            project_iso(corr_b.min_x, corr_b.max_z),
-                        ];
-                        painter.add(egui::Shape::convex_polygon(
-                            corr_pts.to_vec(),
+                        // Executive Skybridge Corridor linking Main Hub to separate CFO Building
+                        draw_zone_poly(
+                            state.layout.cfo_corridor.bounds,
                             Color32::from_rgb(56, 68, 60),
                             Stroke::new(0.9, Color32::from_rgb(174, 148, 86)),
-                        ));
+                        );
 
                         // Separate CFO Executive Building floor diamond + gold CFO marker
-                        let cfo_b = state.layout.cfo_office.bounds;
-                        let cfo_pts = [
-                            project_iso(cfo_b.min_x, cfo_b.min_z),
-                            project_iso(cfo_b.max_x, cfo_b.min_z),
-                            project_iso(cfo_b.max_x, cfo_b.max_z),
-                            project_iso(cfo_b.min_x, cfo_b.max_z),
-                        ];
-                        painter.add(egui::Shape::convex_polygon(
-                            cfo_pts.to_vec(),
+                        draw_zone_poly(
+                            state.layout.cfo_office.bounds,
                             if state.selected_cfo_office {
                                 Color32::from_rgb(56, 74, 58)
                             } else {
@@ -2297,7 +2286,7 @@ fn draw_bottom_right_minimap(
                                 if state.selected_cfo_office { 1.8 } else { 1.1 },
                                 COL_CFO_GOLD,
                             ),
-                        ));
+                        );
                         let cfo_dot = project_iso(
                             state.layout.cfo_office.chair_pos.x,
                             state.layout.cfo_office.chair_pos.z,
@@ -2308,15 +2297,8 @@ fn draw_bottom_right_minimap(
                             painter.circle_stroke(cfo_dot, r, Stroke::new(1.3, COL_CFO_GOLD));
                         }
 
-                        // Host Pod outlines tinted with each pod's accent color (violet for Antigravity swarms)!
+                        // Per-host connecting corridors & separate private offices tinted with each host's accent!
                         for pod in &state.layout.host_pods {
-                            let b = pod.bounds;
-                            let pod_pts = [
-                                project_iso(b.min_x, b.min_z),
-                                project_iso(b.max_x, b.min_z),
-                                project_iso(b.max_x, b.max_z),
-                                project_iso(b.min_x, b.max_z),
-                            ];
                             let is_swarm_pod = mid_core::is_swarm_host_name(&pod.host_name);
                             let is_selected_pod =
                                 state.selected_host == Some(pod.host_name.as_str());
@@ -2325,20 +2307,51 @@ fn draw_bottom_right_minimap(
                             } else {
                                 accent_to_color32(pod.accent_color)
                             };
+
+                            // Connecting corridor floor + accent guide runner leading from spine into office
+                            let cb = pod.corridor.bounds;
+                            draw_zone_poly(
+                                cb,
+                                Color32::from_rgb(56, 68, 66),
+                                Stroke::new(
+                                    if is_selected_pod { 1.5 } else { 0.85 },
+                                    if is_selected_pod {
+                                        accent
+                                    } else {
+                                        Color32::from_rgb(112, 130, 126)
+                                    },
+                                ),
+                            );
+                            let c_mid_z = (cb.min_z + cb.max_z) * 0.5;
+                            painter.line_segment(
+                                [
+                                    project_iso(cb.min_x - 0.35, c_mid_z),
+                                    project_iso(cb.max_x + 0.15, c_mid_z),
+                                ],
+                                Stroke::new(if is_selected_pod { 2.0 } else { 1.3 }, accent),
+                            );
+
+                            // Private host office room polygon
+                            let office_base = Color32::from_rgb(44, 56, 54);
+                            draw_zone_poly(
+                                pod.bounds,
+                                office_base,
+                                Stroke::NONE,
+                            );
                             let fill = Color32::from_rgba_unmultiplied(
                                 accent.r(),
                                 accent.g(),
                                 accent.b(),
                                 if is_selected_pod {
-                                    78
+                                    82
                                 } else if is_swarm_pod {
                                     44
                                 } else {
-                                    28
+                                    30
                                 },
                             );
-                            painter.add(egui::Shape::convex_polygon(
-                                pod_pts.to_vec(),
+                            draw_zone_poly(
+                                pod.bounds,
                                 fill,
                                 Stroke::new(
                                     if is_selected_pod {
@@ -2350,7 +2363,7 @@ fn draw_bottom_right_minimap(
                                     },
                                     accent,
                                 ),
-                            ));
+                            );
                         }
 
                         // Wall Kanban Board icon on the North Back Wall (northwest alcove).
@@ -2466,7 +2479,7 @@ fn draw_bottom_right_minimap(
                             Pos2::new(rect.left() + 4.0, rect.top() + 2.0),
                             Align2::LEFT_TOP,
                             format!(
-                                "FLOOR 04 // {} POD{}",
+                                "FLOOR 04 // {} OFFICE{}",
                                 state.layout.host_pods.len(),
                                 if state.layout.host_pods.len() == 1 {
                                     ""
@@ -2553,11 +2566,10 @@ fn draw_bottom_right_minimap(
                                     let v_raw = ((pos.y - map_center.y) / scale + mid_v) / 0.55;
                                     let wx = 0.5 * (u_raw + v_raw);
                                     let wz = 0.5 * (v_raw - u_raw);
+                                    let click_pt = glam::Vec2::new(wx, wz);
                                     if let Some(pod) = state.layout.host_pods.iter().find(|p| {
-                                        wx >= p.bounds.min_x
-                                            && wx <= p.bounds.max_x
-                                            && wz >= p.bounds.min_z
-                                            && wz <= p.bounds.max_z
+                                        p.bounds.contains_point(click_pt)
+                                            || p.corridor.bounds.contains_point(click_pt)
                                     }) {
                                         actions.push(HudAction::SelectHost {
                                             host_name: pod.host_name.clone(),
