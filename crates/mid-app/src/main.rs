@@ -65,6 +65,10 @@ struct Cli {
     /// Window / render height in pixels.
     #[arg(long, default_value_t = 810)]
     height: u32,
+
+    /// Maximum steady foreground frame rate cap (default 30 FPS; bursts to 60 FPS on input, 5 FPS unfocused, 0 FPS GPU occluded).
+    #[arg(long, default_value_t = 30)]
+    fps: u32,
 }
 
 fn main() -> Result<()> {
@@ -93,6 +97,7 @@ fn main() -> Result<()> {
         select_swarm: cli.select_swarm,
         width: cli.width,
         height: cli.height,
+        max_fps: cli.fps.clamp(10, 120),
     };
 
     if let Some(path) = cli.screenshot {

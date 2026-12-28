@@ -20,8 +20,10 @@ pub const SIDEBAR_COLLAPSE_MIN_WIDTH: f32 = 820.0;
 const CHROME_BG: Color32 = Color32::from_rgb(9, 11, 15);
 const SIDEBAR_CARD_BG: Color32 = Color32::from_rgb(14, 18, 24);
 const SIDEBAR_INPUT_BG: Color32 = Color32::from_rgb(17, 21, 28);
-const SIDEBAR_PILL_BG: Color32 = Color32::from_rgb(18, 23, 31);
+const SIDEBAR_PILL_HOVER_BG: Color32 = Color32::from_rgb(24, 31, 42);
 const SIDEBAR_PILL_ACTIVE_BG: Color32 = Color32::from_rgb(28, 38, 54);
+const GHOST_BTN_BG: Color32 = Color32::from_rgba_premultiplied(8, 8, 8, 8);
+const KEYCAP_BG: Color32 = Color32::from_rgba_premultiplied(7, 7, 7, 7);
 const TERM_BG_PURE: Color32 = Color32::from_rgb(0, 0, 0);
 const TERM_HEADER_BG: Color32 = Color32::from_rgb(8, 10, 14);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(31, 38, 49);
@@ -681,13 +683,14 @@ pub fn estimate_fullscreen_grid(
     sidebar_open: bool,
     font_size: f32,
 ) -> (usize, usize) {
+    let gutter = if viewport_w < 900.0 { 8.0 } else { 12.0 };
     let sidebar_w = if sidebar_open && viewport_w >= SIDEBAR_COLLAPSE_MIN_WIDTH {
-        SIDEBAR_WIDTH + 10.0
+        SIDEBAR_WIDTH + gutter
     } else {
         0.0
     };
-    let avail_w = (viewport_w - sidebar_w - 44.0).max(240.0);
-    let avail_h = (viewport_h - 86.0).max(160.0);
+    let avail_w = (viewport_w - sidebar_w - gutter * 2.0 - 26.0).max(240.0);
+    let avail_h = (viewport_h - gutter * 2.0 - 40.0 - 26.0).max(160.0);
     let est_char_w = (font_size * 0.60).max(5.5);
     let est_cell_h = (font_size * 1.24).max(12.0);
     let cols = ((avail_w / est_char_w).floor() as usize).clamp(40, 320);
@@ -719,16 +722,16 @@ pub fn draw_fullscreen_terminal_workspace(
             ui.painter()
                 .rect_filled(screen_rect, CornerRadius::ZERO, CHROME_BG);
 
-            let inner_rect = screen_rect.shrink2(Vec2::new(10.0, 10.0));
+            let gutter = if state.viewport_w < 900.0 { 8.0 } else { 12.0 };
+            let inner_rect = screen_rect.shrink2(Vec2::new(gutter, gutter));
             let show_sidebar =
                 state.term_ui.sidebar_open && state.viewport_w >= SIDEBAR_COLLAPSE_MIN_WIDTH;
 
             let (sidebar_rect, main_rect) = if show_sidebar {
                 let sb_w = SIDEBAR_WIDTH.min((inner_rect.width() * 0.27).max(220.0));
                 let sb = Rect::from_min_size(inner_rect.min, Vec2::new(sb_w, inner_rect.height()));
-                let gap = 10.0;
                 let mn = Rect::from_min_max(
-                    Pos2::new(sb.right() + gap, inner_rect.top()),
+                    Pos2::new(sb.right() + gutter, inner_rect.top()),
                     inner_rect.max,
                 );
                 (Some(sb), mn)
@@ -772,42 +775,33 @@ fn draw_herdr_sidebar(
 ) {
     let counts = AgentCounts::from_sessions(state.sessions);
     let w = rect.width();
+    ui.spacing_mut().item_spacing.y = 0.0;
 
-    // 1. Top bar: crisp herdr-style `[grid] MidMngmnt` + `[+]` (single clean Office exit lives in terminal header)
-    ui.horizontal(|ui| {
-        ui.set_width(w);
-        let (icon_r, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), egui::Sense::hover());
-        paint_grid_icon(ui.painter(), icon_r, TEXT_BRIGHT);
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new("MidMngmnt")
-                .font(FontId::proportional(14.5))
-                .strong()
-                .color(TEXT_BRIGHT),
-        );
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let plus_btn = egui::Button::new(
-                RichText::new("+")
-                    .font(FontId::monospace(15.0))
-                    .strong()
-                    .color(TEXT_BRIGHT),
-            )
-            .fill(SIDEBAR_PILL_BG)
-            .stroke(Stroke::new(1.0, BORDER_CARD))
-            .corner_radius(CornerRadius::same(7))
-            .min_size(Vec2::new(28.0, 26.0));
-            if ui
-                .add(plus_btn)
-                .on_hover_text("New terminal (Ctrl+Shift+N)")
-                .clicked()
-            {
-                actions.push(HudAction::OpenSpawnModal { host: None });
-            }
-        });
+    // 1. Top bar: fixed 40px height so `[grid] MidMngmnt` & `[+]` share the exact horizontal centerline of the 40px terminal header!
+    let (top_rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), egui::Sense::hover());
+    let mut top_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(top_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    top_ui.spacing_mut().item_spacing.x = 8.0;
+    let (icon_r, _) = top_ui.allocate_exact_size(Vec2::new(16.0, 16.0), egui::Sense::hover());
+    paint_grid_icon(top_ui.painter(), icon_r, TEXT_BRIGHT);
+    top_ui.label(
+        RichText::new("MidMngmnt")
+            .font(FontId::proportional(14.5))
+            .strong()
+            .color(TEXT_BRIGHT),
+    );
+    top_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if draw_icon_chrome_button(ui, Vec2::new(24.0, 24.0), "New terminal (Ctrl+Shift+N)", |p, r, col| {
+            paint_plus_icon(p, r, col);
+        }) {
+            actions.push(HudAction::OpenSpawnModal { host: None });
+        }
     });
 
-    ui.add_space(8.0);
+    ui.add_space(4.0);
 
     // Compute filtered sessions upfront so pressing Enter in Search jumps straight to the first match!
     let query_lower = state.term_ui.search_query.trim().to_ascii_lowercase();
@@ -827,22 +821,23 @@ fn draw_herdr_sidebar(
             .map(|s| s.id.clone())
     };
 
-    // 2. Search input pill (matches herdr's Search + Linux-native Ctrl+Shift+P)
+    // 2. Search input pill (exact full sidebar width, r6, 1px stroke, crisp keycap badge)
     Frame::new()
         .fill(SIDEBAR_INPUT_BG)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(9, 5))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width((w - 20.0).max(120.0));
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (mag_r, _) =
                     ui.allocate_exact_size(Vec2::new(13.0, 13.0), egui::Sense::hover());
                 paint_search_icon(ui.painter(), mag_r, TEXT_DIM);
 
                 let search_id = egui::Id::unique("terminal_sidebar_search");
                 let hint_reserve = if state.term_ui.search_query.is_empty() {
-                    94.0
+                    108.0
                 } else {
                     44.0
                 };
@@ -893,19 +888,26 @@ fn draw_herdr_sidebar(
                             actions.push(HudAction::SetTerminalFocus(true));
                         }
                     } else {
-                        ui.label(
-                            RichText::new("Ctrl+Shift+P")
-                                .font(FontId::monospace(9.0))
-                                .color(TEXT_DIM),
-                        );
+                        Frame::new()
+                            .fill(KEYCAP_BG)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Ctrl+Shift+P")
+                                        .font(FontId::monospace(9.0))
+                                        .color(TEXT_DIM),
+                                );
+                            });
                     }
                 });
             });
         });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
-    // 3. Status Summary Bar (vector status dot / check icon — zero missing glyphs!)
+    // 3. Status Summary Bar (exact full sidebar width, r6, 1px stroke, unified 6px inner spacing)
     let (status_col, is_clear, status_headline) = if counts.blocked > 0 {
         (ACCENT_RED, false, format!("{} blocked", counts.blocked))
     } else if counts.working > 0 {
@@ -913,32 +915,28 @@ fn draw_herdr_sidebar(
     } else {
         (ACCENT_GREEN, true, "All clear".to_string())
     };
-    let status_sub = format!("{} working · {} idle", counts.working, counts.idle);
+    let status_sub = format!("· {} working · {} idle", counts.working, counts.idle);
     Frame::new()
         .fill(SIDEBAR_CARD_BG)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.set_width((w - 22.0).max(120.0));
+            ui.set_width((w - 20.0).max(120.0));
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (ic_r, _) =
                     ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
                 if is_clear {
                     paint_check_icon(ui.painter(), ic_r, status_col);
                 } else {
-                    ui.painter().circle_filled(ic_r.center(), 3.8, status_col);
+                    ui.painter().circle_filled(ic_r.center(), 3.6, status_col);
                 }
                 ui.label(
                     RichText::new(status_headline)
                         .font(FontId::proportional(11.5))
                         .strong()
                         .color(TEXT_BRIGHT),
-                );
-                ui.label(
-                    RichText::new("·")
-                        .font(FontId::proportional(11.0))
-                        .color(TEXT_DIM),
                 );
                 ui.label(
                     RichText::new(status_sub)
@@ -948,23 +946,23 @@ fn draw_herdr_sidebar(
             });
         });
 
-    ui.add_space(7.0);
+    ui.add_space(8.0);
 
-    // 4. Compact Wrapping Single-Line Host Filter Chips (explicit width-aware wrapping so no chip ever clips!)
+    // 4. Compact Wrapping Single-Line Host Filter Chips (r6, 1px stroke, hover lift, 6px gap, exact 8px bottom gap)
     let filter_hosts = build_filter_pills(state.hosts);
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut cur_row: Vec<usize> = Vec::new();
     let mut cur_w = 0.0f32;
     let max_row_w = (w - 2.0).max(160.0);
     for (idx, (_, label, _, _)) in filter_hosts.iter().enumerate() {
-        let est_w = (label.chars().count() as f32 * 6.4) + 28.0;
-        if !cur_row.is_empty() && cur_w + 5.0 + est_w > max_row_w {
+        let est_w = (label.chars().count() as f32 * 6.4) + 30.0;
+        if !cur_row.is_empty() && cur_w + 6.0 + est_w > max_row_w {
             rows.push(cur_row);
             cur_row = vec![idx];
             cur_w = est_w;
         } else {
             if !cur_row.is_empty() {
-                cur_w += 5.0;
+                cur_w += 6.0;
             }
             cur_row.push(idx);
             cur_w += est_w;
@@ -974,9 +972,10 @@ fn draw_herdr_sidebar(
         rows.push(cur_row);
     }
 
-    for row_indices in rows {
+    let num_chip_rows = rows.len();
+    for (row_idx, row_indices) in rows.into_iter().enumerate() {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             for idx in row_indices {
                 let (filter_key, ref label, dot_col, online) = filter_hosts[idx];
                 let is_all = filter_key.is_empty();
@@ -985,48 +984,54 @@ fn draw_herdr_sidebar(
                 } else {
                     state.term_ui.host_filter.as_deref() == Some(filter_key)
                 };
-                let fill = if is_active {
-                    SIDEBAR_PILL_ACTIVE_BG
-                } else {
-                    SIDEBAR_CARD_BG
-                };
-                let stroke = if is_active {
-                    Stroke::new(1.1, Color32::from_rgb(84, 122, 184))
-                } else {
-                    Stroke::new(1.0, BORDER_SUBTLE)
-                };
 
-                let resp = Frame::new()
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(7, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (dot_r, _) =
-                                ui.allocate_exact_size(Vec2::new(6.0, 6.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                dot_r.center(),
-                                2.8,
-                                if online { dot_col } else { TEXT_DIM },
-                            );
-                            ui.label(
-                                RichText::new(label)
-                                    .font(FontId::proportional(11.0))
-                                    .color(if is_active {
-                                        TEXT_BRIGHT
-                                    } else {
-                                        TEXT_SECONDARY
-                                    }),
-                            );
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let chip_text_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        label.clone(),
+                        FontId::proportional(11.0),
+                        TEXT_BRIGHT,
+                    )
+                    .size()
+                    .x;
+                let chip_size = Vec2::new((chip_text_w + 26.0).ceil(), 24.0);
+                let (chip_rect, chip_resp) =
+                    ui.allocate_exact_size(chip_size, egui::Sense::click());
+                let chip_resp = chip_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                if resp.clicked() {
+                let (fill, border, text_col) = if is_active {
+                    (
+                        SIDEBAR_PILL_ACTIVE_BG,
+                        Color32::from_rgb(84, 122, 184),
+                        TEXT_BRIGHT,
+                    )
+                } else if chip_resp.hovered() {
+                    (SIDEBAR_PILL_HOVER_BG, BORDER_CARD, TEXT_BRIGHT)
+                } else {
+                    (SIDEBAR_CARD_BG, BORDER_SUBTLE, TEXT_SECONDARY)
+                };
+                ui.painter().rect(
+                    chip_rect,
+                    CornerRadius::same(6),
+                    fill,
+                    Stroke::new(1.0, border),
+                    StrokeKind::Inside,
+                );
+                let dot_center = Pos2::new(chip_rect.left() + 11.0, chip_rect.center().y);
+                ui.painter().circle_filled(
+                    dot_center,
+                    2.8,
+                    if online { dot_col } else { TEXT_DIM },
+                );
+                ui.painter().text(
+                    Pos2::new(chip_rect.left() + 18.0, chip_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(11.0),
+                    text_col,
+                );
+
+                if chip_resp.clicked() {
                     if is_all || is_active {
                         state.term_ui.host_filter = None;
                     } else {
@@ -1036,12 +1041,14 @@ fn draw_herdr_sidebar(
                 }
             }
         });
-        ui.add_space(5.0);
+        if row_idx + 1 < num_chip_rows {
+            ui.add_space(6.0);
+        }
     }
 
-    ui.add_space(7.0);
+    ui.add_space(8.0);
 
-    // 5. Scrollable Host Cards & Terminal Rows (auto-scrolls active agent into view across 2 frames so ScrollArea height has settled!)
+    // 5. Scrollable Host Cards & Terminal Rows (instant snap-to-selected across 2 frames)
     if state.term_ui.last_scrolled_agent_id.as_deref() != Some(selected_id) {
         state.term_ui.last_scrolled_agent_id = Some(selected_id.to_string());
         state.term_ui.scroll_frames_remaining = 2;
@@ -1051,7 +1058,7 @@ fn draw_herdr_sidebar(
         state.term_ui.scroll_frames_remaining -= 1;
     }
 
-    let footer_h = 34.0;
+    let footer_h = 36.0;
     let list_h = (rect.bottom() - ui.cursor().top() - footer_h).max(80.0);
     let host_filter = state.term_ui.host_filter.clone();
 
@@ -1061,6 +1068,7 @@ fn draw_herdr_sidebar(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(w);
+            ui.spacing_mut().item_spacing.y = 0.0;
             for (h_idx, host) in state.hosts.iter().enumerate() {
                 if let Some(ref f) = host_filter
                     && f != &host.name
@@ -1089,10 +1097,12 @@ fn draw_herdr_sidebar(
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_width((w - 18.0).max(160.0));
+                        ui.set_width((w - 16.0).max(160.0));
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
                         // Host Card Header with crisp vector icon
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let host_title = if is_swarm_host {
                                 host.name
                                     .strip_prefix("swarm:")
@@ -1125,16 +1135,13 @@ fn draw_herdr_sidebar(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if !is_swarm_host && host.connected {
-                                        let new_btn = egui::Button::new(
-                                            RichText::new("+ New")
-                                                .font(FontId::proportional(10.0))
-                                                .color(TEXT_SECONDARY),
-                                        )
-                                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
-                                        .stroke(Stroke::new(0.8, BORDER_SUBTLE))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .min_size(Vec2::new(42.0, 18.0));
-                                        if ui.add(new_btn).clicked() {
+                                        if draw_text_chrome_button(
+                                            ui,
+                                            "+ New",
+                                            20.0,
+                                            10.5,
+                                            &format!("Spawn new terminal on {}", host.name),
+                                        ) {
                                             actions.push(HudAction::OpenSpawnModal {
                                                 host: Some(host.name.clone()),
                                             });
@@ -1160,7 +1167,7 @@ fn draw_herdr_sidebar(
                         });
 
                         if host_sessions.is_empty() {
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label(
                                 RichText::new("No active terminals")
                                     .font(FontId::proportional(10.5))
@@ -1168,7 +1175,8 @@ fn draw_herdr_sidebar(
                             );
                         } else {
                             ui.add_space(6.0);
-                            for sess in host_sessions {
+                            let count = host_sessions.len();
+                            for (row_idx, sess) in host_sessions.into_iter().enumerate() {
                                 let is_sel = sess.id == selected_id;
                                 draw_sidebar_session_row(
                                     ui,
@@ -1177,7 +1185,9 @@ fn draw_herdr_sidebar(
                                     is_sel && should_scroll_to_selected,
                                     actions,
                                 );
-                                ui.add_space(4.0);
+                                if row_idx + 1 < count {
+                                    ui.add_space(4.0);
+                                }
                             }
                         }
                     });
@@ -1186,7 +1196,7 @@ fn draw_herdr_sidebar(
             }
         });
 
-    // 6. Bottom Sidebar Footer Bar (vector sidebar collapse toggle, Live/Mock badge, Font zoom)
+    // 6. Bottom Sidebar Footer Bar (unified 24x24 r6 1px buttons with crisp hover states)
     let footer_rect = Rect::from_min_max(
         Pos2::new(rect.left(), rect.bottom() - footer_h + 4.0),
         rect.max,
@@ -1200,10 +1210,14 @@ fn draw_herdr_sidebar(
     );
     let mut foot_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(footer_rect.shrink2(Vec2::new(0.0, 3.0)))
+            .max_rect(Rect::from_min_max(
+                Pos2::new(footer_rect.left(), footer_rect.top() + 4.0),
+                footer_rect.max,
+            ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     foot_ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         if draw_sidebar_toggle_button(ui, "Hide sidebar (Ctrl+Shift+B)") {
             actions.push(HudAction::ToggleSidebar);
         }
@@ -1226,20 +1240,13 @@ fn draw_herdr_sidebar(
         );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let zoom_in = egui::Button::new(
-                RichText::new("+")
-                    .font(FontId::monospace(12.0))
-                    .color(TEXT_SECONDARY),
-            )
-            .fill(SIDEBAR_PILL_BG)
-            .stroke(Stroke::new(0.8, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(22.0, 22.0));
-            if ui
-                .add(zoom_in)
-                .on_hover_text("Increase font size (Ctrl+=)")
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if draw_icon_chrome_button(
+                ui,
+                Vec2::new(24.0, 24.0),
+                "Increase font size (Ctrl+=)",
+                |p, r, col| paint_plus_icon(p, r, col),
+            ) {
                 actions.push(HudAction::SetFontSize(
                     (state.term_ui.font_size + 1.0).clamp(TERM_FONT_SIZE_MIN, TERM_FONT_SIZE_MAX),
                 ));
@@ -1261,20 +1268,12 @@ fn draw_herdr_sidebar(
                 actions.push(HudAction::SetFontSize(TERM_FONT_SIZE_DEFAULT));
             }
 
-            let zoom_out = egui::Button::new(
-                RichText::new("-")
-                    .font(FontId::monospace(12.0))
-                    .color(TEXT_SECONDARY),
-            )
-            .fill(SIDEBAR_PILL_BG)
-            .stroke(Stroke::new(0.8, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(22.0, 22.0));
-            if ui
-                .add(zoom_out)
-                .on_hover_text("Decrease font size (Ctrl+-)")
-                .clicked()
-            {
+            if draw_icon_chrome_button(
+                ui,
+                Vec2::new(24.0, 24.0),
+                "Decrease font size (Ctrl+-)",
+                |p, r, col| paint_minus_icon(p, r, col),
+            ) {
                 actions.push(HudAction::SetFontSize(
                     (state.term_ui.font_size - 1.0).clamp(TERM_FONT_SIZE_MIN, TERM_FONT_SIZE_MAX),
                 ));
@@ -1305,36 +1304,58 @@ fn draw_sidebar_session_row(
         AgentState::Blocked => ACCENT_RED,
         AgentState::Idle => ACCENT_GREEN,
     };
+
+    let row_id = ui.make_persistent_id(("sidebar_row_hover", &sess.id));
+    let hovered = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
+
     let row_fill = if is_selected {
         if sess.is_swarm() {
             Color32::from_rgb(80, 54, 136)
         } else {
             SELECTION_ROW_BG
         }
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 8)
+        GHOST_BTN_BG
     };
     let row_stroke = if is_selected {
         Stroke::new(
-            1.2,
+            1.0,
             if sess.is_swarm() {
                 ACCENT_VIOLET
             } else {
                 SELECTION_ROW_BORDER
             },
         )
+    } else if hovered {
+        Stroke::new(1.0, BORDER_CARD)
     } else {
-        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 11))
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 11))
+    };
+
+    let (badge_fill, badge_border) = if is_selected {
+        if sess.is_swarm() {
+            (Color32::from_rgb(48, 30, 88), ACCENT_VIOLET)
+        } else {
+            (Color32::from_rgb(20, 34, 68), Color32::from_rgb(82, 126, 214))
+        }
+    } else {
+        (Color32::from_rgb(22, 27, 36), BORDER_SUBTLE)
     };
 
     let resp = Frame::new()
         .fill(row_fill)
         .stroke(row_stroke)
-        .corner_radius(CornerRadius::same(7))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (dot_r, _) =
                     ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
                 if sess.state == AgentState::Idle {
@@ -1349,19 +1370,8 @@ fn draw_sidebar_session_row(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     Frame::new()
-                        .fill(if is_selected {
-                            Color32::from_rgb(20, 34, 68)
-                        } else {
-                            Color32::from_rgb(22, 27, 36)
-                        })
-                        .stroke(Stroke::new(
-                            0.8,
-                            if is_selected {
-                                Color32::from_rgb(82, 126, 214)
-                            } else {
-                                BORDER_SUBTLE
-                            },
-                        ))
+                        .fill(badge_fill)
+                        .stroke(Stroke::new(1.0, badge_border))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(5, 1))
                         .show(ui, |ui| {
@@ -1401,7 +1411,9 @@ fn draw_sidebar_session_row(
                 sess.foreground_app.clone()
             };
             ui.horizontal(|ui| {
-                ui.add_space(14.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // Exact 8px spacer matching dot width so subtitle aligns pixel-for-pixel under codename!
+                let _ = ui.allocate_exact_size(Vec2::new(8.0, 1.0), egui::Sense::hover());
                 ui.add(
                     egui::Label::new(
                         RichText::new(sub)
@@ -1419,6 +1431,9 @@ fn draw_sidebar_session_row(
         .response
         .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(row_id, resp.hovered()));
 
     if scroll_into_view {
         ui.scroll_to_rect_animation(
@@ -1443,9 +1458,9 @@ fn draw_herdr_terminal_pane(
 ) {
     let is_swarm = agent.is_swarm();
     let card_stroke = if is_swarm {
-        Stroke::new(1.2, Color32::from_rgb(94, 68, 152))
+        Stroke::new(1.0, Color32::from_rgb(94, 68, 152))
     } else if state.terminal_focused {
-        Stroke::new(1.2, BORDER_FOCUSED)
+        Stroke::new(1.0, BORDER_FOCUSED)
     } else {
         Stroke::new(1.0, BORDER_CARD)
     };
@@ -1459,7 +1474,7 @@ fn draw_herdr_terminal_pane(
             ui.set_min_size(rect.size());
             ui.set_max_size(rect.size());
 
-            // 1. Slim Top Header Bar inside the terminal card (herdr-style with crisp vector icons!)
+            // 1. Slim 40px Top Header Bar inside the terminal card (all controls locked to 24px / 20px heights!)
             let header_h = 40.0;
             let (header_rect, _) =
                 ui.allocate_exact_size(Vec2::new(rect.width(), header_h), egui::Sense::hover());
@@ -1483,63 +1498,72 @@ fn draw_herdr_terminal_pane(
 
             let mut hdr_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(header_rect.shrink2(Vec2::new(12.0, 4.0)))
+                    .max_rect(header_rect.shrink2(Vec2::new(12.0, 0.0)))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
 
-            hdr_ui.horizontal(|ui| {
-                // Sidebar expand toggle when collapsed
-                if !sidebar_visible {
-                    if draw_sidebar_toggle_button(ui, "Show sidebar (Ctrl+Shift+B)") {
-                        actions.push(HudAction::ToggleSidebar);
-                    }
-                    ui.add_space(4.0);
+            hdr_ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // Sidebar expand toggle when collapsed (exact 24x24)
+                if !sidebar_visible && draw_sidebar_toggle_button(ui, "Show sidebar (Ctrl+Shift+B)")
+                {
+                    actions.push(HudAction::ToggleSidebar);
                 }
 
-                // Terminal ID pill with crisp vector copy/check icon (like herdr's `t2b [copy]`)
+                // Terminal ID pill locked to exact 24px height with hover brighten & crisp copy/check icon
                 let short_id = short_terminal_id(&agent.id);
                 let copied_id = state.time_secs < state.term_ui.copied_id_until;
-                let pill_fill = if is_swarm {
+                let base_pill_fill = if is_swarm {
                     Color32::from_rgb(92, 62, 160)
                 } else {
                     Color32::from_rgb(48, 102, 212)
                 };
-                let id_resp = Frame::new()
-                    .fill(pill_fill)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(
-                                RichText::new(&short_id)
-                                    .font(FontId::monospace(11.0))
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            let (ic_r, _) = ui
-                                .allocate_exact_size(Vec2::new(11.0, 11.0), egui::Sense::hover());
-                            if copied_id {
-                                paint_check_icon(ui.painter(), ic_r, Color32::WHITE);
-                            } else {
-                                paint_copy_icon(
-                                    ui.painter(),
-                                    ic_r,
-                                    Color32::from_rgb(220, 232, 255),
-                                );
-                            }
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click())
+                let hover_pill_fill = if is_swarm {
+                    Color32::from_rgb(108, 76, 182)
+                } else {
+                    Color32::from_rgb(60, 118, 232)
+                };
+                let id_text_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        short_id.clone(),
+                        FontId::monospace(11.0),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x;
+                let id_size = Vec2::new((id_text_w + 32.0).ceil(), 24.0);
+                let (id_rect, id_resp) = ui.allocate_exact_size(id_size, egui::Sense::click());
+                let id_resp = id_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(format!("Copy terminal ID: {}", agent.id));
-
+                let pill_fill = if id_resp.hovered() {
+                    hover_pill_fill
+                } else {
+                    base_pill_fill
+                };
+                ui.painter()
+                    .rect_filled(id_rect, CornerRadius::same(6), pill_fill);
+                ui.painter().text(
+                    Pos2::new(id_rect.left() + 8.0, id_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &short_id,
+                    FontId::monospace(11.0),
+                    Color32::WHITE,
+                );
+                let ic_rect = Rect::from_center_size(
+                    Pos2::new(id_rect.right() - 13.0, id_rect.center().y),
+                    Vec2::new(11.0, 11.0),
+                );
+                if copied_id {
+                    paint_check_icon(ui.painter(), ic_rect, Color32::WHITE);
+                } else {
+                    paint_copy_icon(ui.painter(), ic_rect, Color32::from_rgb(220, 232, 255));
+                }
                 if id_resp.clicked() {
                     actions.push(HudAction::CopyTerminalId(agent.id.clone()));
                 }
-
-                ui.add_space(6.0);
 
                 // Status indicator dot
                 let status_col = match agent.state {
@@ -1551,28 +1575,21 @@ fn draw_herdr_terminal_pane(
                     ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
                 if agent.state == AgentState::Idle {
                     ui.painter()
-                        .circle_stroke(dot_r.center(), 4.0, Stroke::new(1.5, status_col));
+                        .circle_stroke(dot_r.center(), 3.8, Stroke::new(1.4, status_col));
                 } else {
-                    ui.painter().circle_filled(dot_r.center(), 4.2, status_col);
+                    ui.painter().circle_filled(dot_r.center(), 4.0, status_col);
                 }
 
                 if agent.state == AgentState::Blocked {
-                    Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 28))
-                        .stroke(Stroke::new(0.8, ACCENT_RED))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(6, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("BLOCKED")
-                                    .font(FontId::monospace(9.5))
-                                    .strong()
-                                    .color(ACCENT_RED),
-                            );
-                        });
+                    draw_micro_badge(
+                        ui,
+                        "BLOCKED",
+                        Color32::from_rgba_unmultiplied(248, 113, 113, 24),
+                        ACCENT_RED,
+                        ACCENT_RED,
+                        true,
+                    );
                 }
-
-                ui.add_space(4.0);
 
                 // Path (~/Work/...) + optional live title
                 let display_path = shorten_home_path(&agent.cwd);
@@ -1612,65 +1629,26 @@ fn draw_herdr_terminal_pane(
                     );
                 }
 
-                // Right-aligned metadata + single clean Back-to-Office button with discoverable shortcut
+                // Right-aligned metadata + painted hairline dividers + cohesive ghost `← Office` button
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let show_shortcut_hint = rect.width() >= 760.0;
-                    // Note: parent layout is `right_to_left`, so emit right-to-left to render `[<-] Office [Ctrl+Shift+O]` snugly!
-                    let office_resp = Frame::new()
-                        .fill(SIDEBAR_PILL_BG)
-                        .stroke(Stroke::new(1.0, BORDER_CARD))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                if show_shortcut_hint {
-                                    ui.label(
-                                        RichText::new("Ctrl+Shift+O")
-                                            .font(FontId::monospace(9.0))
-                                            .color(TEXT_DIM),
-                                    );
-                                }
-                                ui.label(
-                                    RichText::new("Office")
-                                        .font(FontId::proportional(11.5))
-                                        .strong()
-                                        .color(TEXT_BRIGHT),
-                                );
-                                let (ar_r, _) = ui.allocate_exact_size(
-                                    Vec2::new(11.0, 11.0),
-                                    egui::Sense::hover(),
-                                );
-                                paint_arrow_left_icon(ui.painter(), ar_r, TEXT_BRIGHT);
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Return to 3D Office (Ctrl+Shift+O or Ctrl+Shift+Esc)");
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if office_resp.clicked() {
+                    if draw_office_back_button(ui) {
                         actions.push(HudAction::CloseInspect);
                     }
 
-                    ui.add_space(6.0);
+                    draw_header_divider(ui);
 
-                    // Brief Copied confirmation pill on Ctrl+Shift+C / right-click copy
+                    // Brief Copied confirmation badge on Ctrl+Shift+C / right-click copy
                     if state.time_secs < state.term_ui.copied_text_until {
-                        Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(74, 222, 128, 22))
-                            .stroke(Stroke::new(0.8, ACCENT_GREEN))
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Copied")
-                                        .font(FontId::proportional(10.0))
-                                        .strong()
-                                        .color(ACCENT_GREEN),
-                                );
-                            });
-                        ui.add_space(4.0);
+                        draw_micro_badge(
+                            ui,
+                            "Copied",
+                            Color32::from_rgba_unmultiplied(74, 222, 128, 22),
+                            ACCENT_GREEN,
+                            ACCENT_GREEN,
+                            false,
+                        );
                     }
 
                     // Live-stream reconnect button if live herdr-core session dropped to snapshot fallback
@@ -1678,78 +1656,58 @@ fn draw_herdr_terminal_pane(
                         && state.adapter_status.is_live()
                         && state.terminal_snapshot.is_some_and(|s| !s.is_live_stream)
                     {
-                        let recon_btn = egui::Button::new(
-                            RichText::new("Reconnect")
-                                .font(FontId::proportional(10.5))
-                                .strong()
-                                .color(ACCENT_AMBER),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(250, 204, 21, 20))
-                        .stroke(Stroke::new(0.9, ACCENT_AMBER))
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(68.0, 22.0));
-                        if ui
-                            .add(recon_btn)
-                            .on_hover_text("Live stream dropped — click to reattach interactive PTY")
-                            .clicked()
-                        {
+                        if draw_accent_chrome_button(
+                            ui,
+                            "Reconnect",
+                            24.0,
+                            Color32::from_rgba_unmultiplied(250, 204, 21, 20),
+                            ACCENT_AMBER,
+                            ACCENT_AMBER,
+                            "Live stream dropped — click to reattach interactive PTY",
+                        ) {
                             actions.push(HudAction::RefreshTerminal(agent.id.clone()));
                         }
-                        ui.add_space(4.0);
                     }
 
                     // Jump-to-bottom button when scrolled up in history
                     if let Some(snap) = state.terminal_snapshot
                         && snap.scroll_offset > 0
                     {
-                        let jump_btn = egui::Button::new(
-                            RichText::new(format!("Bottom (-{})", snap.scroll_offset))
-                                .font(FontId::monospace(10.0))
-                                .strong()
-                                .color(ACCENT_BLUE),
-                        )
-                        .fill(Color32::from_rgb(20, 32, 54))
-                        .stroke(Stroke::new(0.9, ACCENT_BLUE))
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(72.0, 22.0));
-                        if ui
-                            .add(jump_btn)
-                            .on_hover_text("Jump to live bottom (Shift+End)")
-                            .clicked()
-                        {
+                        if draw_accent_chrome_button(
+                            ui,
+                            &format!("Bottom (-{})", snap.scroll_offset),
+                            24.0,
+                            Color32::from_rgb(20, 32, 54),
+                            ACCENT_BLUE,
+                            ACCENT_BLUE,
+                            "Jump to live bottom (Shift+End)",
+                        ) {
                             actions.push(HudAction::ScrollTerminalToBottom);
                         }
-                        ui.add_space(4.0);
                     }
 
-                    // Dimensions indicator (subtle power-user readout)
-                    if let Some(snap) = state.terminal_snapshot {
+                    // Dimensions indicator (hidden below 700px pane width so narrow headers stay spacious)
+                    if rect.width() >= 700.0
+                        && let Some(snap) = state.terminal_snapshot
+                    {
                         ui.label(
                             RichText::new(format!("{}x{}", snap.cols, snap.rows))
-                                .font(FontId::monospace(10.0))
+                                .font(FontId::monospace(10.5))
                                 .color(TEXT_DIM),
                         );
-                        ui.label(
-                            RichText::new("|")
-                                .font(FontId::monospace(10.0))
-                                .color(BORDER_SUBTLE),
-                        );
+                        draw_header_divider(ui);
                     }
 
                     // Foreground app / Observe-only pill
                     if is_swarm {
-                        Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(176, 132, 248, 22))
-                            .stroke(Stroke::new(0.8, ACCENT_VIOLET))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Observe-only swarm")
-                                        .font(FontId::proportional(10.5))
-                                        .color(ACCENT_VIOLET),
-                                );
-                            });
+                        draw_micro_badge(
+                            ui,
+                            "Observe-only swarm",
+                            Color32::from_rgba_unmultiplied(176, 132, 248, 20),
+                            ACCENT_VIOLET,
+                            ACCENT_VIOLET,
+                            false,
+                        );
                     } else {
                         ui.label(
                             RichText::new(&agent.foreground_app)
@@ -1758,11 +1716,7 @@ fn draw_herdr_terminal_pane(
                         );
                     }
 
-                    ui.label(
-                        RichText::new("|")
-                            .font(FontId::monospace(10.0))
-                            .color(BORDER_SUBTLE),
-                    );
+                    draw_header_divider(ui);
 
                     let host_lbl = if is_swarm {
                         agent
@@ -1810,7 +1764,7 @@ fn draw_fullscreen_cell_grid(
     actions: &mut Vec<HudAction>,
 ) {
     let pad_x = 12.0;
-    let pad_y = 10.0;
+    let pad_y = 12.0;
     let inner_rect = Rect::from_min_max(
         Pos2::new(outer_rect.left() + pad_x, outer_rect.top() + pad_y),
         Pos2::new(outer_rect.right() - pad_x, outer_rect.bottom() - pad_y),
@@ -2354,8 +2308,8 @@ fn draw_fullscreen_cell_grid(
         let thumb_h = (track_h * ratio).max(24.0);
         let thumb_y = track_top + frac * (track_h - thumb_h);
         let bar = Rect::from_min_size(
-            Pos2::new(outer_rect.right() - 6.0, thumb_y),
-            Vec2::new(3.5, thumb_h),
+            Pos2::new(outer_rect.right() - 7.0, thumb_y),
+            Vec2::new(3.0, thumb_h),
         );
         painter.rect_filled(
             bar,
@@ -2480,18 +2434,33 @@ fn paint_grid_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
 
 fn paint_arrow_left_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
-    let st = Stroke::new(1.5, color);
+    let st = Stroke::new(1.25, color);
     let left = rect.left() + 1.5;
     let right = rect.right() - 1.5;
     painter.line_segment([Pos2::new(left, c.y), Pos2::new(right, c.y)], st);
     painter.line_segment(
-        [Pos2::new(left + 3.8, c.y - 3.5), Pos2::new(left, c.y)],
+        [Pos2::new(left + 3.4, c.y - 3.2), Pos2::new(left, c.y)],
         st,
     );
     painter.line_segment(
-        [Pos2::new(left + 3.8, c.y + 3.5), Pos2::new(left, c.y)],
+        [Pos2::new(left + 3.4, c.y + 3.2), Pos2::new(left, c.y)],
         st,
     );
+}
+
+fn paint_plus_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let half = (rect.width().min(rect.height()) * 0.24).max(3.5);
+    let st = Stroke::new(1.4, color);
+    painter.line_segment([Pos2::new(c.x - half, c.y), Pos2::new(c.x + half, c.y)], st);
+    painter.line_segment([Pos2::new(c.x, c.y - half), Pos2::new(c.x, c.y + half)], st);
+}
+
+fn paint_minus_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let half = (rect.width().min(rect.height()) * 0.24).max(3.5);
+    let st = Stroke::new(1.4, color);
+    painter.line_segment([Pos2::new(c.x - half, c.y), Pos2::new(c.x + half, c.y)], st);
 }
 
 fn paint_search_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -2600,21 +2569,197 @@ fn paint_host_icon(
     }
 }
 
-fn draw_sidebar_toggle_button(ui: &mut egui::Ui, tooltip: &str) -> bool {
-    let resp = Frame::new()
-        .fill(SIDEBAR_PILL_BG)
-        .stroke(Stroke::new(0.9, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(4))
-        .show(ui, |ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(15.0, 14.0), egui::Sense::hover());
-            paint_sidebar_icon(ui.painter(), r, TEXT_SECONDARY);
-        })
-        .response
-        .interact(egui::Sense::click())
+/// Shared unified chrome button states (rest / hover / pressed) for all 24px / 20px toolbar buttons.
+fn chrome_button_colors(hovered: bool, pressed: bool) -> (Color32, Color32, Color32) {
+    if pressed {
+        (SIDEBAR_PILL_ACTIVE_BG, BORDER_FOCUSED, TEXT_BRIGHT)
+    } else if hovered {
+        (SIDEBAR_PILL_HOVER_BG, BORDER_CARD, TEXT_BRIGHT)
+    } else {
+        (GHOST_BTN_BG, BORDER_SUBTLE, TEXT_SECONDARY)
+    }
+}
+
+fn draw_icon_chrome_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    tooltip: &str,
+    paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip);
+    let (fill, border, fg) = chrome_button_colors(resp.hovered(), resp.is_pointer_button_down_on());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    paint_icon(ui.painter(), rect, fg);
     resp.clicked()
+}
+
+fn draw_text_chrome_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    height: f32,
+    font_size: f32,
+    tooltip: &str,
+) -> bool {
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(font_size), TEXT_BRIGHT)
+        .size()
+        .x;
+    let size = Vec2::new((text_w + 14.0).ceil().max(40.0), height);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let (fill, border, fg) = chrome_button_colors(resp.hovered(), resp.is_pointer_button_down_on());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(font_size),
+        fg,
+    );
+    resp.clicked()
+}
+
+fn draw_accent_chrome_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    height: f32,
+    fill: Color32,
+    border: Color32,
+    fg: Color32,
+    tooltip: &str,
+) -> bool {
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(10.5), fg)
+        .size()
+        .x;
+    let size = Vec2::new((text_w + 16.0).ceil(), height);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let draw_fill = if resp.hovered() {
+        brighten_color(fill)
+    } else {
+        fill
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        draw_fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.5),
+        fg,
+    );
+    resp.clicked()
+}
+
+/// Cohesive 24px ghost-chrome `<- Office` button matching every other toolbar control.
+fn draw_office_back_button(ui: &mut egui::Ui) -> bool {
+    let label = "Office";
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), TEXT_BRIGHT)
+        .size()
+        .x;
+    // 8px left pad + 11px arrow + 5px gap + text_w + 8px right pad
+    let size = Vec2::new((text_w + 32.0).ceil(), 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Return to 3D Office (Ctrl+Shift+O or Ctrl+Shift+Esc)");
+    let (fill, border, fg) = chrome_button_colors(resp.hovered(), resp.is_pointer_button_down_on());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let arrow_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 8.0 + 5.5, rect.center().y),
+        Vec2::new(11.0, 11.0),
+    );
+    paint_arrow_left_icon(ui.painter(), arrow_rect, fg);
+    ui.painter().text(
+        Pos2::new(rect.left() + 8.0 + 11.0 + 5.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.5),
+        fg,
+    );
+    resp.clicked()
+}
+
+/// Crisp 1px x 12px painted vertical hairline divider for the terminal header.
+fn draw_header_divider(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [Pos2::new(r.center().x, r.top()), Pos2::new(r.center().x, r.bottom())],
+        Stroke::new(1.0, BORDER_SUBTLE),
+    );
+}
+
+/// Unified 20px micro status/info badge (`BLOCKED`, `Observe-only swarm`, `Copied`).
+fn draw_micro_badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: Color32,
+    border: Color32,
+    fg: Color32,
+    mono: bool,
+) {
+    let font = if mono {
+        FontId::monospace(9.5)
+    } else {
+        FontId::proportional(10.5)
+    };
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), fg)
+        .size()
+        .x;
+    let size = Vec2::new((text_w + 12.0).ceil(), 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+}
+
+fn draw_sidebar_toggle_button(ui: &mut egui::Ui, tooltip: &str) -> bool {
+    draw_icon_chrome_button(ui, Vec2::new(24.0, 24.0), tooltip, |p, r, col| {
+        paint_sidebar_icon(p, r.shrink(3.5), col);
+    })
 }
 
 fn word_bounds_in_row(row: &[Cell], col: usize) -> (usize, usize) {

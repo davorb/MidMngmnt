@@ -41,6 +41,7 @@ pub struct AppConfig {
     pub select_swarm: bool,
     pub width: u32,
     pub height: u32,
+    pub max_fps: u32,
 }
 
 /// Active VT500/Ghostty-compatible terminal session for the currently inspected agent.
@@ -133,6 +134,15 @@ impl ActiveTerminalView {
             return client.with_emulator(|emu| emu.plain_text());
         }
         self.fallback_emulator.plain_text()
+    }
+
+    pub fn revision(&self) -> u64 {
+        if self.is_live_stream
+            && let Some(client) = &self.attach_client
+        {
+            return client.with_emulator(|emu| emu.revision());
+        }
+        self.fallback_emulator.revision()
     }
 
     fn terminal_modes(&self) -> (bool, bool, bool, usize) {
@@ -1993,10 +2003,42 @@ pub fn run_headless_screenshot(cfg: AppConfig, output_path: PathBuf) -> Result<(
     Ok(())
 }
 
+/// Background unfocused frame rate cap (5 FPS = 200ms) so tiled/background windows stay light.
+const BACKGROUND_UNFOCUSED_FPS: u32 = 5;
+/// Occluded / minimized non-GPU state poll interval (2 Hz = 500ms, 0 FPS GPU).
+const OCCLUDED_TICK_INTERVAL: Duration = Duration::from_millis(500);
+/// Interactive foreground input burst cap (60 FPS = 16.6ms) for instant typing/scrolling response.
+const INPUT_BURST_FPS: u32 = 60;
+/// Duration after keyboard/mouse interaction during which foreground input bursts up to 60 FPS.
+const INPUT_BURST_WINDOW: Duration = Duration::from_millis(350);
+
+/// Compute the target sleep interval between frames based on window visibility, focus, and recent input.
+fn compute_target_frame_interval(
+    focused: bool,
+    occluded: bool,
+    active_input_burst: bool,
+    max_fps: u32,
+) -> Duration {
+    if occluded {
+        return OCCLUDED_TICK_INTERVAL;
+    }
+    let steady_fps = max_fps.clamp(10, 120);
+    let target_fps = if !focused {
+        BACKGROUND_UNFOCUSED_FPS.min(steady_fps)
+    } else if active_input_burst {
+        INPUT_BURST_FPS.max(steady_fps)
+    } else {
+        steady_fps
+    };
+    Duration::from_secs_f64(1.0 / (target_fps as f64))
+}
+
 /// Interactive windowed `winit 0.30` + `wgpu 30` application runner.
 pub fn run_windowed(cfg: AppConfig) -> Result<()> {
     let event_loop = EventLoop::new().context("Failed creating winit event loop")?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::WaitUntil(
+        Instant::now() + Duration::from_millis(33),
+    ));
     let mut runner = WindowedApp::new(cfg);
     event_loop
         .run_app(&mut runner)
@@ -2015,15 +2057,52 @@ struct WindowedApp {
     core: MidMngmntCore,
     gpu: Option<GpuWindowState>,
     last_frame: Instant,
+    last_input_at: Instant,
+    window_focused: bool,
+    window_occluded: bool,
+    needs_immediate_redraw: bool,
+    last_rendered_term_rev: Option<u64>,
+    last_rendered_session_sig: u64,
 }
 
 impl WindowedApp {
     fn new(cfg: AppConfig) -> Self {
+        let now = Instant::now();
         Self {
             core: MidMngmntCore::new(cfg),
             gpu: None,
-            last_frame: Instant::now(),
+            last_frame: now,
+            last_input_at: now - Duration::from_secs(10),
+            window_focused: true,
+            window_occluded: false,
+            needs_immediate_redraw: true,
+            last_rendered_term_rev: None,
+            last_rendered_session_sig: 0,
         }
+    }
+
+    fn note_user_input(&mut self) {
+        self.last_input_at = Instant::now();
+        self.needs_immediate_redraw = true;
+    }
+
+    fn target_frame_interval(&self) -> Duration {
+        let burst = self.window_focused && self.last_input_at.elapsed() < INPUT_BURST_WINDOW;
+        compute_target_frame_interval(
+            self.window_focused,
+            self.window_occluded,
+            burst,
+            self.core.cfg.max_fps,
+        )
+    }
+
+    fn session_signature(&self) -> u64 {
+        let mut h: u64 = self.core.layout_signature ^ (self.core.sessions.len() as u64);
+        for s in &self.core.sessions {
+            h = h.wrapping_mul(31).wrapping_add(s.turn);
+            h = h.wrapping_mul(31).wrapping_add(s.state as u64);
+        }
+        h
     }
 }
 
@@ -2112,6 +2191,20 @@ impl ApplicationHandler for WindowedApp {
                 self.core.close_inspect();
                 event_loop.exit();
             }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    self.core.pressed_keys.clear();
+                    self.core.super_key = false;
+                }
+                self.needs_immediate_redraw = true;
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.window_occluded = occluded;
+                if !occluded {
+                    self.needs_immediate_redraw = true;
+                }
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu
                     && new_size.width > 0
@@ -2122,14 +2215,19 @@ impl ApplicationHandler for WindowedApp {
                     gpu.surface
                         .configure(gpu.renderer.device(), &gpu.surface_config);
                     gpu.renderer.resize(new_size.width, new_size.height);
+                    self.note_user_input();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = Pos2::new(position.x as f32 / scale, position.y as f32 / scale);
                 self.core.last_cursor_pos = pos;
                 self.core.pending_egui_events.push(Event::PointerMoved(pos));
+                if self.window_focused {
+                    self.note_user_input();
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                self.note_user_input();
                 let pressed = state == ElementState::Pressed;
                 let egui_btn = match button {
                     MouseButton::Left => Some(PointerButton::Primary),
@@ -2162,6 +2260,7 @@ impl ApplicationHandler for WindowedApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.note_user_input();
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
@@ -2190,6 +2289,7 @@ impl ApplicationHandler for WindowedApp {
                 };
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                self.note_user_input();
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if pressed {
@@ -2251,8 +2351,35 @@ impl ApplicationHandler for WindowedApp {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
+                let force_redraw = self.needs_immediate_redraw;
+                self.needs_immediate_redraw = false;
 
                 self.core.update(dt);
+
+                // Skip GPU rendering completely when window is minimized/occluded on another workspace.
+                if self.window_occluded {
+                    return;
+                }
+
+                // When unfocused in full-screen terminal mode, skip redundant GPU submits if neither
+                // the terminal buffer nor session state has changed (0% GPU while idle in background!).
+                let cur_term_rev = self
+                    .core
+                    .terminal_view
+                    .as_ref()
+                    .map(ActiveTerminalView::revision);
+                let cur_sess_sig = self.session_signature();
+                if !force_redraw
+                    && !self.window_focused
+                    && self.core.inspect_open
+                    && !self.core.spawn_open
+                    && cur_term_rev == self.last_rendered_term_rev
+                    && cur_sess_sig == self.last_rendered_session_sig
+                {
+                    return;
+                }
+                self.last_rendered_term_rev = cur_term_rev;
+                self.last_rendered_session_sig = cur_sess_sig;
 
                 if let Some(gpu) = &mut self.gpu {
                     if gpu.renderer.layout_signature() != self.core.layout_signature {
@@ -2307,9 +2434,31 @@ impl ApplicationHandler for WindowedApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu {
-            gpu.window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let interval = self.target_frame_interval();
+        let min_burst_gap = Duration::from_secs_f64(1.0 / (INPUT_BURST_FPS as f64));
+        let due_at = if self.needs_immediate_redraw && !self.window_occluded {
+            self.last_frame + min_burst_gap
+        } else {
+            self.last_frame + interval
+        };
+
+        if now >= due_at {
+            if self.window_occluded {
+                // Keep lightweight state updated at 2 Hz with zero GPU work when hidden/occluded.
+                let dt = now.duration_since(self.last_frame).as_secs_f32();
+                self.last_frame = now;
+                self.core.update(dt);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + OCCLUDED_TICK_INTERVAL));
+            } else {
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + interval));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(due_at));
         }
     }
 }
@@ -2354,7 +2503,27 @@ mod tests {
             select_swarm,
             width: 1280,
             height: 720,
+            max_fps: 30,
         }
+    }
+
+    #[test]
+    fn frame_rate_cap_throttles_background_and_occluded_windows() {
+        // Focused steady defaults to 30 FPS (~33.3ms)
+        let steady = compute_target_frame_interval(true, false, false, 30);
+        assert!((steady.as_secs_f64() - (1.0 / 30.0)).abs() < 0.001);
+
+        // Focused active input burst caps at 60 FPS (~16.6ms)
+        let burst = compute_target_frame_interval(true, false, true, 30);
+        assert!((burst.as_secs_f64() - (1.0 / 60.0)).abs() < 0.001);
+
+        // Unfocused background drops to 5 FPS (200ms)
+        let bg = compute_target_frame_interval(false, false, false, 30);
+        assert!((bg.as_secs_f64() - 0.2).abs() < 0.001);
+
+        // Occluded / hidden on another workspace sleeps 500ms (0 FPS GPU)
+        let occ = compute_target_frame_interval(false, true, false, 30);
+        assert_eq!(occ, OCCLUDED_TICK_INTERVAL);
     }
 
     #[test]
