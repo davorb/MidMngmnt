@@ -33,7 +33,7 @@ Running half a dozen Claude Code, Codex, build, and swarm sessions across local 
 - **One keypress from cubicle to full-screen terminal** — Press `[E]` at any desk to jump straight into a crisp, `herdr`-inspired full-screen VT500 terminal with 24-bit truecolor, scrollback, host filters, and live PTY input — or stay on the floor and hit `[H]` to send a deadpan corporate nudge (`"Per my last message..."`) and `[F]` to unblock a permission prompt.
 - **Live Antigravity swarm pods** — Automatically discovers active local Antigravity swarms on disk and seats every coordinator and worker in a violet-accented Swarm Pod with live plan, message board, and transcript feeds (strictly observe-only).
 - **Wall Kanban Software Factory** — A 3D Wall Kanban Board mounted on the north back wall is backed by a per-host SQLite WAL queue (`<state_dir>/kanban-<host_id>.db`) with WIP & CPU/RAM/VRAM gating, per-card git worktrees, pluggable harnesses (`agy`, `claude`, `codex`, `mock`), lease heartbeats, and a mandatory human Approve / Reject-and-Resume gate.
-- **Zero external assets, 100% local voice** — Every 3D mesh, pixel-art texture, and ambient ballast tone is procedurally generated in 5 lean Rust crates. Push-to-talk (`[V]`) runs locally via Whisper / `voxtype`, and chat-bubble read-aloud (`[X]`) uses a built-in neural local TTS voice (`KittenTTS` + pure-Rust `espeak-ng` offline fallback), with optional `piper` or local Kokoro HTTP overrides.
+- **Zero external assets, 100% local voice** — Every 3D mesh, pixel-art texture, and ambient ballast tone is procedurally generated in 5 lean Rust crates. Push-to-talk (`[V]`) runs locally via Whisper / `voxtype`, and chat-bubble read-aloud (`[X]`, off by default) uses a built-in neural local TTS voice (`KittenTTS` + pure-Rust `espeak-ng` offline fallback), with optional `piper` or local Kokoro HTTP overrides.
 
 ---
 
@@ -199,7 +199,7 @@ mid-factory board delete <CARD_ID>
 | `G` | Toggle **Antigravity Swarm** pods visible / hidden (`[G] SWARM`) |
 | `C` | Toggle camera mode (`ISO` orthographic ↔ `CHASE` third-person) |
 | `U` | Mute / unmute fluorescent ballast ambient hum |
-| `X` | Mute / unmute TTS read-aloud for floating agent & CFO chat bubbles |
+| `X` | Unmute / mute TTS read-aloud for floating agent & CFO chat bubbles (off by default) |
 | `M` | Switch between live `herdr-core` and simulated mock workforce (preserves `[G]` swarm setting) |
 | `Esc` | Close active modal, exit full-screen Kanban or terminal/swarm overlay, or unselect agent / board |
 

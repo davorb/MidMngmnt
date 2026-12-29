@@ -92,6 +92,8 @@ pub struct VoiceEngine {
     has_real_stt: bool,
     tts: Arc<AutoLocalTts>,
     helper_backend: String,
+    enable_audio_output: bool,
+    tts_warmup_started: bool,
     hum_enabled: bool,
 }
 
@@ -117,7 +119,8 @@ impl VoiceEngine {
         let (ev_tx, ev_rx) = unbounded::<VoiceEvent>();
         let state = Arc::new(Mutex::new(VoiceState::Ready));
         let waveform = Arc::new(Mutex::new([0.0f32; WAVEFORM_BARS]));
-        let tts_enabled = Arc::new(AtomicBool::new(enable_audio_output));
+        // TTS starts off/muted by default; users can opt in via `[X]` or the HUD toggle.
+        let tts_enabled = Arc::new(AtomicBool::new(false));
         let speech_gen = Arc::new(AtomicU64::new(0));
         let speech_queue = Arc::new(Mutex::new(SpeechQueueState::default()));
         let last_spoken = Arc::new(Mutex::new(None));
@@ -163,6 +166,8 @@ impl VoiceEngine {
             has_real_stt,
             tts,
             helper_backend,
+            enable_audio_output,
+            tts_warmup_started: false,
             hum_enabled: enable_audio_output,
         }
     }
@@ -197,9 +202,22 @@ impl VoiceEngine {
     }
 
     /// Enable or mute local TTS playback. Muting cancels any active or pending speech immediately.
+    /// Enabling TTS for the first time in an audio-enabled session warms up the built-in neural
+    /// voice asynchronously so startup stays silent and lightweight while TTS is off by default.
     pub fn set_tts_enabled(&mut self, enabled: bool) {
         self.tts_enabled.store(enabled, Ordering::Release);
-        if !enabled {
+        if enabled {
+            if self.enable_audio_output
+                && !self.tts_warmup_started
+                && self.tts.uses_builtin_neural()
+            {
+                self.tts_warmup_started = true;
+                let warmup_tts = Arc::clone(&self.tts);
+                let _ = thread::Builder::new()
+                    .name("mid-tts-warmup".into())
+                    .spawn(move || warmup_tts.prepare());
+            }
+        } else {
             self.cancel_speech();
         }
     }
@@ -395,12 +413,6 @@ fn run_voice_worker(
     enable_audio_output: bool,
 ) {
     let audio_out = if enable_audio_output {
-        if tts.uses_builtin_neural() {
-            let warmup_tts = Arc::clone(&tts);
-            let _ = thread::Builder::new()
-                .name("mid-tts-warmup".into())
-                .spawn(move || warmup_tts.prepare());
-        }
         Some(AudioOutput::open_with_controls(
             true,
             Arc::clone(&tts_enabled),
@@ -530,6 +542,24 @@ fn run_voice_worker(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn tts_defaults_off_even_when_audio_output_is_enabled() {
+        let mut engine = VoiceEngine::start(true);
+        assert!(
+            !engine.tts_enabled(),
+            "TTS must default to off even when audio output is enabled"
+        );
+        assert!(
+            engine.hum_enabled(),
+            "ambient hum should remain enabled when audio output is enabled"
+        );
+        assert!(!engine.tts_warmup_started);
+        assert!(!engine.speak("Quarterly synergy update."));
+        assert!(!engine.speak_bubble("Checking the break room carafe."));
+        assert_eq!(engine.spoken_count(), 0);
+        engine.set_hum_enabled(false);
+    }
 
     #[test]
     fn tts_mute_blocks_speech_and_unmute_allows_bubbles() {

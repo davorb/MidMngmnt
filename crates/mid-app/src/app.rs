@@ -8430,10 +8430,36 @@ mod tests {
     }
 
     #[test]
+    fn tts_defaults_off_even_when_app_audio_enabled() {
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.enable_audio = true;
+        let mut core = MidMngmntCore::new(cfg);
+
+        assert!(
+            !core.voice.tts_enabled(),
+            "TTS must start off by default even when audio output is enabled"
+        );
+        assert!(
+            core.voice.hum_enabled(),
+            "ambient hum should still follow enable_audio"
+        );
+        assert_eq!(core.voice.spoken_count(), 0);
+
+        core.select_cfo_office_and_walk();
+        assert!(core.speech_bubbles.contains_key("cfo"));
+        assert_eq!(
+            core.voice.spoken_count(),
+            0,
+            "chat bubbles must not be spoken aloud while TTS defaults off"
+        );
+        core.voice.set_hum_enabled(false);
+    }
+
+    #[test]
     fn chat_bubble_tts_speaks_coffee_and_dialogue_bubbles_and_respects_mute_toggle() {
         let mut core = MidMngmntCore::new(test_mock_cfg(false, false, false));
 
-        // Headless test configs start with audio/TTS muted.
+        // TTS starts off/muted by default.
         assert!(!core.voice.tts_enabled());
         assert_eq!(core.voice.spoken_count(), 0);
 
