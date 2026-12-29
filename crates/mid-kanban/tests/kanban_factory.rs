@@ -7232,3 +7232,81 @@ fn auto_approve_handles_existing_in_review_cards_and_merge_conflicts_on_reconcil
         "card-1-version\ncard-2-version\n"
     );
 }
+
+#[test]
+fn recent_repo_paths_tracks_top_five_deduped_and_persists_across_reopen() {
+    let tmp = TempDir::new("recent-repo-paths");
+    let cfg = test_config(tmp.path());
+    let svc = BoardService::with_probe(cfg.clone(), Arc::new(StaticResourceProbe::healthy()))
+        .unwrap();
+    let human = ActorKind::human("davor");
+
+    // Create 6 cards across 6 distinct repositories (oldest -> newest).
+    for i in 1..=6 {
+        let repo = format!("/tmp/recent-repo-{i}");
+        svc.create_card(
+            NewCardRequest::new(format!("Card {i}"), "spec", repo),
+            &human,
+        )
+        .unwrap();
+    }
+
+    let snap = svc.snapshot(10).unwrap();
+    assert_eq!(
+        snap.recent_repo_paths,
+        vec![
+            "/tmp/recent-repo-6",
+            "/tmp/recent-repo-5",
+            "/tmp/recent-repo-4",
+            "/tmp/recent-repo-3",
+            "/tmp/recent-repo-2",
+        ]
+    );
+
+    // Reusing an existing path with a trailing slash promotes it to #1 without duplicating.
+    svc.create_card(
+        NewCardRequest::new("Card 7", "spec", "/tmp/recent-repo-3/"),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(
+        svc.recent_repo_paths().unwrap(),
+        vec![
+            "/tmp/recent-repo-3",
+            "/tmp/recent-repo-6",
+            "/tmp/recent-repo-5",
+            "/tmp/recent-repo-4",
+            "/tmp/recent-repo-2",
+        ]
+    );
+
+    // Picking a new folder via native folder selector records it at #1 and drops the 6th.
+    let updated = svc
+        .record_recent_repo_path(" /tmp/picked-folder/// ")
+        .unwrap();
+    assert_eq!(
+        updated,
+        vec![
+            "/tmp/picked-folder",
+            "/tmp/recent-repo-3",
+            "/tmp/recent-repo-6",
+            "/tmp/recent-repo-5",
+            "/tmp/recent-repo-4",
+        ]
+    );
+
+    // Reopening the database preserves the persisted 5 most recent folders.
+    drop(svc);
+    let reopened =
+        BoardService::with_probe(cfg, Arc::new(StaticResourceProbe::healthy())).unwrap();
+    assert_eq!(reopened.recent_repo_paths().unwrap(), updated);
+
+    // Clearing the setting verifies legacy-DB fallback still seeds from existing cards.
+    reopened
+        .store()
+        .set_setting("recent_repo_paths", "[]", mid_kanban::now_epoch_secs())
+        .unwrap();
+    let backfilled = reopened.recent_repo_paths().unwrap();
+    assert_eq!(backfilled.len(), 5);
+    assert_eq!(backfilled[0], "/tmp/recent-repo-3");
+}

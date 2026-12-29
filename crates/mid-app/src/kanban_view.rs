@@ -6,10 +6,11 @@ use egui::{
 use mid_core::AgentSession;
 use mid_kanban::{
     BoardSnapshot, Card, CardEvent, CardPlanPatch, CardStatus, GuardrailOverrides, GuardrailPolicy,
-    MergeReadiness, NewCardRequest, PlannerConfig, PreReviewConfig, ResourceProfile,
-    ReviewFileDiff, ReviewPreview, ReviewStage, ScheduleReadiness, VerificationCommand,
-    VerificationConfig, VerificationReport, compute_epic_progress, evaluate_card_schedule,
-    find_dependents, format_guardrail_duration, now_epoch_secs,
+    MAX_RECENT_REPO_PATHS, MergeReadiness, NewCardRequest, PlannerConfig, PreReviewConfig,
+    ResourceProfile, ReviewFileDiff, ReviewPreview, ReviewStage, ScheduleReadiness,
+    VerificationCommand, VerificationConfig, VerificationReport, compute_epic_progress,
+    evaluate_card_schedule, find_dependents, format_guardrail_duration, normalize_recent_repo_path,
+    now_epoch_secs,
 };
 
 // Retro corporate-slate palette matching `terminal_view.rs` & `hud.rs`.
@@ -564,6 +565,10 @@ pub struct KanbanUiState {
     pub last_status_banner: Option<String>,
     pub active_drag: Option<KanbanCardDrag>,
     pub scroll_selected_into_view: bool,
+    pub repo_dropdown_open: bool,
+    pub repo_picker_in_flight: bool,
+    pub recent_repo_paths: Vec<String>,
+    pub repo_path_manually_set: bool,
     #[cfg(test)]
     pub last_card_rects: std::collections::HashMap<String, Rect>,
     #[cfg(test)]
@@ -574,6 +579,118 @@ pub struct KanbanUiState {
     pub last_column_viewport_rects: std::collections::HashMap<CardStatus, Rect>,
     #[cfg(test)]
     pub last_delete_btn_rects: std::collections::HashMap<String, Rect>,
+    #[cfg(test)]
+    pub last_repo_text_rect: Option<Rect>,
+    #[cfg(test)]
+    pub last_repo_dropdown_toggle_rect: Option<Rect>,
+    #[cfg(test)]
+    pub last_repo_dropdown_item_rects: Vec<(String, Rect)>,
+    #[cfg(test)]
+    pub last_repo_browse_rect: Option<Rect>,
+}
+
+impl KanbanUiState {
+    /// Open the Create New Factory Card modal, seeding `repo_path` from the board's most recent
+    /// repository folder unless the user has already chosen one in this session.
+    pub fn open_create_modal(&mut self, snapshot: Option<&BoardSnapshot>) {
+        self.create_modal_open = true;
+        self.repo_dropdown_open = false;
+        self.create_form.validation_error = None;
+        if !self.repo_path_manually_set
+            && let Some(most_recent) =
+                collect_recent_repo_folders(snapshot, &self.recent_repo_paths, "")
+                    .into_iter()
+                    .next()
+        {
+            self.create_form.repo_path = most_recent;
+        }
+    }
+
+    /// Close the Create New Factory Card modal and any open repository dropdown.
+    pub fn close_create_modal(&mut self) {
+        self.create_modal_open = false;
+        self.repo_dropdown_open = false;
+    }
+
+    /// Prepend `repo_path` into the in-session recent repository folder list (deduplicated, max 5).
+    pub fn record_recent_repo_path(&mut self, repo_path: &str) {
+        let Some(norm) = normalize_recent_repo_path(repo_path) else {
+            return;
+        };
+        self.recent_repo_paths.retain(|p| p != &norm);
+        self.recent_repo_paths.insert(0, norm);
+        self.recent_repo_paths.truncate(MAX_RECENT_REPO_PATHS);
+    }
+}
+
+/// Collect up to `MAX_RECENT_REPO_PATHS` (5) distinct recent repository folders (newest first),
+/// merging in-session selections, board-persisted history, existing cards, and current form fallback.
+pub fn collect_recent_repo_folders(
+    snapshot: Option<&BoardSnapshot>,
+    session_recent: &[String],
+    current_repo_path: &str,
+) -> Vec<String> {
+    fn push_unique(
+        out: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+        raw: &str,
+    ) {
+        if out.len() >= MAX_RECENT_REPO_PATHS {
+            return;
+        }
+        if let Some(norm) = normalize_recent_repo_path(raw)
+            && seen.insert(norm.clone())
+        {
+            out.push(norm);
+        }
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(MAX_RECENT_REPO_PATHS);
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(MAX_RECENT_REPO_PATHS);
+
+    for path in session_recent {
+        push_unique(&mut out, &mut seen, path);
+    }
+
+    if let Some(snap) = snapshot {
+        for path in &snap.recent_repo_paths {
+            push_unique(&mut out, &mut seen, path);
+        }
+        if out.len() < MAX_RECENT_REPO_PATHS {
+            let mut cards: Vec<&Card> = snap.cards.iter().collect();
+            cards.sort_by(|a, b| {
+                let a_ts = a.updated_at.max(a.created_at);
+                let b_ts = b.updated_at.max(b.created_at);
+                b_ts.cmp(&a_ts)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            for card in cards {
+                push_unique(&mut out, &mut seen, &card.repo_path);
+            }
+        }
+    }
+
+    push_unique(&mut out, &mut seen, current_repo_path);
+    out
+}
+
+/// Left-truncate a long filesystem path with a leading `…` so the folder basename remains visible.
+pub fn truncate_path_left(path: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = path.chars().count();
+    if count <= max_chars {
+        return path.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let keep = max_chars - 1;
+    let tail: String = path.chars().skip(count - keep).collect();
+    format!("…{tail}")
 }
 
 /// Summary tab for one machine's exclusive Kanban board shown in the workspace switcher.
@@ -650,6 +767,10 @@ pub fn draw_fullscreen_kanban_workspace(
         ui_state.last_column_scroll_offsets.clear();
         ui_state.last_column_viewport_rects.clear();
         ui_state.last_delete_btn_rects.clear();
+        ui_state.last_repo_text_rect = None;
+        ui_state.last_repo_dropdown_toggle_rect = None;
+        ui_state.last_repo_dropdown_item_rects.clear();
+        ui_state.last_repo_browse_rect = None;
     }
 
     egui::Area::new(egui::Id::unique("fullscreen_kanban_workspace"))
@@ -1038,7 +1159,7 @@ pub fn draw_fullscreen_kanban_workspace(
         });
 
     if ui_state.create_modal_open {
-        draw_create_card_modal(ctx, ui_state, actions);
+        draw_create_card_modal(ctx, snapshot, ui_state, actions);
     }
     if ui_state.guardrails_modal_open
         && let Some(snap) = snapshot
@@ -1148,8 +1269,7 @@ fn draw_kanban_header(
                         actions.push(HudAction::KanbanDispatchNext);
                     }
                     if header_btn(ui, "[+ NEW CARD]", COL_TODO, COL_TODO) {
-                        ui_state.create_modal_open = true;
-                        ui_state.create_form.validation_error = None;
+                        ui_state.open_create_modal(snapshot);
                     }
                 });
             });
@@ -3254,11 +3374,57 @@ fn draw_card_inspector(
         });
 }
 
+fn repo_dropdown_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: RichText,
+    selected: bool,
+    base_fill: Color32,
+    hover_fill: Color32,
+    border: Stroke,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            hover_fill
+        } else if selected {
+            CARD_BG_SELECTED
+        } else {
+            base_fill
+        };
+        let stroke = if resp.hovered() {
+            Stroke::new(1.0, COL_PHOSPHOR)
+        } else {
+            border
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(2),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let galley = egui::WidgetText::from(label).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (width - 12.0).max(20.0),
+            egui::TextStyle::Monospace,
+        );
+        let text_pos = Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, TEXT_BRIGHT);
+    }
+    resp
+}
+
 fn draw_create_card_modal(
     ctx: &Context,
+    snapshot: Option<&BoardSnapshot>,
     ui_state: &mut KanbanUiState,
     actions: &mut Vec<HudAction>,
 ) {
+    let was_dropdown_open = ui_state.repo_dropdown_open;
+    let mut repo_combo_rect: Option<Rect> = None;
+
     egui::Area::new(egui::Id::unique("kanban_create_card_modal"))
         .fade_in(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -3287,18 +3453,16 @@ fn draw_create_card_modal(
                                 )
                                 .clicked()
                             {
-                                ui_state.create_modal_open = false;
+                                ui_state.close_create_modal();
                             }
                         });
                     });
                     ui.separator();
                     ui.add_space(4.0);
 
-                    let form = &mut ui_state.create_form;
-
                     field_label(ui, "TITLE:");
                     ui.add(
-                        TextEdit::singleline(&mut form.title)
+                        TextEdit::singleline(&mut ui_state.create_form.title)
                             .desired_width(440.0)
                             .font(FontId::monospace(12.0))
                             .hint_text("e.g. Implement rate limiter middleware"),
@@ -3307,7 +3471,7 @@ fn draw_create_card_modal(
 
                     field_label(ui, "SPECIFICATION / ACCEPTANCE CRITERIA:");
                     ui.add(
-                        TextEdit::multiline(&mut form.spec)
+                        TextEdit::multiline(&mut ui_state.create_form.spec)
                             .desired_rows(3)
                             .desired_width(440.0)
                             .font(FontId::monospace(11.5))
@@ -3315,13 +3479,81 @@ fn draw_create_card_modal(
                     );
                     ui.add_space(5.0);
 
-                    field_label(ui, "REPOSITORY PATH:");
-                    ui.add(
-                        TextEdit::singleline(&mut form.repo_path)
-                            .desired_width(440.0)
-                            .font(FontId::monospace(11.5)),
-                    );
+                    if ui_state.repo_picker_in_flight {
+                        field_label(
+                            ui,
+                            "REPOSITORY PATH: (waiting for native folder selector...)",
+                        );
+                    } else {
+                        field_label(ui, "REPOSITORY PATH:");
+                    }
+                    let combo_row = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let text_resp = ui.add(
+                            TextEdit::singleline(&mut ui_state.create_form.repo_path)
+                                .desired_width(406.0)
+                                .font(FontId::monospace(11.5))
+                                .hint_text("Select recent folder or enter path..."),
+                        );
+                        if text_resp.clicked() && !ui_state.repo_dropdown_open {
+                            ui_state.repo_dropdown_open = true;
+                        }
+                        if text_resp.changed() {
+                            ui_state.repo_path_manually_set = true;
+                            ui_state.repo_dropdown_open = false;
+                        }
+                        if text_resp.has_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::ArrowDown))
+                        {
+                            ui_state.repo_dropdown_open = true;
+                        }
+
+                        let toggle_glyph = if ui_state.repo_dropdown_open {
+                            "▴"
+                        } else {
+                            "▾"
+                        };
+                        let toggle_btn = ui
+                            .add_sized(
+                                Vec2::new(30.0, text_resp.rect.height()),
+                                egui::Button::new(
+                                    RichText::new(toggle_glyph)
+                                        .font(FontId::monospace(12.0))
+                                        .color(if ui_state.repo_dropdown_open {
+                                            COL_PHOSPHOR
+                                        } else {
+                                            TEXT_BRIGHT
+                                        }),
+                                )
+                                .fill(if ui_state.repo_dropdown_open {
+                                    CARD_BG_SELECTED
+                                } else {
+                                    Color32::from_rgb(18, 26, 34)
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if ui_state.repo_dropdown_open {
+                                        COL_PHOSPHOR
+                                    } else {
+                                        BORDER_SLATE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(2)),
+                            )
+                            .on_hover_text("Recent folders & native directory picker");
+                        if toggle_btn.clicked() {
+                            ui_state.repo_dropdown_open = !ui_state.repo_dropdown_open;
+                        }
+                        #[cfg(test)]
+                        {
+                            ui_state.last_repo_text_rect = Some(text_resp.rect);
+                            ui_state.last_repo_dropdown_toggle_rect = Some(toggle_btn.rect);
+                        }
+                    });
+                    repo_combo_rect = Some(combo_row.response.rect);
                     ui.add_space(5.0);
+
+                    let form = &mut ui_state.create_form;
 
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -3532,18 +3764,164 @@ fn draw_create_card_modal(
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if action_btn(ui, "[CREATE CARD]", COL_DONE)
-                            && let Some(req) = form.try_build_request()
+                            && let Some(req) = ui_state.create_form.try_build_request()
                         {
                             actions.push(HudAction::KanbanCreateCard(req));
-                            form.reset_keeping_repo();
-                            ui_state.create_modal_open = false;
+                            ui_state.create_form.reset_keeping_repo();
+                            ui_state.close_create_modal();
                         }
                         if action_btn(ui, "[CANCEL]", TEXT_MUTED) {
-                            ui_state.create_modal_open = false;
+                            ui_state.close_create_modal();
                         }
                     });
                 });
         });
+
+    if ui_state.create_modal_open
+        && ui_state.repo_dropdown_open
+        && let Some(combo_rect) = repo_combo_rect
+    {
+        let opened_this_frame = !was_dropdown_open;
+        let recent_folders = collect_recent_repo_folders(
+            snapshot,
+            &ui_state.recent_repo_paths,
+            &ui_state.create_form.repo_path,
+        );
+        let current_norm = normalize_recent_repo_path(&ui_state.create_form.repo_path);
+        let mut item_activated = false;
+
+        let dropdown_pos = Pos2::new(combo_rect.left(), combo_rect.bottom() + 2.0);
+        let dropdown_width = combo_rect.width().max(440.0);
+        let inner_width = (dropdown_width - 12.0).max(200.0);
+
+        let area_resp = egui::Area::new(egui::Id::unique("kanban_create_repo_dropdown"))
+            .fade_in(false)
+            .fixed_pos(dropdown_pos)
+            .order(egui::Order::Tooltip)
+            .interactable(true)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(15, 22, 30))
+                    .stroke(Stroke::new(1.2, COL_PHOSPHOR))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(6, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_width);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+
+                        ui.label(
+                            RichText::new("RECENT FOLDERS")
+                                .font(FontId::monospace(9.0))
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+
+                        if recent_folders.is_empty() {
+                            ui.label(
+                                RichText::new("  No recent folders yet")
+                                    .font(FontId::monospace(10.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            for folder in &recent_folders {
+                                let is_current = current_norm.as_deref() == Some(folder.as_str());
+                                let display = truncate_path_left(folder, 54);
+                                let prefix = if is_current { "▸ " } else { "  " };
+                                let row_resp = repo_dropdown_row(
+                                    ui,
+                                    inner_width,
+                                    RichText::new(format!("{prefix}{display}"))
+                                        .font(FontId::monospace(11.0))
+                                        .color(if is_current {
+                                            COL_PHOSPHOR
+                                        } else {
+                                            TEXT_BRIGHT
+                                        }),
+                                    is_current,
+                                    Color32::TRANSPARENT,
+                                    Color32::from_rgb(24, 38, 54),
+                                    if is_current {
+                                        Stroke::new(1.0, BORDER_SLATE)
+                                    } else {
+                                        Stroke::NONE
+                                    },
+                                );
+                                #[cfg(test)]
+                                ui_state
+                                    .last_repo_dropdown_item_rects
+                                    .push((folder.clone(), row_resp.rect));
+                                let row_resp = if display != *folder {
+                                    row_resp.on_hover_text(folder)
+                                } else {
+                                    row_resp
+                                };
+                                if row_resp.clicked() {
+                                    ui_state.create_form.repo_path = folder.clone();
+                                    ui_state.create_form.validation_error = None;
+                                    ui_state.repo_path_manually_set = true;
+                                    ui_state.repo_dropdown_open = false;
+                                    item_activated = true;
+                                }
+                            }
+                        }
+
+                        ui.add_space(2.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        let browse_label = if ui_state.repo_picker_in_flight {
+                            "...  Waiting for native folder selector..."
+                        } else {
+                            "...  Browse folder..."
+                        };
+                        let browse_resp = ui
+                            .add_enabled_ui(!ui_state.repo_picker_in_flight, |ui| {
+                                repo_dropdown_row(
+                                    ui,
+                                    inner_width,
+                                    RichText::new(browse_label)
+                                        .font(FontId::monospace(11.0))
+                                        .strong()
+                                        .color(if ui_state.repo_picker_in_flight {
+                                            COL_PROG
+                                        } else {
+                                            COL_TODO
+                                        }),
+                                    false,
+                                    Color32::from_rgb(18, 28, 40),
+                                    Color32::from_rgb(26, 44, 62),
+                                    Stroke::new(1.0, BORDER_SUBTLE),
+                                )
+                            })
+                            .inner;
+                        #[cfg(test)]
+                        {
+                            ui_state.last_repo_browse_rect = Some(browse_resp.rect);
+                        }
+                        if browse_resp.clicked() {
+                            ui_state.repo_dropdown_open = false;
+                            item_activated = true;
+                            actions.push(HudAction::KanbanPickRepoFolder {
+                                starting_dir: ui_state.create_form.repo_path.trim().to_string(),
+                            });
+                        }
+                    });
+            });
+        ctx.move_to_top(area_resp.response.layer_id);
+
+        if !opened_this_frame && !item_activated {
+            let dropdown_rect = area_resp.response.rect;
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !combo_rect.contains(pos) && !dropdown_rect.contains(pos)
+                    })
+            });
+            if clicked_outside {
+                ui_state.repo_dropdown_open = false;
+            }
+        }
+    }
 }
 
 fn draw_planner_config_modal(
@@ -6055,5 +6433,60 @@ mod tests {
         form.pre_review_max_rounds_str = "0".to_string();
         assert!(form.try_build_config().is_none());
         assert!(form.validation_error.is_some());
+    }
+
+    #[test]
+    fn collect_recent_repo_folders_merges_dedupes_and_caps_at_five() {
+        let session = vec![
+            "/work/alpha/".to_string(),
+            "/work/beta".to_string(),
+            "/work/alpha".to_string(),
+        ];
+        let mut ui = KanbanUiState::default();
+        for p in &session {
+            ui.record_recent_repo_path(p);
+        }
+        assert_eq!(ui.recent_repo_paths, vec!["/work/alpha", "/work/beta"]);
+
+        let merged = collect_recent_repo_folders(
+            None,
+            &[
+                "/work/one/".to_string(),
+                "/work/two".to_string(),
+                "/work/one".to_string(),
+                "/work/three".to_string(),
+                "/work/four".to_string(),
+                "/work/five".to_string(),
+                "/work/six".to_string(),
+            ],
+            "/work/fallback",
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "/work/one",
+                "/work/two",
+                "/work/three",
+                "/work/four",
+                "/work/five",
+            ]
+        );
+
+        let with_fallback = collect_recent_repo_folders(
+            None,
+            &["/work/one".to_string()],
+            "/work/current/",
+        );
+        assert_eq!(with_fallback, vec!["/work/one", "/work/current"]);
+    }
+
+    #[test]
+    fn truncate_path_left_preserves_basename_and_handles_unicode() {
+        assert_eq!(truncate_path_left("/short/repo", 20), "/short/repo");
+        assert_eq!(
+            truncate_path_left("/home/davor/Work/MidMngmnt", 14),
+            "…ork/MidMngmnt"
+        );
+        assert_eq!(truncate_path_left("/tmp/日本語/プロジェクト", 10), "…本語/プロジェクト");
     }
 }

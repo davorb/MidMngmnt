@@ -20,6 +20,7 @@ mid-kanban = { path = "../mid-kanban" }
 mid-term = { path = "../mid-term" }
 mid-voice = { path = "../mid-voice" }
 pollster.workspace = true
+rfd.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

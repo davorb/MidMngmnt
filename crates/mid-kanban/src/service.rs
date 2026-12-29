@@ -111,6 +111,9 @@ impl BoardService {
         let verification = self.verification_config()?;
         let planner = self.planner_config()?;
         let planner_run = self.planner_run_state()?;
+        let recent_repo_paths = self
+            .store
+            .get_recent_repo_paths(crate::db::MAX_RECENT_REPO_PATHS)?;
         Ok(BoardSnapshot {
             host_id: self.config.host_id.clone(),
             db_path: self.store.db_path().to_path_buf(),
@@ -128,6 +131,7 @@ impl BoardService {
             verification,
             planner,
             planner_run,
+            recent_repo_paths,
         })
     }
 
@@ -214,6 +218,18 @@ impl BoardService {
     /// Return the effective board-wide guardrail policy (persisted `board_settings` over `FactoryConfig` defaults).
     pub fn guardrails(&self) -> Result<GuardrailPolicy, KanbanError> {
         self.store.get_guardrails(&self.config.default_guardrails())
+    }
+
+    /// Return up to 5 most recent distinct repository folders for this board (newest first).
+    pub fn recent_repo_paths(&self) -> Result<Vec<String>, KanbanError> {
+        self.store
+            .get_recent_repo_paths(crate::db::MAX_RECENT_REPO_PATHS)
+    }
+
+    /// Persist a repository folder as the most recent entry for this board.
+    pub fn record_recent_repo_path(&self, repo_path: &str) -> Result<Vec<String>, KanbanError> {
+        self.store
+            .record_recent_repo_path(repo_path, now_epoch_secs())
     }
 
     /// Persist updated board-wide guardrail defaults.

@@ -32,7 +32,7 @@ use mid_kanban::{
 use mid_term::{HerdrAttachClient, HerdrAttachConfig, Palette, TerminalEmulator};
 use mid_voice::{ChimeKind, VoiceEngine, VoiceEvent};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -62,6 +62,42 @@ impl ClipboardBackend for SystemClipboard {
     fn write_text(&self, text: &str, primary: bool) -> bool {
         copy_to_clipboard(text, primary)
     }
+}
+
+/// Abstraction over the native OS directory chooser so live sessions open the platform's
+/// native folder selector (`rfd`) while headless unit tests inject deterministic responses.
+pub trait FolderPickerBackend: Send + Sync {
+    fn pick_folder(&self, starting_dir: Option<&Path>) -> Option<PathBuf>;
+}
+
+struct SystemFolderPicker;
+
+impl FolderPickerBackend for SystemFolderPicker {
+    fn pick_folder(&self, starting_dir: Option<&Path>) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new().set_title("Select Repository Folder");
+        if let Some(dir) = starting_dir.filter(|p| p.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.pick_folder()
+    }
+}
+
+/// Resolve the best existing starting directory for the native folder selector from the
+/// user's current repository path input (falling back to nearest existing ancestor or CWD).
+fn resolve_folder_picker_start_dir(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        let candidate = PathBuf::from(trimmed);
+        if candidate.is_dir() {
+            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+        for ancestor in candidate.ancestors().skip(1) {
+            if ancestor.is_dir() {
+                return Some(std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf()));
+            }
+        }
+    }
+    std::env::current_dir().ok().filter(|p| p.is_dir())
 }
 
 /// Normalize clipboard line endings (`\r\n` and `\r` -> `\n`) before injecting into egui `TextEdit`.
@@ -338,6 +374,11 @@ struct VerifyBgMessage {
     result: Result<VerificationReport, String>,
 }
 
+struct FolderPickerBgMessage {
+    host_name: String,
+    picked: Option<PathBuf>,
+}
+
 /// Core interactive state shared between windowed mode and headless `--screenshot` verification.
 pub struct MidMngmntCore {
     pub cfg: AppConfig,
@@ -383,6 +424,9 @@ pub struct MidMngmntCore {
     verify_bg_tx: Sender<VerifyBgMessage>,
     verify_bg_rx: Receiver<VerifyBgMessage>,
     verify_bg_in_flight: Arc<AtomicBool>,
+    folder_picker_tx: Sender<FolderPickerBgMessage>,
+    folder_picker_rx: Receiver<FolderPickerBgMessage>,
+    folder_picker_in_flight: Arc<AtomicBool>,
     pub terminal_view: Option<ActiveTerminalView>,
     pub term_ui: FullscreenTerminalUiState,
     pub last_viewport_logical: (f32, f32),
@@ -407,6 +451,7 @@ pub struct MidMngmntCore {
     pub super_key: bool,
     pub window_focused: bool,
     clipboard: Arc<dyn ClipboardBackend>,
+    folder_picker: Arc<dyn FolderPickerBackend>,
     pub pending_pty_resize: Option<((usize, usize), f32)>,
 }
 
@@ -446,6 +491,7 @@ impl MidMngmntCore {
         let (kanban_bg_tx, kanban_bg_rx) = mpsc::channel();
         let (review_bg_tx, review_bg_rx) = mpsc::channel();
         let (verify_bg_tx, verify_bg_rx) = mpsc::channel();
+        let (folder_picker_tx, folder_picker_rx) = mpsc::channel();
         let (cfo_bg_tx, cfo_bg_rx) = mpsc::channel();
         let initial_cfo_tab = cfg.initial_cfo_tab;
 
@@ -506,6 +552,9 @@ impl MidMngmntCore {
             verify_bg_tx,
             verify_bg_rx,
             verify_bg_in_flight: Arc::new(AtomicBool::new(false)),
+            folder_picker_tx,
+            folder_picker_rx,
+            folder_picker_in_flight: Arc::new(AtomicBool::new(false)),
             terminal_view: None,
             term_ui: FullscreenTerminalUiState::default(),
             last_viewport_logical: init_viewport,
@@ -533,6 +582,7 @@ impl MidMngmntCore {
             super_key: false,
             window_focused: true,
             clipboard: Arc::new(SystemClipboard),
+            folder_picker: Arc::new(SystemFolderPicker),
             pending_pty_resize: None,
         };
 
@@ -1274,6 +1324,9 @@ impl MidMngmntCore {
             self.kanban_ui.wip_edit_active = false;
             self.kanban_ui.wip_edit_just_opened = false;
             self.kanban_ui.active_drag = None;
+            self.kanban_ui.repo_dropdown_open = false;
+            self.kanban_ui.recent_repo_paths.clear();
+            self.kanban_ui.repo_path_manually_set = false;
             self.kanban_ui.approve_note.clear();
             self.kanban_ui.reject_note.clear();
             self.kanban_ui.reject_validation_error = None;
@@ -1287,11 +1340,13 @@ impl MidMngmntCore {
         self.selected_cfo_office = false;
         self.selected_kanban_host = Some(host_name.to_string());
         self.kanban_open = true;
-        self.kanban_ui.create_modal_open = open_create_modal;
-        if open_create_modal {
-            self.kanban_ui.create_form.validation_error = None;
-        }
         self.refresh_kanban_for_host_now(host_name);
+        if open_create_modal {
+            let snap = self.kanban_snapshots.get(host_name);
+            self.kanban_ui.open_create_modal(snap);
+        } else {
+            self.kanban_ui.close_create_modal();
+        }
         if let Some(cid) = self.kanban_ui.selected_card_id.clone() {
             let commit = self.kanban_ui.review_selected_commit.clone();
             if self.cfg.screenshot_or_sync_preview() {
@@ -1313,7 +1368,7 @@ impl MidMngmntCore {
     /// Close the full-screen Kanban overlay cleanly back to the 3D office.
     pub fn close_kanban_board(&mut self) {
         self.kanban_open = false;
-        self.kanban_ui.create_modal_open = false;
+        self.kanban_ui.close_create_modal();
         self.kanban_ui.guardrails_modal_open = false;
         self.kanban_ui.gate_config_modal_open = false;
         self.kanban_ui.planner_modal_open = false;
@@ -1706,6 +1761,28 @@ impl MidMngmntCore {
                     self.kanban_ui.last_status_banner = Some(text.clone());
                 }
                 self.set_toast(text, 5.0);
+            }
+        }
+
+        // Apply any completed native repository folder picker selection.
+        while let Ok(msg) = self.folder_picker_rx.try_recv() {
+            self.kanban_ui.repo_picker_in_flight = false;
+            if let Some(picked_path) = msg.picked {
+                let raw = picked_path.to_string_lossy().to_string();
+                let normalized =
+                    mid_kanban::normalize_recent_repo_path(&raw).unwrap_or(raw);
+                if let Some(svc) = self.kanban_service_for_host(&msg.host_name)
+                    && let Ok(updated) = svc.record_recent_repo_path(&normalized)
+                    && let Some(snap) = self.kanban_snapshots.get_mut(&msg.host_name)
+                {
+                    snap.recent_repo_paths = updated;
+                }
+                if self.active_kanban_host().as_deref() == Some(msg.host_name.as_str()) {
+                    self.kanban_ui.create_form.repo_path = normalized.clone();
+                    self.kanban_ui.create_form.validation_error = None;
+                    self.kanban_ui.repo_path_manually_set = true;
+                    self.kanban_ui.record_recent_repo_path(&normalized);
+                }
             }
         }
 
@@ -2262,6 +2339,9 @@ impl MidMngmntCore {
                 HudAction::KanbanCreateCard(req) => {
                     self.kanban_create_card(req);
                 }
+                HudAction::KanbanPickRepoFolder { starting_dir } => {
+                    self.spawn_kanban_repo_folder_picker(&starting_dir);
+                }
                 HudAction::KanbanDispatchNext => {
                     self.kanban_dispatch_next();
                 }
@@ -2356,6 +2436,29 @@ impl MidMngmntCore {
         });
     }
 
+    fn spawn_kanban_repo_folder_picker(&mut self, starting_dir: &str) {
+        let Some(host) = self.active_kanban_host() else {
+            self.kanban_status_feedback("No active Kanban board for folder picker", true);
+            return;
+        };
+        if self.folder_picker_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.kanban_ui.repo_picker_in_flight = true;
+        let picker = Arc::clone(&self.folder_picker);
+        let tx = self.folder_picker_tx.clone();
+        let flag = Arc::clone(&self.folder_picker_in_flight);
+        let start = resolve_folder_picker_start_dir(starting_dir);
+        std::thread::spawn(move || {
+            let picked = picker.pick_folder(start.as_deref());
+            let _ = tx.send(FolderPickerBgMessage {
+                host_name: host,
+                picked,
+            });
+            flag.store(false, Ordering::Release);
+        });
+    }
+
     fn kanban_create_card(&mut self, req: NewCardRequest) {
         let Some(host) = self.active_kanban_host() else {
             self.kanban_status_feedback("Kanban DB unavailable", true);
@@ -2369,6 +2472,8 @@ impl MidMngmntCore {
         match svc.create_card(req, &actor) {
             Ok(card) => {
                 self.kanban_ui.selected_card_id = Some(card.id.clone());
+                self.kanban_ui.record_recent_repo_path(&card.repo_path);
+                self.kanban_ui.repo_path_manually_set = true;
                 self.refresh_kanban_for_host_now(&host);
                 self.kanban_status_feedback(
                     format!("CREATED CARD {} \"{}\"", card.id, card.title),
@@ -3646,6 +3751,11 @@ impl MidMngmntCore {
         self.clipboard = backend;
     }
 
+    #[cfg(test)]
+    pub fn set_folder_picker_backend(&mut self, backend: Arc<dyn FolderPickerBackend>) {
+        self.folder_picker = backend;
+    }
+
     fn clipboard_read(&self, primary: bool) -> Option<String> {
         self.clipboard.read_text(primary)
     }
@@ -4587,7 +4697,11 @@ impl MidMngmntCore {
                 } else if self.kanban_ui.confirm_delete_card_id.is_some() {
                     self.kanban_ui.confirm_delete_card_id = None;
                 } else if self.kanban_ui.create_modal_open {
-                    self.kanban_ui.create_modal_open = false;
+                    if self.kanban_ui.repo_dropdown_open {
+                        self.kanban_ui.repo_dropdown_open = false;
+                    } else {
+                        self.kanban_ui.close_create_modal();
+                    }
                 } else if self.kanban_ui.guardrails_modal_open {
                     self.kanban_ui.guardrails_modal_open = false;
                 } else if self.kanban_ui.gate_config_modal_open {
@@ -8878,6 +8992,199 @@ mod tests {
         core.update(0.05);
         assert_eq!(svc.get_card(&card2.id).unwrap().status, CardStatus::InReview);
         assert!(!repo.join("manual2.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    struct MockFolderPicker {
+        next_result: std::sync::Mutex<Option<PathBuf>>,
+        seen_starts: std::sync::Mutex<Vec<Option<PathBuf>>>,
+    }
+
+    impl MockFolderPicker {
+        fn new(initial: Option<PathBuf>) -> Arc<Self> {
+            Arc::new(Self {
+                next_result: std::sync::Mutex::new(initial),
+                seen_starts: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn set_next(&self, next: Option<PathBuf>) {
+            *self.next_result.lock().unwrap() = next;
+        }
+
+        fn starts(&self) -> Vec<Option<PathBuf>> {
+            self.seen_starts.lock().unwrap().clone()
+        }
+    }
+
+    impl FolderPickerBackend for MockFolderPicker {
+        fn pick_folder(&self, starting_dir: Option<&Path>) -> Option<PathBuf> {
+            self.seen_starts
+                .lock()
+                .unwrap()
+                .push(starting_dir.map(Path::to_path_buf));
+            self.next_result.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn create_card_modal_repo_dropdown_shows_five_recent_and_native_folder_picker() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "mid-app-repo-picker-ui-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let state_dir = tmp_root.join("state");
+        let picked_dir = tmp_root.join("picked-new-repo");
+        std::fs::create_dir_all(&picked_dir).unwrap();
+
+        let mut cfg = test_mock_cfg(false, false, false);
+        cfg.kanban_state_dir = Some(state_dir.clone());
+        let mut core = MidMngmntCore::new(cfg);
+        let mock_picker = MockFolderPicker::new(Some(picked_dir.clone()));
+        core.set_folder_picker_backend(mock_picker.clone());
+
+        let active_host = core
+            .resolve_default_kanban_host()
+            .expect("default kanban host");
+        let svc = core
+            .kanban_service_for_host(&active_host)
+            .expect("kanban service");
+        let human = ActorKind::human("davor");
+
+        // Seed 6 historical repos so the dropdown must show only the 5 most recent (newest first).
+        let mut seeded_repos = Vec::new();
+        for i in 1..=6 {
+            let dir = tmp_root.join(format!("repo-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir_str = dir.to_string_lossy().to_string();
+            svc.create_card(
+                NewCardRequest::new(format!("Seed {i}"), "spec", &dir_str),
+                &human,
+            )
+            .unwrap();
+            seeded_repos.push(dir_str);
+        }
+
+        // Open Create New Factory Card modal -> defaults to most recent repo (#6).
+        core.open_kanban_board_for_host(&active_host, true);
+        assert!(core.kanban_ui.create_modal_open);
+        assert_eq!(core.kanban_ui.create_form.repo_path, seeded_repos[5]);
+        assert!(!core.kanban_ui.repo_dropdown_open);
+        // Settle egui centered modal layout across two frames.
+        step_ui(&mut core);
+        step_ui(&mut core);
+
+        // Click the dropdown toggle button -> opens dropdown with 5 most recent folders + `...`.
+        let toggle_rect = core
+            .kanban_ui
+            .last_repo_dropdown_toggle_rect
+            .expect("dropdown toggle rect");
+        click_at(&mut core, toggle_rect.center());
+        assert!(core.kanban_ui.repo_dropdown_open);
+        // Settle the newly opened dropdown Area's initial egui sizing pass.
+        step_ui(&mut core);
+
+        let items = core.kanban_ui.last_repo_dropdown_item_rects.clone();
+        assert_eq!(items.len(), 5, "dropdown must list exactly 5 most recent folders");
+        assert_eq!(
+            items.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            vec![
+                seeded_repos[5].as_str(),
+                seeded_repos[4].as_str(),
+                seeded_repos[3].as_str(),
+                seeded_repos[2].as_str(),
+                seeded_repos[1].as_str(),
+            ]
+        );
+        let browse_rect = core
+            .kanban_ui
+            .last_repo_browse_rect
+            .expect("bottom `...` browse row rect");
+        assert!(
+            browse_rect.top() > items.last().unwrap().1.bottom(),
+            "`...` native folder selector row must sit at the bottom of the dropdown"
+        );
+
+        // Click the 3rd recent folder (repo-4) -> updates repo_path, closes dropdown, doesn't hit widgets underneath.
+        let harness_before = core.kanban_ui.create_form.harness.clone();
+        click_at(&mut core, items[2].1.center());
+        assert_eq!(core.kanban_ui.create_form.repo_path, seeded_repos[3]);
+        assert!(!core.kanban_ui.repo_dropdown_open);
+        assert_eq!(core.kanban_ui.create_form.harness, harness_before);
+
+        // Clicking directly on the repository path field also opens the dropdown.
+        let text_rect = core
+            .kanban_ui
+            .last_repo_text_rect
+            .expect("repo text rect");
+        click_at(&mut core, text_rect.center());
+        assert!(core.kanban_ui.repo_dropdown_open);
+
+        // Pressing Escape while dropdown is open closes ONLY the dropdown, keeping the modal open.
+        send_key(
+            &mut core,
+            KeyCode::Escape,
+            WinitKey::Named(NamedKey::Escape),
+            None,
+        );
+        assert!(!core.kanban_ui.repo_dropdown_open);
+        assert!(core.kanban_ui.create_modal_open);
+
+        // Reopen dropdown and click `...` at the bottom -> invokes native folder selector.
+        let toggle_rect = core
+            .kanban_ui
+            .last_repo_dropdown_toggle_rect
+            .expect("dropdown toggle rect");
+        click_at(&mut core, toggle_rect.center());
+        assert!(core.kanban_ui.repo_dropdown_open);
+        let browse_rect = core
+            .kanban_ui
+            .last_repo_browse_rect
+            .expect("browse rect");
+        click_at(&mut core, browse_rect.center());
+        assert!(!core.kanban_ui.repo_dropdown_open);
+
+        // Wait for background folder picker thread to complete and drain into core state.
+        let picked_str = picked_dir.to_string_lossy().to_string();
+        for _ in 0..40 {
+            core.update(0.05);
+            if !core.kanban_ui.repo_picker_in_flight
+                && core.kanban_ui.create_form.repo_path == picked_str
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!core.kanban_ui.repo_picker_in_flight);
+        assert_eq!(core.kanban_ui.create_form.repo_path, picked_str);
+        assert_eq!(mock_picker.starts().len(), 1);
+        assert_eq!(
+            core.active_kanban_snapshot().unwrap().recent_repo_paths[0],
+            picked_str
+        );
+        assert_eq!(
+            svc.recent_repo_paths().unwrap().len(),
+            5,
+            "recent list remains capped at 5 after native folder selection"
+        );
+        assert_eq!(svc.recent_repo_paths().unwrap()[0], picked_str);
+
+        // Cancelling the native folder selector (`None`) keeps repo_path unchanged.
+        mock_picker.set_next(None);
+        core.handle_hud_actions(vec![HudAction::KanbanPickRepoFolder {
+            starting_dir: picked_str.clone(),
+        }]);
+        for _ in 0..40 {
+            core.update(0.05);
+            if !core.kanban_ui.repo_picker_in_flight {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!core.kanban_ui.repo_picker_in_flight);
+        assert_eq!(core.kanban_ui.create_form.repo_path, picked_str);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

@@ -13,7 +13,7 @@ pub mod verify;
 pub mod worktree;
 
 pub use config::{FactoryConfig, sanitize_host_id};
-pub use db::{KanbanStore, now_epoch_secs};
+pub use db::{KanbanStore, MAX_RECENT_REPO_PATHS, normalize_recent_repo_path, now_epoch_secs};
 pub use dispatcher::{
     ApproveOutcome, AutoSessionLauncher, DEFAULT_HERDR_SPACE_ID, DEFAULT_IDLE_BLOCK_GRACE,
     DEFAULT_STATUS_CHECK_COOLDOWN, DeleteOutcome, DirectProcessLauncher, DispatchOutcome,

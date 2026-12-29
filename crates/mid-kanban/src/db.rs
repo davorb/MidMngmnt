@@ -232,6 +232,8 @@ impl KanbanStore {
             now,
         )?;
 
+        record_recent_repo_path_in_tx(&tx, &repo_path, MAX_RECENT_REPO_PATHS, now)?;
+
         let card = get_card_in_tx(&tx, &card_id)?;
         tx.commit()?;
         Ok(card)
@@ -3019,6 +3021,27 @@ impl KanbanStore {
             .filter(|&v| v >= 1))
     }
 
+    /// Return up to `limit` most recent distinct repository folders for this board (newest first),
+    /// combining explicitly persisted recent paths with historical cards as fallback.
+    pub fn get_recent_repo_paths(&self, limit: usize) -> Result<Vec<String>, KanbanError> {
+        let conn = self.lock_conn()?;
+        get_recent_repo_paths_in_tx(&conn, limit)
+    }
+
+    /// Record a repository folder as the most recent entry in `board_settings`, deduplicating
+    /// and capping the persisted list at `MAX_RECENT_REPO_PATHS`.
+    pub fn record_recent_repo_path(
+        &self,
+        repo_path: &str,
+        now: i64,
+    ) -> Result<Vec<String>, KanbanError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = record_recent_repo_path_in_tx(&tx, repo_path, MAX_RECENT_REPO_PATHS, now)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Accumulate elapsed active/idle/blocked duration on an `IN_PROGRESS` card atomically.
     /// Uses `telemetry_updated_at` inside a `BEGIN IMMEDIATE` transaction so concurrent monitors
     /// never double-count elapsed time, and persists state across restarts.
@@ -4192,10 +4215,13 @@ fn run_migrations(conn: &mut Connection) -> Result<(), KanbanError> {
     Ok(())
 }
 
+pub const MAX_RECENT_REPO_PATHS: usize = 5;
+
 const SETTING_AUTO_DISPATCH: &str = "auto_dispatch";
 const SETTING_AUTO_APPROVE: &str = "auto_approve";
 const SETTING_AUTO_APPROVE_ACTOR: &str = "auto_approve_actor";
 const SETTING_MAX_WIP: &str = "max_wip";
+const SETTING_RECENT_REPO_PATHS: &str = "recent_repo_paths";
 const SETTING_VERIFICATION_CONFIG: &str = "verification_config";
 const SETTING_PLANNER_CONFIG: &str = "planner_config";
 const SETTING_PLANNER_RUN_STATE: &str = "planner_run_state";
@@ -4203,6 +4229,113 @@ const SETTING_MAX_RUNTIME_SECS: &str = "max_runtime_secs";
 const SETTING_MAX_IDLE_SECS: &str = "max_idle_secs";
 const SETTING_MAX_TOKENS: &str = "max_tokens";
 const SETTING_MAX_COST_USD: &str = "max_cost_usd";
+
+/// Normalize a repository folder path for recent-folder display and deduplication:
+/// trims whitespace and strips redundant trailing path separators while preserving roots.
+pub fn normalize_recent_repo_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        let bytes = s.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        s = &s[..s.len() - 1];
+    }
+    Some(s.to_string())
+}
+
+fn push_unique_repo_path(
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    raw: &str,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    if let Some(norm) = normalize_recent_repo_path(raw)
+        && seen.insert(norm.clone())
+    {
+        out.push(norm);
+    }
+}
+
+fn get_recent_repo_paths_in_tx(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<String>, KanbanError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<String> = Vec::with_capacity(limit);
+    let mut seen: HashSet<String> = HashSet::with_capacity(limit);
+
+    if let Some(raw_json) = conn
+        .query_row(
+            "SELECT value FROM board_settings WHERE key = ?1",
+            params![SETTING_RECENT_REPO_PATHS],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        && let Ok(stored) = serde_json::from_str::<Vec<String>>(&raw_json)
+    {
+        for p in stored {
+            push_unique_repo_path(&mut out, &mut seen, &p, limit);
+        }
+    }
+
+    if out.len() < limit {
+        let mut stmt = conn.prepare(
+            "SELECT repo_path FROM cards
+             ORDER BY MAX(created_at, updated_at) DESC, created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            if out.len() >= limit {
+                break;
+            }
+            push_unique_repo_path(&mut out, &mut seen, &row?, limit);
+        }
+    }
+
+    Ok(out)
+}
+
+fn record_recent_repo_path_in_tx(
+    tx: &Connection,
+    repo_path: &str,
+    limit: usize,
+    now: i64,
+) -> Result<Vec<String>, KanbanError> {
+    let Some(norm) = normalize_recent_repo_path(repo_path) else {
+        return get_recent_repo_paths_in_tx(tx, limit);
+    };
+    let existing = get_recent_repo_paths_in_tx(tx, limit)?;
+    let mut updated = Vec::with_capacity(limit);
+    updated.push(norm.clone());
+    for entry in existing {
+        if updated.len() >= limit {
+            break;
+        }
+        if entry != norm {
+            updated.push(entry);
+        }
+    }
+    let json = serde_json::to_string(&updated)
+        .map_err(|e| KanbanError::Other(format!("failed serializing recent_repo_paths: {e}")))?;
+    tx.execute(
+        "INSERT INTO board_settings (key, value, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at",
+        params![SETTING_RECENT_REPO_PATHS, json, now],
+    )?;
+    Ok(updated)
+}
 
 fn serialize_opt_scopes(scopes: &[String]) -> Result<Option<String>, KanbanError> {
     if scopes.is_empty() {

@@ -63,6 +63,9 @@ pub enum HudAction {
     CloseKanbanBoard,
     KanbanSelectCard(String),
     KanbanCreateCard(NewCardRequest),
+    KanbanPickRepoFolder {
+        starting_dir: String,
+    },
     KanbanDispatchNext,
     KanbanDispatchCard(String),
     KanbanSetAutoDispatch(bool),

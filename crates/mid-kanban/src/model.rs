@@ -814,6 +814,8 @@ pub struct BoardSnapshot {
     pub planner: PlannerConfig,
     #[serde(default)]
     pub planner_run: PlannerRunState,
+    #[serde(default)]
+    pub recent_repo_paths: Vec<String>,
 }
 
 impl BoardSnapshot {
